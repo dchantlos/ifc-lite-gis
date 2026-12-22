@@ -1,44 +1,65 @@
 {
   "name": "@ifc-lite/export",
-  "version": "1.18.0",
+  "version": "8.0.2",
   "description": "Export formats for IFC-Lite",
   "type": "module",
+  "sideEffects": [
+    "./src/__fixtures__/ifc5-official-schemas.ts",
+    "./dist/__fixtures__/ifc5-official-schemas.js"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
+      "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
-      "types": "./dist/index.d.ts"
+      "default": "./dist/index.js"
+    },
+    "./step-records": {
+      "types": "./dist/step-records.d.ts",
+      "import": "./dist/step-records.js",
+      "default": "./dist/step-records.js"
+    },
+    "./merged-exporter": {
+      "types": "./dist/merged-exporter.d.ts",
+      "import": "./dist/merged-exporter.js",
+      "default": "./dist/merged-exporter.js"
     }
   },
   "scripts": {
     "build": "pnpm exec tsc",
+    "typecheck": "node ../../scripts/typecheck-tests.mjs",
     "dev": "pnpm exec tsc --watch",
     "test": "vitest run"
   },
   "dependencies": {
-    "@ifc-lite/geometry": "workspace:^",
+    "@ifc-lite/codegen": "workspace:^",
     "@ifc-lite/data": "workspace:^",
     "@ifc-lite/encoding": "workspace:^",
-    "@ifc-lite/parser": "workspace:^",
+    "@ifc-lite/geometry": "workspace:^",
+    "@ifc-lite/ifcx": "workspace:^",
     "@ifc-lite/mutations": "workspace:^",
-    "parquet-wasm": "^0.5.0",
-    "apache-arrow": "^14.0.0",
-    "jszip": "^3.10.0"
+    "@ifc-lite/parser": "workspace:^",
+    "apache-arrow": "^21.2.0",
+    "fflate": "^0.8.3",
+    "parquet-wasm": "^0.9.0"
   },
   "devDependencies": {
-    "typescript": "^5.3.0",
-    "vitest": "^1.6.0"
+    "@ifc-lite/wasm": "workspace:^",
+    "@mergifyio/vitest": "^2026.11.8",
+    "jszip": "^3.10.2",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.0"
   },
   "license": "MPL-2.0",
   "author": "Louis True",
   "repository": {
     "type": "git",
-    "url": "https://github.com/louistrue/ifc-lite.git",
+    "url": "https://github.com/LTplus-AG/ifc-lite.git",
     "directory": "packages/export"
   },
-  "homepage": "https://louistrue.github.io/ifc-lite/",
-  "bugs": "https://github.com/louistrue/ifc-lite/issues",
+  "homepage": "https://ifclite.dev/docs/",
+  "bugs": "https://github.com/LTplus-AG/ifc-lite/issues",
   "keywords": [
     "ifc",
     "bim",

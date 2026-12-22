@@ -11,9 +11,11 @@
  */
 
 import { IfcCreator } from '@ifc-lite/sdk';
-import type { MethodSchema, MethodSemanticContract } from './bridge-schema.js';
+import type { MethodSchema } from './bridge-schema.js';
 import { creatorRegistry } from './creator-registry.js';
 import { buildScheduleMethods, SCHEDULE_SPECIAL_METHOD_NAMES } from './bridge-create-schedule.js';
+import { buildCostMethods, COST_SPECIAL_METHOD_NAMES } from './bridge-create-cost.js';
+import { CREATE_METHOD_SEMANTICS } from './bridge-create-semantics.js';
 
 // ============================================================================
 // Auto-discovery for bim.create (IfcCreator methods)
@@ -35,9 +37,8 @@ type MethodPattern = 'storey-params' | 'element-params' | 'single-dump' | 'no-ar
 /** Methods with non-standard signatures that need hand-written wiring */
 const SPECIAL_METHODS = new Set<string>([
   'constructor', 'toIfc', 'setColor',
-  // Scheduling lives in bridge-create-schedule.ts — exported list keeps the
-  // two files synchronised without duplicating the method names.
-  ...SCHEDULE_SPECIAL_METHOD_NAMES,
+  // Scheduling / cost live in their own bridge modules; the exported name lists keep them in sync.
+  ...SCHEDULE_SPECIAL_METHOD_NAMES, ...COST_SPECIAL_METHOD_NAMES,
 ]);
 
 /**
@@ -89,7 +90,7 @@ const ZERO_ARG_METHODS = new Set([
   'getWorldPlacementId',
 ]);
 
-function classifyMethod(name: string, _fn: Function): MethodPattern {
+function classifyMethod(name: string): MethodPattern {
   if (SPECIAL_METHODS.has(name)) return 'special';
   if (ZERO_ARG_METHODS.has(name)) return 'no-args';
   if (SINGLE_DUMP_METHODS.has(name)) return 'single-dump';
@@ -107,8 +108,8 @@ function methodDoc(name: string): string {
   if (name === 'addIfcGableRoof') return 'Add a dual-pitch gable roof. `Slope` is in radians. Returns roof expressId.';
   if (name === 'addIfcWallDoor') return 'Add a door hosted in a wall opening. Position is wall-local [alongWall, 0, baseHeight]. Returns door expressId.';
   if (name === 'addIfcWallWindow') return 'Add a window hosted in a wall opening. Position is wall-local [alongWall, 0, sillHeight]. Returns window expressId.';
-  if (name === 'addElement') return 'Create ANY IFC type with a profile at a placement. Returns expressId.';
-  if (name === 'addAxisElement') return 'Create ANY IFC type extruded along a Start→End axis. Returns expressId.';
+  if (name === 'addElement') return 'Create an IFC product a storey can hold (element, other product or IfcSpace; groups and other spatial elements throw) with a profile at a placement. Returns expressId.';
+  if (name === 'addAxisElement') return 'Create an IFC product a storey can hold (element, other product or IfcSpace; groups and other spatial elements throw) extruded along a Start→End axis. Returns expressId.';
   if (name === 'createProfile') return 'Create a profile from a ProfileDef union. Returns profile ID.';
   if (name === 'getWorldPlacementId') return 'Get the world placement ID for use with addLocalPlacement.';
   if (name.startsWith('addIfc')) {
@@ -121,246 +122,6 @@ function methodDoc(name: string): string {
   }
   return `Call ${name} on the creator.`;
 }
-
-const CREATE_METHOD_SEMANTICS: Partial<Record<string, MethodSemanticContract>> = {
-  project: {
-    taskTags: ['create', 'repair'],
-    useWhen: 'Start a new generated IFC model before creating storeys and elements.',
-  },
-  toIfc: {
-    taskTags: ['create', 'export'],
-    useWhen: 'Finalize the in-memory IFC model and produce STEP content for preview or download.',
-  },
-  setColor: {
-    taskTags: ['visualize', 'repair'],
-    useWhen: 'Assign a named RGB color to a created element using [r, g, b] values between 0 and 1.',
-  },
-  addIfcBuildingStorey: {
-    taskTags: ['create', 'repair'],
-    requiredKeys: ['Elevation'],
-    useWhen: 'Create a building storey container before adding level-based geometry.',
-  },
-  addIfcWall: {
-    taskTags: ['create', 'repair'],
-    placement: 'storey-relative',
-    requiredKeys: ['Start', 'End', 'Thickness', 'Height'],
-    positiveKeys: ['Thickness', 'Height'],
-    pointArity: { Start: 3, End: 3 },
-    axisPair: ['Start', 'End'],
-    useWhen: 'Create a wall from a start/end axis on the current storey.',
-  },
-  addIfcSlab: {
-    taskTags: ['create', 'repair'],
-    placement: 'storey-relative',
-    requiredKeys: ['Position', 'Thickness'],
-    anyOfKeys: [['Profile'], ['Width', 'Depth']],
-    positiveKeys: ['Thickness', 'Width', 'Depth'],
-    pointArity: { Position: 3 },
-    customValidationId: 'slab-shape',
-    useWhen: 'Create a slab from a rectangular footprint or a 2D point-array profile.',
-  },
-  addIfcColumn: {
-    taskTags: ['create', 'repair'],
-    placement: 'storey-relative',
-    requiredKeys: ['Position', 'Width', 'Depth', 'Height'],
-    positiveKeys: ['Width', 'Depth', 'Height'],
-    pointArity: { Position: 3 },
-    useWhen: 'Create a vertical column from a base position and dimensions.',
-  },
-  addIfcBeam: {
-    taskTags: ['create', 'repair'],
-    placement: 'storey-relative',
-    requiredKeys: ['Start', 'End', 'Width', 'Height'],
-    positiveKeys: ['Width', 'Height'],
-    pointArity: { Start: 3, End: 3 },
-    axisPair: ['Start', 'End'],
-    useWhen: 'Create a beam from an axis on the current storey.',
-  },
-  addIfcMember: {
-    taskTags: ['create', 'repair'],
-    placement: 'world',
-    requiredKeys: ['Start', 'End', 'Width', 'Height'],
-    positiveKeys: ['Width', 'Height'],
-    pointArity: { Start: 3, End: 3 },
-    axisPair: ['Start', 'End'],
-    useWhen: 'Create mullions, braces, or facade members with explicit world coordinates.',
-    cautions: [
-      'Inside storey loops, include the current storey elevation in Start/End Z for facade members.',
-    ],
-  },
-  addIfcPlate: {
-    taskTags: ['create', 'repair'],
-    placement: 'world',
-    requiredKeys: ['Position', 'Width', 'Depth', 'Thickness'],
-    positiveKeys: ['Width', 'Depth', 'Thickness'],
-    pointArity: { Position: 3 },
-    forbiddenKeys: [
-      { key: 'Height', message: '`bim.create.addIfcPlate(...)` uses `Depth` and `Thickness`, not `Height`.' },
-      { key: 'Start', message: '`bim.create.addIfcPlate(...)` uses `Position`, not `Start`/`End`.' },
-      { key: 'End', message: '`bim.create.addIfcPlate(...)` uses `Position`, not `Start`/`End`.' },
-    ],
-    useWhen: 'Create thin world-placement panels or facade plates from a base point.',
-    cautions: [
-      'Facade plates repeated by storey usually need absolute Z = elevation + localOffset.',
-    ],
-  },
-  addIfcCurtainWall: {
-    taskTags: ['create', 'repair'],
-    placement: 'world',
-    requiredKeys: ['Start', 'End', 'Height'],
-    positiveKeys: ['Height', 'Thickness'],
-    pointArity: { Start: 3, End: 3 },
-    axisPair: ['Start', 'End'],
-    useWhen: 'Create a world-placement curtain wall segment between two points.',
-    cautions: [
-      'Inside storey loops, include the current storey elevation in Start/End Z.',
-    ],
-  },
-  addIfcRailing: {
-    taskTags: ['create', 'repair'],
-    placement: 'world',
-    requiredKeys: ['Start', 'End', 'Height'],
-    positiveKeys: ['Height', 'Width'],
-    pointArity: { Start: 3, End: 3 },
-    axisPair: ['Start', 'End'],
-    useWhen: 'Create a world-placement railing along an axis.',
-  },
-  addIfcStair: {
-    taskTags: ['create', 'repair'],
-    placement: 'storey-relative',
-    requiredKeys: ['Position', 'NumberOfRisers', 'RiserHeight', 'TreadLength', 'Width'],
-    positiveKeys: ['NumberOfRisers', 'RiserHeight', 'TreadLength', 'Width'],
-    pointArity: { Position: 3 },
-    useWhen: 'Create a stair from a base position and riser/tread definition.',
-  },
-  addIfcRoof: {
-    taskTags: ['create', 'repair'],
-    placement: 'storey-relative',
-    requiredKeys: ['Position', 'Width', 'Depth', 'Thickness'],
-    positiveKeys: ['Width', 'Depth', 'Thickness', 'Slope'],
-    pointArity: { Position: 3 },
-    forbiddenKeys: [
-      { key: 'Profile', message: '`bim.create.addIfcRoof(...)` does not support `Profile`. Use `Position`, `Width`, `Depth`, `Thickness`, and optional `Slope`.' },
-      { key: 'ExtrusionHeight', message: '`bim.create.addIfcRoof(...)` uses `Depth`, not `ExtrusionHeight`.' },
-      { key: 'Height', message: '`bim.create.addIfcRoof(...)` uses `Thickness` and `Depth`, not `Height`.' },
-      { key: 'Overhang', message: '`bim.create.addIfcRoof(...)` does not support `Overhang`. Use `addIfcGableRoof(...)` for a house-style roof with pitch and overhang.' },
-    ],
-    customValidationId: 'roof-shape',
-    useWhen: 'Create flat or mono-pitch roof slabs only.',
-    cautions: [
-      'Slope is in radians.',
-      'Use addIfcGableRoof for house, pitched-roof, or gable-roof requests.',
-    ],
-  },
-  addIfcGableRoof: {
-    taskTags: ['create', 'repair'],
-    placement: 'storey-relative',
-    requiredKeys: ['Position', 'Width', 'Depth', 'Thickness', 'Slope'],
-    positiveKeys: ['Width', 'Depth', 'Thickness', 'Slope'],
-    pointArity: { Position: 3 },
-    forbiddenKeys: [
-      { key: 'Profile', message: '`bim.create.addIfcGableRoof(...)` does not support `Profile`. Use `Position`, `Width`, `Depth`, `Thickness`, `Slope`, and optional `Overhang`.' },
-      { key: 'ExtrusionHeight', message: '`bim.create.addIfcGableRoof(...)` uses `Thickness`, not `ExtrusionHeight`.' },
-      { key: 'Height', message: '`bim.create.addIfcGableRoof(...)` uses `Thickness` for roof thickness and derives ridge height from `Slope`.' },
-    ],
-    customValidationId: 'roof-shape',
-    useWhen: 'Create standard dual-pitch house roofs.',
-    cautions: [
-      'Slope is in radians.',
-    ],
-  },
-  addIfcWallDoor: {
-    taskTags: ['create', 'repair'],
-    placement: 'wall-local',
-    requiredKeys: ['Position', 'Width', 'Height'],
-    positiveKeys: ['Width', 'Height', 'Thickness'],
-    pointArity: { Position: 3 },
-    forbiddenKeys: [
-      { key: 'Start', message: '`bim.create.addIfcWallDoor(...)` uses wall-local `Position`, not `Start`/`End`.' },
-      { key: 'End', message: '`bim.create.addIfcWallDoor(...)` uses wall-local `Position`, not `Start`/`End`.' },
-      { key: 'Rotation', message: '`bim.create.addIfcWallDoor(...)` auto-aligns to the host wall. Do not pass `Rotation`.' },
-      { key: 'Direction', message: '`bim.create.addIfcWallDoor(...)` auto-aligns to the host wall. Do not pass `Direction`.' },
-      { key: 'Axis', message: '`bim.create.addIfcWallDoor(...)` auto-aligns to the host wall. Do not pass `Axis`.' },
-      { key: 'RefDirection', message: '`bim.create.addIfcWallDoor(...)` auto-aligns to the host wall. Do not pass `RefDirection`.' },
-      { key: 'Placement', message: '`bim.create.addIfcWallDoor(...)` uses wall-local `Position`, not `Placement`.' },
-    ],
-    useWhen: 'Create a wall-hosted door aligned to a host wall.',
-  },
-  addIfcWallWindow: {
-    taskTags: ['create', 'repair'],
-    placement: 'wall-local',
-    requiredKeys: ['Position', 'Width', 'Height'],
-    positiveKeys: ['Width', 'Height', 'Thickness'],
-    pointArity: { Position: 3 },
-    forbiddenKeys: [
-      { key: 'Start', message: '`bim.create.addIfcWallWindow(...)` uses wall-local `Position`, not `Start`/`End`.' },
-      { key: 'End', message: '`bim.create.addIfcWallWindow(...)` uses wall-local `Position`, not `Start`/`End`.' },
-      { key: 'Rotation', message: '`bim.create.addIfcWallWindow(...)` auto-aligns to the host wall. Do not pass `Rotation`.' },
-      { key: 'Direction', message: '`bim.create.addIfcWallWindow(...)` auto-aligns to the host wall. Do not pass `Direction`.' },
-      { key: 'Axis', message: '`bim.create.addIfcWallWindow(...)` auto-aligns to the host wall. Do not pass `Axis`.' },
-      { key: 'RefDirection', message: '`bim.create.addIfcWallWindow(...)` auto-aligns to the host wall. Do not pass `RefDirection`.' },
-      { key: 'Placement', message: '`bim.create.addIfcWallWindow(...)` uses wall-local `Position`, not `Placement`.' },
-    ],
-    useWhen: 'Create a wall-hosted window aligned to a host wall.',
-  },
-  addIfcDoor: {
-    taskTags: ['create', 'repair'],
-    placement: 'world',
-    requiredKeys: ['Position', 'Width', 'Height'],
-    positiveKeys: ['Width', 'Height', 'Thickness'],
-    pointArity: { Position: 3 },
-    forbiddenKeys: [
-      { key: 'Start', message: '`bim.create.addIfcDoor(...)` uses `Position`, not `Start`/`End`.' },
-      { key: 'End', message: '`bim.create.addIfcDoor(...)` uses `Position`, not `Start`/`End`.' },
-      { key: 'Direction', message: '`bim.create.addIfcDoor(...)` does not support wall-axis rotation. It creates a world-aligned standalone door element.' },
-      { key: 'Rotation', message: '`bim.create.addIfcDoor(...)` does not support rotation. For wall-hosted inserts, use `bim.create.addIfcWallDoor(...)` or wall `Openings`.' },
-      { key: 'Axis', message: '`bim.create.addIfcDoor(...)` does not accept `Axis`. It is not a generic placement API.' },
-      { key: 'RefDirection', message: '`bim.create.addIfcDoor(...)` does not accept `RefDirection`. It is not auto-aligned to wall direction.' },
-      { key: 'Placement', message: '`bim.create.addIfcDoor(...)` uses `Position`, not `Placement`.' },
-    ],
-    useWhen: 'Create a standalone world-aligned door element.',
-    cautions: [
-      'For wall-hosted inserts, use addIfcWallDoor or wall Openings instead.',
-    ],
-  },
-  addIfcWindow: {
-    taskTags: ['create', 'repair'],
-    placement: 'world',
-    requiredKeys: ['Position', 'Width', 'Height'],
-    positiveKeys: ['Width', 'Height', 'Thickness'],
-    pointArity: { Position: 3 },
-    forbiddenKeys: [
-      { key: 'Start', message: '`bim.create.addIfcWindow(...)` uses `Position`, not `Start`/`End`.' },
-      { key: 'End', message: '`bim.create.addIfcWindow(...)` uses `Position`, not `Start`/`End`.' },
-      { key: 'Direction', message: '`bim.create.addIfcWindow(...)` does not support wall-axis rotation. It creates a world-aligned standalone window element.' },
-      { key: 'Rotation', message: '`bim.create.addIfcWindow(...)` does not support rotation. For wall-hosted inserts, use `bim.create.addIfcWallWindow(...)` or wall `Openings`.' },
-      { key: 'Axis', message: '`bim.create.addIfcWindow(...)` does not accept `Axis`. It is not a generic placement API.' },
-      { key: 'RefDirection', message: '`bim.create.addIfcWindow(...)` does not accept `RefDirection`. It is not auto-aligned to wall direction.' },
-      { key: 'Placement', message: '`bim.create.addIfcWindow(...)` uses `Position`, not `Placement`.' },
-    ],
-    useWhen: 'Create a standalone world-aligned window element.',
-    cautions: [
-      'For wall-hosted inserts, use addIfcWallWindow or wall Openings instead.',
-    ],
-  },
-  addElement: {
-    taskTags: ['create', 'repair'],
-    placement: 'explicit-placement',
-    requiredKeys: ['IfcType', 'Placement', 'Profile', 'Depth'],
-    positiveKeys: ['Depth'],
-    customValidationId: 'generic-element',
-    useWhen: 'Create advanced IFC entities only when no dedicated helper exists.',
-  },
-  addAxisElement: {
-    taskTags: ['create', 'repair'],
-    placement: 'world',
-    requiredKeys: ['IfcType', 'Start', 'End', 'Profile'],
-    pointArity: { Start: 3, End: 3 },
-    axisPair: ['Start', 'End'],
-    customValidationId: 'axis-element',
-    useWhen: 'Create advanced axis-based IFC entities when no dedicated helper exists.',
-  },
-};
 
 /**
  * Build all bim.create method schemas by discovering public methods
@@ -375,7 +136,7 @@ export function buildCreateMethods(): MethodSchema[] {
     doc: 'Create a new IFC project. Returns a creator handle (number).',
     args: ['dump'],
     paramNames: ['params'],
-    tsParamTypes: ['{ Name?: string; Description?: string; Schema?: string; LengthUnit?: string; Author?: string; Organization?: string }'],
+    tsParamTypes: ['{ Name?: string; Description?: string; Schema?: string; LengthUnit?: string; Currency?: string; Author?: string; Organization?: string }'],
     tsReturn: 'number',
     call: (_sdk, args, context) => {
       const params = (args[0] ?? {}) as ConstructorParameters<typeof IfcCreator>[0];
@@ -421,25 +182,23 @@ export function buildCreateMethods(): MethodSchema[] {
     llmSemantics: CREATE_METHOD_SEMANTICS.setColor,
   });
 
-  // ── Scheduling / 4D ────────────────────────────────────────
-  // IfcTask / IfcWorkSchedule / IfcRelSequence chains live in a dedicated
-  // module so this file stays under the ~400-line guideline. Adding a new
-  // scheduling method = touch `bridge-create-schedule.ts` only.
-  methods.push(...buildScheduleMethods());
+  // ── Scheduling / 4D and Cost / 5D ──────────────────────────
+  // Both live in dedicated modules so this file stays inside its budget: adding
+  // a method means touching only `bridge-create-schedule.ts` / `-cost.ts`.
+  methods.push(...buildScheduleMethods(), ...buildCostMethods());
 
   // ── Auto-discover all other public methods from IfcCreator.prototype ──
-  // Type-safe dynamic dispatch: methods are validated against ALLOWED_METHODS
-  // so we use an indexed type rather than `as any`.
-  type CreatorMethod = (...args: unknown[]) => unknown;
-  type IndexedCreator = Record<string, CreatorMethod>;
-
-  const proto = IfcCreator.prototype as unknown as Record<string, unknown>;
-  const methodNames = Object.getOwnPropertyNames(proto)
-    .filter(name => typeof proto[name] === 'function' && ALLOWED_METHODS.has(name))
-    .sort();
+  // Type-safe dynamic dispatch: methods are validated against ALLOWED_METHODS.
+  const invokeCreator = (creator: IfcCreator, methodName: string, callArgs: unknown[]): unknown => {
+    const fn: unknown = Reflect.get(creator, methodName);
+    if (typeof fn !== 'function') throw new Error(`IfcCreator.${methodName} is not a function`);
+    return Reflect.apply(fn, creator, callArgs);
+  };
+  const methodNames = Object.getOwnPropertyNames(IfcCreator.prototype)
+    .filter(name => typeof Reflect.get(IfcCreator.prototype, name) === 'function' && ALLOWED_METHODS.has(name)).sort();
 
   for (const name of methodNames) {
-    const pattern = classifyMethod(name, proto[name] as Function);
+    const pattern = classifyMethod(name);
     if (pattern === 'special') continue; // already handled above
 
     switch (pattern) {
@@ -454,7 +213,7 @@ export function buildCreateMethods(): MethodSchema[] {
             tsReturn: 'number',
             call: (_sdk, args, context) => {
               const creator = creatorRegistry.getForSession(context.sandboxSessionId, args[0] as number);
-              return (creator as unknown as IndexedCreator)[name](args[1]);
+              return invokeCreator(creator, name, [args[1]]);
             },
             returns: 'value',
             llmSemantics: CREATE_METHOD_SEMANTICS[name],
@@ -469,7 +228,7 @@ export function buildCreateMethods(): MethodSchema[] {
             tsReturn: 'number',
             call: (_sdk, args, context) => {
               const creator = creatorRegistry.getForSession(context.sandboxSessionId, args[0] as number);
-              return (creator as unknown as IndexedCreator)[name](args[1], args[2]);
+              return invokeCreator(creator, name, [args[1], args[2]]);
             },
             returns: 'value',
             llmSemantics: CREATE_METHOD_SEMANTICS[name],
@@ -487,7 +246,7 @@ export function buildCreateMethods(): MethodSchema[] {
           tsReturn: name === 'addIfcMaterial' ? 'void' : 'number',
           call: (_sdk, args, context) => {
             const creator = creatorRegistry.getForSession(context.sandboxSessionId, args[0] as number);
-            return (creator as unknown as IndexedCreator)[name](args[1], args[2]);
+            return invokeCreator(creator, name, [args[1], args[2]]);
           },
           returns: name === 'addIfcMaterial' ? 'void' : 'value',
           llmSemantics: CREATE_METHOD_SEMANTICS[name],
@@ -503,7 +262,7 @@ export function buildCreateMethods(): MethodSchema[] {
           tsReturn: 'number',
           call: (_sdk, args, context) => {
             const creator = creatorRegistry.getForSession(context.sandboxSessionId, args[0] as number);
-            return (creator as unknown as IndexedCreator)[name](args[1]);
+            return invokeCreator(creator, name, [args[1]]);
           },
           returns: 'value',
           llmSemantics: CREATE_METHOD_SEMANTICS[name],
@@ -519,7 +278,7 @@ export function buildCreateMethods(): MethodSchema[] {
           tsReturn: 'number',
           call: (_sdk, args, context) => {
             const creator = creatorRegistry.getForSession(context.sandboxSessionId, args[0] as number);
-            return (creator as unknown as IndexedCreator)[name]();
+            return invokeCreator(creator, name, []);
           },
           returns: 'value',
           llmSemantics: CREATE_METHOD_SEMANTICS[name],

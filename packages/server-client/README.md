@@ -6,7 +6,16 @@ TypeScript SDK for the IFClite server. Handles content-addressable caching (skip
 
 ```bash
 npm install @ifc-lite/server-client
+# Parquet/Arrow decoding (parseParquet, parseParquetStream, decodeParquetGeometry)
+npm install parquet-wasm apache-arrow
 ```
+
+`parquet-wasm` and `apache-arrow` are optional peer dependencies, loaded with a
+dynamic import the first time a Parquet response is decoded.
+`client.isParquetSupported()` only checks that `parquet-wasm` loads and
+initialises; `apache-arrow` is imported later, when the first decoded table is
+converted, so install both. `parse` (JSON) and
+`parseStream` (SSE) work without them.
 
 ## Parse with caching (one-shot)
 
@@ -19,43 +28,89 @@ const result = await client.parseParquet(file);
 
 // Hashes the file client-side first, sends only the hash. If the server
 // has it cached, the upload is skipped entirely — second loads are instant.
-console.log(`${result.entities.length} entities, ${result.meshes.length} meshes`);
+console.log(`${result.metadata.entity_count} entities, ${result.meshes.length} meshes`);
 ```
+
+`ServerConfig` also takes `timeout` (milliseconds, default 300000) and
+`token`. A configured `token` is sent as `Authorization: Bearer <token>` on parse
+and cache requests; `health()` sends no token. Pass it when the server sets `IFC_SERVER_API_TOKEN`, which makes its
+parse and cache routes reject unauthenticated calls.
 
 ## Stream a large file
 
 ```typescript
-const ac = new AbortController();
+import type { MeshData as ServerMeshData } from '@ifc-lite/server-client';
+import type { MeshData } from '@ifc-lite/geometry';
 
-for await (const event of client.parseStream(file, { signal: ac.signal })) {
+// Server meshes are the snake_case wire shape. Converting them is a real seam,
+// not a rename: `origin` and `geometryClass` must be OMITTED rather than
+// stamped when absent or zero, so a world-baked mesh decodes identically over
+// every transport, and the two disjoint source ids are tested against
+// `undefined` rather than for truthiness. The viewer keeps the tested copy at
+// apps/viewer/src/utils/serverMesh.ts (issue #1841, #3199); keep yours in step.
+function convertServerMesh(m: ServerMeshData): MeshData {
+  return {
+    expressId: m.express_id,
+    ifcType: m.ifc_type,
+    positions: new Float32Array(m.positions),
+    normals: m.normals ? new Float32Array(m.normals) : new Float32Array(0),
+    indices: new Uint32Array(m.indices),
+    color: m.color,
+    ...(m.origin?.some((v) => v !== 0) ? { origin: m.origin } : {}),
+    ...(m.geometry_class ? { geometryClass: m.geometry_class } : {}),
+    ...(m.geometry_item_id !== undefined ? { geometryItemId: m.geometry_item_id } : {}),
+    ...(m.material_id !== undefined ? { materialId: m.material_id } : {}),
+  };
+}
+
+for await (const event of client.parseStream(file)) {
   switch (event.type) {
     case 'progress':
-      console.log(`${event.phase}: ${event.percent}%`);
+      console.log(`${event.processed}/${event.total}`);
       break;
     case 'batch':
-      renderer.appendMeshes(event.meshes); // first triangles ~300ms in
+      renderer.addMeshes(
+        event.meshes.map(convertServerMesh),
+        true, // streaming: throttle batch rebuilds
+      );
       break;
     case 'complete':
-      console.log(`Done: ${event.totalMeshes} meshes`);
+      console.log(`Done: ${event.stats.total_meshes} meshes`);
       break;
     case 'error':
-      console.error(event.error);
+      console.error(event.message);
       break;
   }
 }
-
-// Cancel mid-stream
-// ac.abort();
 ```
+
+## Open a stored result without the file
+
+When the server has already processed a model and the browser does not hold the
+IFC, name the result by the SHA-256 of its source file:
+
+```typescript
+const stored = { sha256: 'c0ffee…', bytes: 46_000_000 };
+const result = await client.parseParquet(stored); // or parseParquetStream(stored, onBatch)
+```
+
+Nothing is hashed or uploaded. A miss rejects with `IfcServerError` (`404`,
+`NOT_FOUND`); there is no upload to fall back to.
+
+The reference helpers (`isProcessedModelRef`, `normalizeProcessedModelHash`,
+`assertProcessedModelHash`, `processedModelSize`, `ProcessedModelRef`) are
+exported from the root and from the `@ifc-lite/server-client/processed-model`
+subpath, which imports none of the client or Parquet code.
 
 ## Health check + server info
 
 ```typescript
-const info = await client.getServerInfo();
-console.log(`Server v${info.version}, ${info.cpuCores} cores, ${info.cacheStats.entries} cached files`);
-
-const ok = await client.ping();
-if (!ok) console.warn('Server unreachable — falling back to client-side parse');
+try {
+  const info = await client.health();
+  console.log(`Server v${info.version} (${info.status})`);
+} catch {
+  console.warn('Server unreachable, falling back to client-side parse');
+}
 ```
 
 ## Lower-level: Parquet decoders
@@ -63,14 +118,89 @@ if (!ok) console.warn('Server unreachable — falling back to client-side parse'
 If you're consuming server responses outside the SDK (e.g. from a worker, or another runtime), the same Parquet/Arrow decoders are exposed directly:
 
 ```typescript
-import { decodeParquetResponse } from '@ifc-lite/server-client';
+import { decodeParquetGeometry } from '@ifc-lite/server-client';
 
-const meshes = await decodeParquetResponse(arrayBuffer);
+const meshes = await decodeParquetGeometry(arrayBuffer);
+```
+
+The decoded data model's `materials` rows identify each
+`IfcRelAssociatesMaterial` through `association_id` and its
+`RelatingMaterial` through `definition_id`. `kind` uses the exact IFC definition
+name (`IfcMaterial`, `IfcMaterialLayerSet`, `IfcMaterialProfileSet`,
+`IfcMaterialConstituentSet`, or `IfcMaterialList`). Member names and categories
+are separate from the referenced `IfcMaterial` name and category; `material_id`
+also identifies an unnamed list member. `material_name_present` distinguishes a
+missing `IfcMaterial.Name` from an authored empty string, preserving the source
+parser's list-member fallback. `member_count` lets consumers reject
+incomplete association groups. These fields are absent in older server
+payloads. A client validating material values should treat such partial rows as
+unresolved rather than as proof of a mismatch.
+
+Direct layers, profiles (including offset variants) and constituents use their
+corresponding set kind without inventing a set name. Profile rows can carry
+`profile_id`, `profile_name` and `profile_type` from the referenced profile
+definition. On a taper, `profile_position` is `Start` or `End`, `set_name`
+belongs to that endpoint and `layer_index` restarts at zero for each end.
+The association's `member_count` spans both ends.
+
+For `IfcMaterialLayerSetUsage` and `IfcMaterialProfileSetUsage`, `definition_id`
+is the usage entity from `RelatingMaterial`, while `kind` reports the effective
+referenced set.
+
+## Which frame the meshes are in
+
+The one-shot parse responses and the Parquet metadata headers carry
+`mesh_coordinate_space`, the frame the server baked the vertices into
+(`parseParquetStream`'s events do not carry it):
+
+| Value | What was subtracted |
+|---|---|
+| `site_local` | the `IfcSite` placement's translation, and its rotation removed |
+| `model_rtc` | a detected model-level anchor; no rotation removed |
+| `raw_ifc` | nothing; vertices are in raw IFC world space |
+
+It is typed `MeshCoordinateSpace | undefined`, so a `switch` over the three is
+exhaustive. **Absent means the server did not say** - either it predates the
+tag, or it sent a value outside the three, which this client drops (with a
+console warning) rather than passing off as a tier. Handle absence; do not
+treat it as `raw_ifc`.
+
+```typescript
+import {
+  asMeshCoordinateSpace,
+  IfcServerClient,
+  MESH_COORDINATE_SPACES,
+  withNarrowedCoordinateSpace,
+  type MeshCoordinateSpace,
+} from '@ifc-lite/server-client';
+
+const client = new IfcServerClient({ baseUrl: 'https://your-server.com' });
+const result = await client.parseParquet(file);
+
+switch (result.mesh_coordinate_space) {
+  case 'site_local': /* result.site_transform puts it back in world space */ break;
+  case 'model_rtc':  /* metadata.coordinate_info.origin_shift is the anchor */ break;
+  case 'raw_ifc':    /* already world space */ break;
+  case undefined:    /* the server did not declare one */ break;
+}
+
+// Going the other way, from a string you got from somewhere else:
+const fromElsewhere: unknown = 'site_local';
+const space: MeshCoordinateSpace | undefined = asMeshCoordinateSpace(fromElsewhere);
+
+// And for a wire object you parsed yourself, e.g. a cached JSON response.
+// It MUTATES the object and hands it back with the tag retyped:
+const checked = withNarrowedCoordinateSpace<{ mesh_coordinate_space?: unknown }>(
+  JSON.parse('{"mesh_coordinate_space":"raw_ifc"}')
+);
+
+// readonly ['site_local', 'model_rtc', 'raw_ifc']
+console.log(space, checked.mesh_coordinate_space, MESH_COORDINATE_SPACES);
 ```
 
 ## API
 
-See the [Server Guide](https://louistrue.github.io/ifc-lite/guide/server/) and [API Reference](https://louistrue.github.io/ifc-lite/api/typescript/#ifc-liteserver-client).
+See the [Server Guide](https://ifclite.dev/docs/guide/server/) and [API Reference](https://ifclite.dev/docs/api/typescript/#ifc-liteserver-client).
 
 ## License
 

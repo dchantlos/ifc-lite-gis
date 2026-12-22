@@ -28,6 +28,11 @@ export interface CloudArc {
   endAngle: number;
 }
 
+/** Scallop radius for a cloud spanning `p1`-`p2`, shared by the canvas, SVG and DXF. */
+export function cloudArcRadius(p1: Point2D, p2: Point2D): number {
+  return Math.min(Math.abs(p2.x - p1.x), Math.abs(p2.y - p1.y)) * 0.15 || 0.2;
+}
+
 /**
  * Generate cloud arc data from two rectangle corner points.
  * The two points define opposite corners of the rectangle.
@@ -75,15 +80,6 @@ export function generateCloudArcs(
     const segmentLength = edgeLength / arcCount;
     const actualRadius = segmentLength / 2;
 
-    // Unit direction along edge
-    const ux = dx / edgeLength;
-    const uy = dy / edgeLength;
-
-    // Outward normal (perpendicular, pointing outward from rectangle)
-    // For clockwise winding, outward normal is to the right of the edge direction
-    const nx = uy;
-    const ny = -ux;
-
     for (let j = 0; j < arcCount; j++) {
       const t0 = j / arcCount;
       const t1 = (j + 1) / arcCount;
@@ -127,6 +123,14 @@ export function generateCloudArcs(
 }
 
 /**
+ * Whether a mapping flips exactly one axis. That reverses the rectangle's
+ * winding, so the scallops must sweep the other way to bulge outward (#12705).
+ */
+function reversesWinding(mapX: (x: number) => number, mapY: (y: number) => number): boolean {
+  return (mapX(1) < mapX(0)) !== (mapY(1) < mapY(0));
+}
+
+/**
  * Draw cloud arcs on a Canvas 2D context.
  * Arcs are drawn as semicircular bumps bulging outward.
  */
@@ -151,6 +155,7 @@ export function drawCloudOnCanvas(
     { x: minX, y: maxY },
   ];
 
+  const anticlockwise = reversesWinding(toScreenX, toScreenY);
   ctx.beginPath();
 
   for (let i = 0; i < corners.length; i++) {
@@ -166,14 +171,6 @@ export function drawCloudOnCanvas(
     const arcDiameter = arcRadius * 2;
     const arcCount = Math.max(1, Math.round(edgeLength / arcDiameter));
     const actualRadius = (edgeLength / arcCount) / 2;
-
-    // Unit direction along edge
-    const ux = dx / edgeLength;
-    const uy = dy / edgeLength;
-
-    // Outward normal for clockwise winding
-    const nx = uy;
-    const ny = -ux;
 
     for (let j = 0; j < arcCount; j++) {
       const t0 = j / arcCount;
@@ -202,8 +199,8 @@ export function drawCloudOnCanvas(
       const startAngle = Math.atan2(ssy - scy, ssx - scx);
       const endAngle = Math.atan2(sey - scy, sex - scx);
 
-      // Draw arc clockwise (false) so the semicircle bulges outward from the rectangle
-      ctx.arc(scx, scy, screenRadius, startAngle, endAngle, false);
+      // Clockwise on screen bulges outward, unless the mapping reversed the winding
+      ctx.arc(scx, scy, screenRadius, startAngle, endAngle, anticlockwise);
     }
   }
 
@@ -232,6 +229,7 @@ export function generateCloudSVGPath(
     { x: minX, y: maxY },
   ];
 
+  const sweep = reversesWinding(transformX, transformY) ? 0 : 1;
   let path = '';
 
   for (let i = 0; i < corners.length; i++) {
@@ -246,8 +244,6 @@ export function generateCloudSVGPath(
 
     const arcDiameter = arcRadius * 2;
     const arcCount = Math.max(1, Math.round(edgeLength / arcDiameter));
-    const segmentLength = edgeLength / arcCount;
-    const r = segmentLength / 2;
 
     for (let j = 0; j < arcCount; j++) {
       const t0 = j / arcCount;
@@ -263,10 +259,10 @@ export function generateCloudSVGPath(
         path += `M ${sx.toFixed(4)} ${sy.toFixed(4)}`;
       }
 
-      // SVG arc: A rx ry x-rotation large-arc-flag sweep-flag x y
-      // sweep-flag=1 for clockwise (outward bulge from rectangle)
+      // SVG arc: A rx ry x-rotation large-arc-flag sweep-flag x y; clockwise
+      // (sweep 1) bulges outward unless the mapping reversed the winding
       const trR = Math.sqrt((ex - sx) ** 2 + (ey - sy) ** 2) / 2;
-      path += ` A ${trR.toFixed(4)} ${trR.toFixed(4)} 0 0 1 ${ex.toFixed(4)} ${ey.toFixed(4)}`;
+      path += ` A ${trR.toFixed(4)} ${trR.toFixed(4)} 0 0 ${sweep} ${ex.toFixed(4)} ${ey.toFixed(4)}`;
     }
   }
 

@@ -1,0 +1,165 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+/**
+ * Export Dialog for OpenUSD (`.usda` ASCII) — a real Z-up USD stage, distinct
+ * from the IFCX export (which is USD-*flavored JSON*). The stage mirrors the
+ * IFC spatial hierarchy as `Xform` prims with `UsdGeomMesh` geometry,
+ * `UsdPreviewSurface` materials, and IFC metadata as custom attributes; it
+ * opens in usdview / Blender / Omniverse.
+ *
+ * Like HBJSON, USD is rebuilt analytically from the IFC STEP bytes (not from
+ * the tessellated viewer geometry), so when the model's mutation view carries
+ * real edits (e.g. Room tool spaces) those bytes are regenerated through
+ * `StepExporter` first — the same source resolution HBJSON/STEP export use —
+ * so anything authored in the editor is reflected in the exported stage. The
+ * common case (a mutation view with no pending edits) falls straight through
+ * to the original file bytes. There are no per-export settings beyond the
+ * model name, so the dialog is a picker + a short description.
+ *
+ * Chrome (open/busy/result state, the Dialog shell, the result alert, the
+ * guarded Cancel/Export footer) lives in `ExportDialogShell.tsx` (#5848);
+ * this component keeps only its own options and export logic.
+ */
+
+import type { ExportSurface } from '@/lib/analytics-export-events';
+import { trackExportCompleted } from '@/lib/analytics';
+import { useCallback, useMemo } from 'react';
+import { Download } from 'lucide-react';
+import { Label } from '@/components/ui/label';
+import { Badge } from '@/components/ui/badge';
+import { useViewerStore } from '@/store';
+import { hasRetainedGeometryModel, RETAINED_EXACT_ONLY_REASON } from '@/store/retainedGeometry';
+import { hasUnboundedStreamingModel, UNBOUNDED_READ_ONLY_REASON } from '@/store/unboundedStreaming';
+import { toast } from '@/components/ui/toast';
+import { isNoRenderGeometryError } from '@ifc-lite/geometry';
+import { downloadBlob, buildExportFilename, stripExtension } from '@/lib/export/download';
+import { isStepSourceModel } from './step-export-source';
+import { useTranslation } from '@/i18n';
+import { produceNativeUsd } from '@/lib/export/native-scenes';
+import { ExportDialogShell, type ExportDialogShellResult } from './ExportDialogShell';
+import {
+  ExportMissingModelAlert,
+  ExportModelSelectRow,
+  ExportTriggerButton,
+  useSelectedExportModel,
+} from './export-dialog-controls';
+
+interface UsdExportDialogProps {
+  surface: ExportSurface;
+  trigger?: React.ReactNode;
+}
+
+export function UsdExportDialog({ surface, trigger }: UsdExportDialogProps) {
+  const { t } = useTranslation();
+  const models = useViewerStore((s) => s.models);
+  const getMutationView = useViewerStore((s) => s.getMutationView);
+
+  // Only STEP-backed IFC models can be exported — USD is rebuilt from the
+  // source, not the tessellated geometry. `isStepSourceModel` also excludes
+  // cache-restored models (no `sourceFile`) and `.ifcx` (a separate exporter).
+  const modelList = useMemo(
+    () =>
+      Array.from(models.values())
+        .filter(isStepSourceModel)
+        .map((m) => ({
+          id: m.id,
+          name: m.name,
+          sourceFile: m.sourceFile,
+          ifcDataStore: m.ifcDataStore,
+          schemaVersion: m.schemaVersion,
+        })),
+    [models],
+  );
+  const { selectedModelId, setSelectedModelId, selectedModel } = useSelectedExportModel(modelList);
+
+  const handleExport = useCallback(async (): Promise<ExportDialogShellResult> => {
+    // #8415: a dialog can stay open while a model switches kernels; recheck the live launch policy.
+    if (hasRetainedGeometryModel(useViewerStore.getState().models)) {
+      return { success: false, message: t(RETAINED_EXACT_ONLY_REASON) };
+    }
+    if (!selectedModel?.sourceFile) {
+      return { success: false, message: t('geometryExport.usd.noSourceDescription') };
+    }
+
+    try {
+      const blob = await produceNativeUsd(selectedModel, getMutationView);
+      if (hasUnboundedStreamingModel(useViewerStore.getState().models)) {
+        return { success: false, message: t(UNBOUNDED_READ_ONLY_REASON) };
+      }
+      downloadBlob(blob, buildExportFilename(stripExtension(selectedModel.name), 'usda'));
+      trackExportCompleted({ format: 'usda', surface, size_kb: Math.round(blob.size / 1024) });
+
+      const msg = t('geometryExport.usd.exportedMessage', { sizeKb: (blob.size / 1024).toFixed(0) });
+      toast.success(msg);
+      return { success: true, message: msg };
+    } catch (err) {
+      if (!isNoRenderGeometryError(err)) console.error('USD export failed:', err); // a typed refusal is expected (#7766)
+      // The Rust boundary refuses a model with nothing to draw (#7695); say
+      // so rather than forwarding the engine's error code.
+      const errMsg = isNoRenderGeometryError(err)
+        ? t('geometryExport.usd.noRenderGeometryError')
+        : t('geometryExport.usd.failedMessage', {
+            reason: err instanceof Error ? err.message : t('geometryExport.shared.unknownError'),
+          });
+      toast.error(errMsg);
+      return { success: false, message: errMsg };
+    }
+  }, [selectedModel, getMutationView, t, surface]);
+
+  const filenamePreview = selectedModel
+    ? buildExportFilename(stripExtension(selectedModel.name), 'usda')
+    : undefined;
+
+  return (
+    <ExportDialogShell
+      trigger={trigger || <ExportTriggerButton label={t('geometryExport.usd.triggerButton')} />}
+      icon={<Download className="h-5 w-5" />}
+      title={t('geometryExport.usd.dialogTitle')}
+      description={t('geometryExport.usd.dialogDescription', { usdaExt: '.usda' })}
+      cancelLabel={t('common.cancel')}
+      exportLabel={t('geometryExport.usd.exportButton')}
+      exportingLabel={t('geometryExport.usd.exportingButton')}
+      exportIcon={<Download className="h-4 w-4 mr-2" />}
+      successTitle={t('geometryExport.usd.successTitle')}
+      errorTitle={t('common.error')}
+      filenamePreview={filenamePreview}
+      exportDisabled={!selectedModel}
+      onExport={handleExport}
+    >
+      <ExportModelSelectRow
+        models={modelList}
+        value={selectedModelId}
+        onValueChange={setSelectedModelId}
+        label={t('common.model')}
+        placeholder={t('geometryExport.usd.selectModelPlaceholder')}
+      />
+
+      {/* Output format indicator */}
+      <div className="flex items-center gap-4">
+        <Label className="w-32 text-muted-foreground">{t('geometryExport.usd.outputLabel')}</Label>
+        <Badge variant="secondary">{t('geometryExport.usd.outputFormat')}</Badge>
+        <span className="text-xs text-muted-foreground">{t('geometryExport.usd.fileExtension')}</span>
+      </div>
+
+      <p className="text-xs text-muted-foreground">
+        {t('geometryExport.usd.blurb', {
+          upAxis: 'upAxis = "Z"',
+          metersPerUnit: 'metersPerUnit = 1',
+          xform: 'Xform',
+          usdGeomMesh: 'UsdGeomMesh',
+          usdPreviewSurface: 'UsdPreviewSurface',
+          purposeGuide: 'purpose = "guide"',
+        })}
+      </p>
+
+      {!selectedModel && (
+        <ExportMissingModelAlert
+          title={t('geometryExport.usd.noSourceTitle')}
+          description={t('geometryExport.usd.noSourceDescription')}
+        />
+      )}
+    </ExportDialogShell>
+  );
+}

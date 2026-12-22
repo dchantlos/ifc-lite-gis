@@ -3,13 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 import { describe, it, expect } from 'vitest';
+import { isValidIfcGuid } from '@ifc-lite/encoding';
 import {
   convertEntityType,
   convertStepLine,
   needsConversion,
-  describeConversion,
-  type IfcSchemaVersion,
 } from './schema-converter.js';
+import { describeConversion } from './schema-conversion-description.js';
 
 describe('schema-converter', () => {
   // ─── convertEntityType ──────────────────────────────────────────────────
@@ -103,6 +103,11 @@ describe('schema-converter', () => {
       expect(result).toContain('#99=IFCPROXY(');
       expect(result).toContain('IFCALIGNMENTCANT');
       expect(result).toContain('.NOTDEFINED.');
+      // The placeholder GlobalId must be spec-valid (128-bit, first char 0-3),
+      // not a synthetic marker that fails isValidIfcGuid in downstream tools.
+      const guid = result?.match(/IFCPROXY\('([^']{22})'/)?.[1];
+      expect(guid).toBeDefined();
+      expect(isValidIfcGuid(guid as string)).toBe(true);
     });
 
     it('preserves alignment entities when converting IFC4X3 → IFC5', () => {
@@ -127,6 +132,19 @@ describe('schema-converter', () => {
     it('passes through non-entity lines unchanged', () => {
       expect(convertStepLine('/* comment */', 'IFC4', 'IFC2X3')).toBe('/* comment */');
       expect(convertStepLine('', 'IFC4', 'IFC2X3')).toBe('');
+    });
+
+    it('refuses malformed slots before any type rename or proxy replacement (#4200)', () => {
+      expect(() => convertStepLine(
+        '#10=IFCBRIDGE(\'g\',"01,23",$);',
+        'IFC4X3',
+        'IFC4',
+      )).toThrow(/refused an invalid STEP argument list/);
+      expect(() => convertStepLine(
+        '#99=IFCALIGNMENTCANT(\'g\',"01,23",$);',
+        'IFC4X3',
+        'IFC4',
+      )).toThrow(/refused an invalid STEP argument list/);
     });
 
     it('handles complex STEP attribute values correctly', () => {
@@ -157,6 +175,49 @@ describe('schema-converter', () => {
       const result = convertStepLine(line, 'IFC4', 'IFC2X3');
       // Preserved escaped quote
       expect(result).toContain("'Wall''s Name'");
+    });
+
+    // ─── upconversion attribute padding (issue #1416) ──────────────────────
+
+    it('pads PredefinedType when upconverting IFC2X3 → IFC4 (IfcOpeningElement 8→9)', () => {
+      const line = "#5=IFCOPENINGELEMENT('guid',$,$,$,'Opening',#6,#7,$);"; // 8 attrs
+      const result = convertStepLine(line, 'IFC2X3', 'IFC4');
+      expect(result).toBe("#5=IFCOPENINGELEMENT('guid',$,$,$,'Opening',#6,#7,$,$);"); // 9
+    });
+
+    it('pads IfcWall 8→9 on IFC2X3 → IFC4', () => {
+      const line = "#10=IFCWALL('guid',$,'W',$,$,#1,#2,'tag');"; // 8 attrs
+      const result = convertStepLine(line, 'IFC2X3', 'IFC4');
+      expect(result).toBe("#10=IFCWALL('guid',$,'W',$,$,#1,#2,'tag',$);"); // +PredefinedType
+    });
+
+    it('pads multiple added attributes (IfcMaterial 1→3)', () => {
+      const result = convertStepLine("#3=IFCMATERIAL('Steel');", 'IFC2X3', 'IFC4');
+      expect(result).toBe("#3=IFCMATERIAL('Steel',$,$);"); // +Description,+Category
+    });
+
+    it('tolerates whitespace after = (Tekla-style formatting)', () => {
+      const line = "#34498= IFCOPENINGELEMENT('guid',$,$,$,'Opening',#6,#7,$);";
+      const result = convertStepLine(line, 'IFC2X3', 'IFC4');
+      // Reassembled without the stray space, and padded to 9 attrs.
+      expect(result).toBe("#34498=IFCOPENINGELEMENT('guid',$,$,$,'Opening',#6,#7,$,$);");
+    });
+
+    it('does not pad when the attribute count already matches (IfcSlab 9=9)', () => {
+      const line = "#11=IFCSLAB('guid',$,'S',$,$,#1,#2,'tag',.FLOOR.);"; // 9 attrs
+      expect(convertStepLine(line, 'IFC2X3', 'IFC4')).toBe(line);
+    });
+
+    it('does NOT pad entities whose attrs were reordered, not appended (IfcMaterialProperties)', () => {
+      // IFC2X3 [Material] vs IFC4 [Name, Description, Properties, Material] — NOT a
+      // prefix, so trailing `$` would shove the Material ref into the Name slot.
+      const line = '#5=IFCMATERIALPROPERTIES(#6);';
+      expect(convertStepLine(line, 'IFC2X3', 'IFC4')).toBe(line); // left untouched
+    });
+
+    it('reconciles a reordered IfcApproval by its attribute map, never by padding (#10763)', () => {
+      const line = "#5=IFCAPPROVAL('desc',#9,$,$,$,'Name','Id');"; // 7 attrs
+      expect(convertStepLine(line, 'IFC2X3', 'IFC4')).toBe("#5=IFCAPPROVAL('Id','Name','desc',$,$,$,$,$,$);");
     });
   });
 
@@ -220,6 +281,95 @@ describe('schema-converter', () => {
         const roundTripped = convertEntityType(intermediate, 'IFC5', 'IFC4');
         expect(roundTripped).toBe(type);
       }
+    });
+  });
+
+  // ─── IFCPROXY GlobalId determinism (#2733) ──────────────────────────────
+
+  describe('IFCPROXY placeholders get a deterministic GlobalId', () => {
+    // IFC4X3-only alignment classes have no IFC4 representation, so they are
+    // replaced wholesale by a placeholder. Each one used to be minted a FRESH
+    // GlobalId on every export, so exporting an unchanged model twice never
+    // produced the same bytes.
+    const seg = "#42=IFCALIGNMENTSEGMENT('2K5H1$Zs9CQuKQFQKQFQKQ',#1,'A',$,$,#7,#9,$);";
+
+    it('is byte-identical across repeated conversions of the same input', () => {
+      const a = convertStepLine(seg, 'IFC4X3', 'IFC4');
+      const b = convertStepLine(seg, 'IFC4X3', 'IFC4');
+      expect(a).toBe(b);
+      expect(a).toContain('IFCPROXY');
+      expect(a).toContain("'IFCALIGNMENTSEGMENT'");
+    });
+
+    it('mints a well-formed IFC GlobalId', () => {
+      const guid = /IFCPROXY\('([^']*)'/.exec(convertStepLine(seg, 'IFC4X3', 'IFC4')!)?.[1] ?? '';
+      expect(isValidIfcGuid(guid), `malformed GlobalId: ${guid}`).toBe(true);
+    });
+
+    it('gives DIFFERENT ids to two federated occurrences of the same entity', () => {
+      // The reason the obvious fix (copy the source GlobalId onto the proxy) is
+      // wrong: two models can legitimately carry the same alignment GlobalId,
+      // and a shared proxy id would unify them into one. The merged exporter
+      // offsets each model's express ids, so the lines differ by prefix.
+      const m1 = "#42=IFCALIGNMENTSEGMENT('2K5H1$Zs9CQuKQFQKQFQKQ',#1,'A',$,$,#7,#9,$);";
+      const m2 = "#99=IFCALIGNMENTSEGMENT('2K5H1$Zs9CQuKQFQKQFQKQ',#1,'A',$,$,#7,#9,$);";
+      const g1 = /IFCPROXY\('([^']*)'/.exec(convertStepLine(m1, 'IFC4X3', 'IFC4')!)?.[1];
+      const g2 = /IFCPROXY\('([^']*)'/.exec(convertStepLine(m2, 'IFC4X3', 'IFC4')!)?.[1];
+      expect(g1).toBeTruthy();
+      expect(g2, 'two federated occurrences collapsed onto one GlobalId').not.toBe(g1);
+    });
+
+    it('distinguishes entities that differ only in their attributes', () => {
+      const other = "#42=IFCALIGNMENTSEGMENT('3xJ2mQ8vT1AuVwXyZ0BcDe',#1,'B',$,$,#7,#9,$);";
+      const g1 = /IFCPROXY\('([^']*)'/.exec(convertStepLine(seg, 'IFC4X3', 'IFC4')!)?.[1];
+      const g2 = /IFCPROXY\('([^']*)'/.exec(convertStepLine(other, 'IFC4X3', 'IFC4')!)?.[1];
+      expect(g2).not.toBe(g1);
+    });
+
+    it('still honours a caller-supplied seeded RandomSource', () => {
+      // An export that already pins its randomness keeps its behaviour, so this
+      // change cannot alter output for callers that opted into determinism.
+      const seeded = () => {
+        let n = 0;
+        return () => ((n = (n * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+      };
+      const a = convertStepLine(seg, 'IFC4X3', 'IFC4', seeded());
+      const b = convertStepLine(seg, 'IFC4X3', 'IFC4', seeded());
+      expect(a).toBe(b);
+      const bare = convertStepLine(seg, 'IFC4X3', 'IFC4');
+      expect(a, 'seeded source was ignored').not.toBe(bare);
+    });
+
+    it('placeholder_guid_diverges_from_the_rust_mint_pinned_not_fixed', () => {
+      // PINS the schema-downgrade proxy-GlobalId divergence between the two
+      // exporters (#3015) AS divergence -- it does not fix it. Which side
+      // wins is a maintainer decision, not something a test should resolve
+      // unilaterally.
+      //
+      // This side derives the id from `deterministicGlobalId` of the WHOLE
+      // source line (`ifcproxy:{prefix}{entityType}({attrs})`). The Rust
+      // twin (`rust/export/src/schema_convert.rs::placeholder_guid`) derives
+      // it purely from the express id -- a different algorithm entirely, not
+      // just a different seed to the same one. Verified by actually running
+      // both on the byte-identical input line below;
+      // `schema_convert::tests::placeholder_guid_diverges_from_the_typescript_mint_pinned_not_fixed`
+      // pins the Rust side of the same pair.
+      //
+      // If this test ever starts failing because the values converged, that
+      // is good news -- update the doc here (and the Rust twin) to say so,
+      // don't just delete the assertion.
+      const guid = /IFCPROXY\('([^']*)'/.exec(convertStepLine(seg, 'IFC4X3', 'IFC4')!)?.[1];
+      expect(
+        guid,
+        "TS's minted value for this input line changed -- update this pin (and check whether \
+it now agrees with the Rust twin, in which case update both docs to say so)",
+      ).toBe('3m5OyAyREn46dEymqijDwc');
+      expect(
+        guid,
+        'this is the Rust side\'s minted value for express id 42 on the byte-identical input \
+line -- if TS now matches it, the divergence has been resolved; update both tests\' docs \
+instead of silently dropping this assertion',
+      ).not.toBe('00000000000000000G000g');
     });
   });
 });

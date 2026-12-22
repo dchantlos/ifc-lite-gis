@@ -5,42 +5,61 @@
 /**
  * Shared loading utilities used across all IFC loading hooks.
  *
- * Consolidates the guarded spatial-index build pattern that was
- * duplicated across useIfcLoader, useIfcCache, useIfcServer, and
- * useIfcFederation.
+ * Builds each model's placed spatial index with stale-load guards.
  */
 
 import type { MeshData } from '@ifc-lite/geometry';
 import type { IfcDataStore } from '@ifc-lite/parser';
-import { buildSpatialIndexAsync } from '@ifc-lite/spatial';
-import { useViewerStore } from '../store.js';
+import { buildSpatialIndexAsync, type MeshWithBounds } from '@ifc-lite/spatial';
+import { placedMesh } from '@/lib/model-placement/placed-geometry';
+import { displayedTranslation } from '@/lib/model-placement/state';
+import { placementSnapshot, placementSnapshotIsCurrent } from '@/lib/model-placement/placement-snapshot';
+import { useViewerStore } from '../store/index.js';
 
 /**
- * Build a spatial index in the background (time-sliced, non-blocking)
- * with a guard against stale loads.
+ * Build a spatial index for a specific (e.g. federated) model.
  *
- * The guard captures the dataStore reference and compares it to the
- * current store when the async build completes. If the store has been
- * replaced (e.g. user loaded a new file), the result is discarded.
+ * This guards on the target model still holding the same store and publishes
+ * through `updateModel(modelId, ...)`, without touching the active-model slot.
  *
  * @param meshes - Final mesh array with correct IDs and world-space positions
- * @param dataStore - The IfcDataStore to attach the spatial index to
- * @param setIfcDataStore - Store setter to trigger re-render
+ * @param modelId - The federated model to attach the spatial index to
+ * @param dataStore - That model's IfcDataStore (mutated in place)
  */
-export function buildSpatialIndexGuarded(
+export function buildSpatialIndexForModel(
   meshes: MeshData[],
+  modelId: string,
   dataStore: IfcDataStore,
-  setIfcDataStore: (store: IfcDataStore) => void,
-): void {
-  if (meshes.length === 0) return;
+  coordinates: 'source' | 'placed' = 'source',
+  /** Entries already reduced to their world box (instanced entities, `instancedEntityBoxes`), in the same coordinates. */
+  boxes: readonly MeshWithBounds[] = [],
+): Promise<boolean> {
+  if (meshes.length === 0 && boxes.length === 0) return Promise.resolve(true);
 
-  const capturedStore = dataStore;
-  buildSpatialIndexAsync(meshes).then(spatialIndex => {
-    const { ifcDataStore: currentStore } = useViewerStore.getState();
-    if (currentStore !== capturedStore) return;
-    capturedStore.spatialIndex = spatialIndex;
-    setIfcDataStore({ ...capturedStore });
+  const initial = useViewerStore.getState(), snapshot = placementSnapshot(initial, [modelId], false);
+  const generation = nextSpatialIndexGeneration(dataStore);
+  const placed = coordinates === 'placed' ? meshes : meshes.map((mesh) => placedMesh(mesh, displayedTranslation(initial.modelPlacement, modelId)));
+  return buildSpatialIndexAsync(placed, undefined, boxes).then(spatialIndex => {
+    const state = useViewerStore.getState();
+    const model = state.models.get(modelId);
+    // Model removed, or its store was replaced since this build started.
+    if (!model || model.ifcDataStore !== dataStore || generations.get(dataStore) !== generation || !placementSnapshotIsCurrent(snapshot, state)) return false;
+    dataStore.spatialIndex = spatialIndex;
+    state.updateModel(modelId, { ifcDataStore: dataStore });
+    return true;
   }).catch(err => {
-    console.warn('[loadingUtils] Failed to build spatial index:', err);
+    console.warn('[loadingUtils] Failed to build spatial index for model:', err);
+    return false;
   });
+}
+
+const generations = new WeakMap<IfcDataStore, number>();
+function nextSpatialIndexGeneration(store: IfcDataStore): number {
+  const next = (generations.get(store) ?? 0) + 1; generations.set(store, next); return next;
+}
+
+/** Withdraw old coordinates immediately and supersede every outstanding build. */
+export function invalidateSpatialIndex(store: IfcDataStore): void {
+  nextSpatialIndexGeneration(store);
+  store.spatialIndex = undefined;
 }

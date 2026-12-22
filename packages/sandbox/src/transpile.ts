@@ -18,6 +18,8 @@
 // ============================================================================
 
 interface EsbuildLike {
+  /** Version of the JS host. `initialize()` rejects a binary that disagrees. */
+  version: string;
   initialize: (options: { wasmURL?: string; worker?: boolean }) => Promise<void>;
   transform: (code: string, options: { loader: string; target: string }) => Promise<{ code: string }>;
 }
@@ -55,14 +57,25 @@ function getEsbuild(): Promise<EsbuildLike | null> {
         // module-resolution mode without needing @ts-expect-error.
         const wasmMod = await import('esbuild-wasm/esbuild.wasm?url' as string);
         wasmURL = (wasmMod as { default: string }).default;
-      } catch {
-        // Fallback: CDN (version-pinned to match installed package)
-        wasmURL = `https://unpkg.com/esbuild-wasm@0.27.3/esbuild.wasm`;
+      } catch (err) {
+        // Fallback: CDN. The version comes from the loaded host rather than a
+        // literal — `initialize()` rejects a host/binary mismatch outright
+        // ("Host version does not match binary version"), and a hard-coded
+        // version cannot stay in step with a `^` dependency range (#2081).
+        // Expected under bundlers that don't implement Vite's `?url` hint, but
+        // it silently swaps a local asset for a network fetch — say so once.
+        // The message only: the raw error object's code clutters Node test logs (#11256).
+        const reason = err instanceof Error ? err.message : String(err);
+        console.warn(`[ifc-lite/sandbox] esbuild.wasm not resolvable as a bundled asset, falling back to the CDN: ${reason}`);
+        wasmURL = `https://unpkg.com/esbuild-wasm@${esbuild.version}/esbuild.wasm`;
       }
 
       await esbuild.initialize({ wasmURL, worker: false });
       return esbuild;
-    } catch {
+    } catch (err) {
+      // Best-effort: the caller degrades to the regex transpiler. Log the
+      // cause here — it is the only place that still has it.
+      console.warn('[ifc-lite/sandbox] esbuild-wasm could not be initialized', err);
       return null;
     }
   })();
@@ -76,7 +89,6 @@ function getEsbuild(): Promise<EsbuildLike | null> {
 /** Transpile TypeScript to JavaScript by stripping types, then strip imports */
 export async function transpileTypeScript(code: string): Promise<string> {
   let js: string;
-  const isLikelyTypeScript = looksLikeTypeScript(code);
 
   try {
     const esbuild = await getEsbuild();
@@ -91,6 +103,9 @@ export async function transpileTypeScript(code: string): Promise<string> {
       // Fallback mode: only strip types when the input actually looks like TS.
       // Running naive stripping on plain JS can corrupt object literals
       // (e.g. `Position: [0,0,0]` -> `Position`) and cause runtime errors.
+      // The heuristic is computed lazily here so it never runs on the common
+      // esbuild path, limiting its (bounded) cost to the rare fallback case.
+      const isLikelyTypeScript = looksLikeTypeScript(code);
       js = isLikelyTypeScript ? naiveTypeStrip(code) : code;
       lastTranspileMode = isLikelyTypeScript ? 'fallback-ts' : 'fallback-js';
       if (!fallbackWarningShown) {
@@ -98,12 +113,13 @@ export async function transpileTypeScript(code: string): Promise<string> {
         console.warn('[ifc-lite/sandbox] esbuild unavailable, using fallback transpiler');
       }
     }
-  } catch {
+  } catch (err) {
+    const isLikelyTypeScript = looksLikeTypeScript(code);
     js = isLikelyTypeScript ? naiveTypeStrip(code) : code;
     lastTranspileMode = isLikelyTypeScript ? 'fallback-ts' : 'fallback-js';
     if (!fallbackWarningShown) {
       fallbackWarningShown = true;
-      console.warn('[ifc-lite/sandbox] esbuild failed, using fallback transpiler');
+      console.warn('[ifc-lite/sandbox] esbuild failed, using fallback transpiler', err);
     }
   }
 
@@ -116,15 +132,20 @@ export async function transpileTypeScript(code: string): Promise<string> {
  * We intentionally avoid broad `:` heuristics because they collide with JS object literals.
  */
 function looksLikeTypeScript(code: string): boolean {
+  // These are presence heuristics: a leading window is sufficient to detect
+  // TS syntax, and bounding the scanned length defangs the backtracking-prone
+  // patterns below (adjacent unbounded character-class quantifiers) against
+  // attacker-supplied script source on the esbuild-unavailable fallback path.
+  const sample = code.length > 8192 ? code.slice(0, 8192) : code;
   return (
-    /\binterface\s+\w+/.test(code) ||
-    /\btype\s+\w+\s*=/.test(code) ||
-    /\b(?:as)\s+[A-Za-z_]\w*(?:\[\])?/.test(code) ||
-    /\b(?:const|let|var)\s+\w+\s*:\s*[A-Za-z_]/.test(code) ||
-    /\b(?:async\s+)?(?:function\s+\w+\s*)?\([^()]*\b\w+\s*:\s*[A-Za-z_][\w<>,\s[\]|]*\)\s*(?::\s*[A-Za-z_][\w<>,\s[\]|]*)?\s*(?:=>|\{)/.test(code) ||
-    /\([^)]*:\s*(?:string|number|boolean|void|any|unknown|never|Record<|Array<|Map<|Set<)/.test(code) ||
-    /\)\s*:\s*[A-Za-z_][\w<>,\s[\]|]*\s*\{/.test(code) ||
-    /\w<\w+(?:\s*,\s*\w+)*>\s*\(/.test(code)
+    /\binterface\s+\w+/.test(sample) ||
+    /\btype\s+\w+\s*=/.test(sample) ||
+    /\b(?:as)\s+[A-Za-z_]\w*(?:\[\])?/.test(sample) ||
+    /\b(?:const|let|var)\s+\w+\s*:\s*[A-Za-z_]/.test(sample) ||
+    /\b(?:async\s+)?(?:function\s+\w+\s*)?\([^()]*\b\w+\s*:\s*[A-Za-z_][\w<>,\s[\]|]*\)\s*(?::\s*[A-Za-z_][\w<>,\s[\]|]*)?\s*(?:=>|\{)/.test(sample) ||
+    /\([^)]*:\s*(?:string|number|boolean|void|any|unknown|never|Record<|Array<|Map<|Set<)/.test(sample) ||
+    /\)\s*:\s*[A-Za-z_][\w<>,\s[\]|]*\s*\{/.test(sample) ||
+    /\w<\w+(?:\s*,\s*\w+)*>\s*\(/.test(sample)
   );
 }
 
@@ -184,7 +205,10 @@ export function naiveTypeStrip(code: string): string {
   result = result.replace(/\):\s*[^{]+\{/g, ') {');
 
   // Remove `as Type` casts — but not import aliases like `import { Foo as Bar }`
-  result = result.replace(/(?<![{,]\s*\w+\s)\s+as\s+\w+(?:\[\])?/g, '');
+  // or `import * as Bar` (namespace import). Without the `\*\s*` branch this
+  // regex mangles `import * as utils from 'x'` into the invalid/broken
+  // `import * from 'x'`, which then survives stripModuleSyntax unmatched.
+  result = result.replace(/(?<![{,]\s*\w+\s|\*\s*)\s+as\s+\w+(?:\[\])?/g, '');
 
   // Remove generic type parameters: <T>, <T extends U>
   result = result.replace(/<\w+(?:\s+extends\s+\w+)?>/g, '');

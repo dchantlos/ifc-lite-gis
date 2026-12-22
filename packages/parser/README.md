@@ -1,6 +1,6 @@
 # @ifc-lite/parser
 
-High-performance IFC parser. Tokenizes STEP files at ~1,259 MB/s, builds columnar TypedArray storage, and ships full type-safe coverage of IFC4 (776 entities) and IFC4X3 (876 entities).
+High-performance IFC parser. Tokenizes STEP files at high throughput, builds columnar TypedArray storage, and ships full type-safe coverage of all 776 IFC4 entities. IFC2X3, IFC4, and IFC4X3 files are detected and parsed at runtime; IFC5 (IFCX) files are handled via `parseAuto`.
 
 ## Installation
 
@@ -17,28 +17,45 @@ const parser = new IfcParser();
 const buffer = await fetch('model.ifc').then(r => r.arrayBuffer());
 
 const t0 = performance.now();
-const result = await parser.parse(buffer, {
+const store = await parser.parseColumnar(buffer, {
   onProgress: ({ phase, percent }) => console.log(`${phase}: ${percent.toFixed(1)}%`),
 });
 
-console.log(`Parsed ${result.entityCount} entities in ${(performance.now() - t0).toFixed(0)}ms`);
+console.log(`Parsed ${store.entityCount} entities in ${(performance.now() - t0).toFixed(0)}ms`);
 ```
 
-For columnar storage (TypedArray-backed, query-friendly, recommended for models > 10 MB):
+`parseColumnar()` is the canonical STEP parser. It uses TypedArray-backed storage,
+shared scan selection, and on-demand extraction for properties, quantities,
+materials, classifications, documents, and attributes.
+
+`extractDocumentsOnDemand(store, expressId, mutationView?)` folds current native
+document and association edits with the same positional precedence as STEP export.
+Existing normalized document fields keep their casing. Optional target identity and
+`unresolved`/`sourceOrigin` distinguish unreadable metadata and immutable forwarded
+associations when source bytes are absent; such rows do not prove current membership.
 
 ```typescript
 const store = await parser.parseColumnar(buffer);
 
-// store.entities    — typed access by expressId
-// store.properties  — flattened pset table
-// store.quantities  — flattened qset table
-// store.spatialHierarchy.byStorey  — Map<storeyId, Set<elementId>>
+// store.entities    - typed access by expressId
+// store.properties  - flattened pset table
+// store.quantities  - flattened qset table
+// store.spatialHierarchy.byStorey  - Map<storeyId, elementIds[]>
 console.log(`${store.entityCount} entities, schema ${store.schemaVersion}`);
+```
+
+To handle IFC5 (IFCX) files with the same entry point, use `parseAuto`:
+
+```typescript
+import { parseAuto } from '@ifc-lite/parser';
+
+const result = await parseAuto(buffer);
+// result.format is 'ifc' (STEP -> IfcDataStore) or 'ifcx' (JSON -> IfcxParseResult + meshes)
 ```
 
 ## Type-safe entity access
 
-All 776 IFC4 entities (876 for IFC4X3) ship as TypeScript types via the generated schema.
+All 776 IFC4 entities ship as TypeScript types via the generated schema.
 
 ```typescript
 import type { IfcWall, IfcDoor, IfcSlab } from '@ifc-lite/parser';
@@ -73,14 +90,25 @@ const psets = extractPropertiesOnDemand(store, wallId);
 //   [{ name: 'Pset_WallCommon', properties: [{ name: 'FireRating', value: 'REI 60' }, ...] }]
 
 const qsets = extractQuantitiesOnDemand(store, wallId);
+// Pass a native mutation view to resolve current occurrence member Units and dependencies.
+// const currentQsets = extractQuantitiesOnDemand(store, wallId, mutationView);
 //   [{ name: 'Qto_WallBaseQuantities', quantities: [{ name: 'Length', value: 5.0 }, ...] }]
 
 const material = extractMaterialsOnDemand(store, wallId);
 //   { name: 'Concrete C30/37', layers: [{ name: 'Concrete', thickness: 0.15 }, ...] }
 
 const classifications = extractClassificationsOnDemand(store, wallId);
-//   [{ system: 'Uniclass 2015', code: 'Pr_60_10_32', name: 'External walls', ... }]
+// Pass a native mutation view to read current classification edits before export.
+// const currentClassifications = extractClassificationsOnDemand(store, wallId, mutationView);
+//   [{ system: 'Uniclass 2015', identification: 'Pr_60_10_32', name: 'External walls', ... }]
 ```
+
+Current occurrence quantity reads with a native mutation view throw
+`OccurrenceQuantityReadError` when their complete inventory cannot be read within
+the 256-set / 4,096-member / 512-unit-read bounds, a unit record is oversized,
+or a member list is unreadable. Report this as
+unavailable coverage instead of treating it as an empty inventory. Source-only
+two-argument reads retain their existing behavior.
 
 ## Georeferencing
 
@@ -91,27 +119,90 @@ const georef = extractGeoreferencingOnDemand(store);
 
 if (georef?.hasGeoreference) {
   console.log(`CRS: ${georef.projectedCRS?.name}`);
-  console.log(`Origin: ${georef.eastings}, ${georef.northings}, ${georef.orthogonalHeight}`);
-  console.log(`Rotation: ${georef.rotationRadians} rad`);
+  console.log(`Origin: ${georef.mapConversion?.eastings}, ${georef.mapConversion?.northings}, ${georef.mapConversion?.orthogonalHeight}`);
+  console.log(`Grid north: ${georef.mapConversion?.xAxisAbscissa}, ${georef.mapConversion?.xAxisOrdinate}`);
 }
 ```
 
+The exported, immutable `SI_PREFIX_MULTIPLIERS` table maps the exact `IfcSIPrefix`
+enumeration names to their numeric prefix factors. IFC readers and STEP compatibility writers
+share this table; an unknown prefix must be refused rather than treated as 1.
+
+## Read cost data
+
+```typescript
+import { evaluateCostItem, extractCostOnDemand } from '@ifc-lite/parser';
+
+const cost = extractCostOnDemand(store);
+const result = evaluateCostItem(cost, cost.CostItems[0].expressId);
+console.log(result.Amount, result.Currency, result.Diagnostics);
+```
+
+The read model preserves ordered `CostValues`, direct `CostQuantities`, shared
+references, and the original `IfcRelNests`/assignment relationship endpoints.
+Rates use only `IfcCostItem.CostQuantities`; product Qto values are never used as
+an implicit fallback. Direct quantities make the item's values unit costs even
+when `UnitBasis` is absent. IFC4 and IFC4X3 support exact-decimal arithmetic
+(`ADD`, `SUBTRACT`, `MULTIPLY`, `DIVIDE`, plus `MODULO` in IFC4X3 only),
+currencies, compatible `UnitBasis` conversion, and named or `*` nested-category
+totals. The [IFC4X3_ADD2 informal proposition for IfcAppliedValue](https://standards.buildingsmart.org/IFC/RELEASE/IFC4_3/HTML/lexical/IfcAppliedValue.htm)
+requires two positive integer operands for `MODULO`. As a parser extension,
+a single operand passes through unchanged, longer lists fold left to right,
+and decimal or negative operands use truncated remainder with the dividend’s
+sign. Evaluation requires compatible units and currencies and diagnoses zero
+divisors (`DIVISION_BY_ZERO`) and sub-exponent underflow (`INVALID_NUMBER`).
+In IFC4, the parser withholds the result of `MODULO` and reports
+`UNSUPPORTED_APPLIED_VALUE`. Invalid quantities or incompatible dimensions produce diagnostics and
+withhold the total instead of returning a partial result. IFC2X3 cost metadata and legacy
+relationships remain inspectable, with an explicit partial-read diagnostic;
+IFC2X3 evaluation is intentionally unsupported.
+
+## Subpath exports
+
+- `@ifc-lite/parser/browser` exports `WorkerParser`, which runs `parseColumnar()`
+  in a Web Worker on a `SharedArrayBuffer` of the IFC bytes, plus the spare-worker
+  helpers `prepareSpareParser`, `hasSpareParserWorker`, `isSpareParserWorkerWarming`
+  and `releaseSpareParserWorker`. It uses bundler worker imports, so it is browser-only.
+- `@ifc-lite/parser/structural-glyphs` exports `structuralGlyphs(store, extraction)`,
+  which turns the supports and loads of an `extractStructuralOnDemand()` result into a
+  plain-data glyph list. Every glyph carries a kind, position and source entity.
+  Supports, forces and moments carry a direction, displacements may carry one,
+  and forces and moments also carry a magnitude.
+
 ## Performance
 
-| Model size | Parse time |
-|---:|---:|
-| 10 MB | ~100–200 ms |
-| 50 MB | ~600–700 ms |
-| 200 MB | ~2.5–3 s |
-
-- Tokenization: ~1,259 MB/s on M1/M2 laptops
-- Bundle: ~200 KB gzipped (schema registry included)
-- Memory: TypedArray columnar storage
+Storage is TypedArray-backed and columnar, and properties are extracted on
+demand. Measured load times (stamped from the committed benchmark baseline)
+and the separately measured WASM bundle size live in the
+[Performance guide](https://ifclite.dev/docs/guide/performance/).
 
 ## API
 
-See the [Parsing Guide](https://louistrue.github.io/ifc-lite/guide/parsing/) and [API Reference](https://louistrue.github.io/ifc-lite/api/typescript/#ifc-liteparser).
+See the [Parsing Guide](https://ifclite.dev/docs/guide/parsing/) and [API Reference](https://ifclite.dev/docs/api/typescript/#ifc-liteparser).
 
 ## License
 
 [MPL-2.0](../../LICENSE)
+
+`effectiveMetadataRecord(store, expressId, mutationView?)` is the shared native
+metadata read primitive used by classification, document and viewer structural
+consumers. It returns the current EXPRESS class/attributes, applies native edit
+markers and named/positional precedence, and invalidates cached source fields
+when the model's source transport changes. It never reads retained source-byte
+closures when the current store has no source bytes.
+
+Structural extraction retains its existing `StructuralExtractionView.readEntity`
+callback. Applied loads and supports now use that same current record callback;
+the native configuration walk keeps its depth, path-cycle and work bounds and
+reports dropped slots and truncation. Existing normalized structural DTO casing
+is unchanged. IFC2X3-only divergences remain the native reader's documented
+best-effort boundary.
+
+`extractStructuralOnDemand(store, view?)` also exposes model-local EXPRESS
+references as `analysisModels[].OrientationOf2DPlane` and `SharedPlacement`,
+`activities[].CausedBy` and `VaryingAppliedLoadLocation`, and
+`members[].VaryingThicknessLocation`. IFC2X3 varying actions retain ordered
+load reference ids in `SubsequentAppliedLoads`; varying surface members retain
+numeric stations in `SubsequentThickness`. Attributes absent from the file's
+schema are `undefined`. Resolve these ids within the same model; load-reference
+arrays preserve station order and repeated references.

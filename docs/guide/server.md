@@ -8,7 +8,7 @@ The IFClite server processes IFC files on a high-performance Rust backend, provi
 
 - **Content-Addressable Caching** - Same file = instant response (skip upload entirely)
 - **Parallel Processing** - Multi-core geometry extraction with Rayon
-- **Parquet Format** - 15-50x smaller payloads than JSON
+- **Parquet Format** - smaller payloads than JSON (see [Performance](performance.md))
 - **SSE Streaming** - Progressive geometry for immediate rendering
 - **Full Data Model** - Properties, quantities, and spatial hierarchy computed upfront
 
@@ -77,21 +77,27 @@ flowchart TB
     ```bash
     docker run -p 3001:8080 \
       -v ifc-cache:/app/cache \
-      ghcr.io/louistrue/ifc-lite-server
+      ghcr.io/ltplus-ag/ifc-lite-server
     ```
 
 === "Native Binary"
 
     ```bash
-    npx @ifc-lite/server-bin
+    PORT=3001 npx @ifc-lite/server-bin
     ```
 
 === "From Source"
 
     ```bash
     cd apps/server
-    cargo run --release
+    PORT=3001 cargo run --profile server-release
     ```
+
+The server listens on port 8080 unless `PORT` is set; the commands above use
+3001 so the client below reaches all three. Build from source with
+`--profile server-release`: the workspace's plain `release` profile aborts on
+panic, so one malformed upload would stop the whole server instead of failing
+one request.
 <!-- markdownlint-enable MD046 -->
 
 ### 2. Connect from Client
@@ -111,7 +117,7 @@ console.log('Server status:', health.status);
 ### 3. Parse a File
 
 ```typescript
-// Parquet format (15x smaller than JSON)
+// Parquet format (a smaller payload than JSON)
 const result = await client.parseParquet(file);
 
 console.log(`Meshes: ${result.meshes.length}`);
@@ -126,27 +132,84 @@ console.log(`From cache: ${result.stats.from_cache}`);
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/v1/parse` | POST | Full parse, JSON response |
-| `/api/v1/parse/parquet` | POST | Full parse, Parquet response (15x smaller) |
-| `/api/v1/parse/parquet/optimized` | POST | Optimized Parquet (50x smaller) |
+| `/api/v1/parse/parquet` | POST | Full parse, Parquet response (smaller than JSON); `?data_model_entities=rooted` writes the [rooted-only data model](#rooted-only-entities-table-opt-in) |
+| `/api/v1/parse/parquet/optimized` | POST | Optimized Parquet (quantized and deduplicated, smaller again); also produces the data model, like `/parse/parquet`; `?sha256=` replays a cache hit with no upload; `?data_model_entities=rooted` writes the [rooted-only data model](#rooted-only-entities-table-opt-in) |
 | `/api/v1/parse/stream` | POST | Streaming JSON (SSE) |
-| `/api/v1/parse/parquet-stream` | POST | Streaming Parquet (SSE) |
+| `/api/v1/parse/parquet-stream` | POST | Streaming Parquet (SSE); `?sha256=` replays a cache hit with no upload; `?parquet_layout=shared-shapes&stream_shapes=cross-batch` shares shapes across batches (see [below](#sharing-across-stream-batches-opt-in)); `?data_model_entities=rooted` fills the [rooted-only data model](#rooted-only-entities-table-opt-in) |
 | `/api/v1/parse/metadata` | POST | Quick metadata only (no geometry) |
+
+All parse endpoints that return geometry also surface the 2D symbol stream
+(`IfcAnnotation` + `IfcGrid`), matching `@ifc-lite/parser`. The JSON and SSE
+responses carry it inline as `symbolic_data` (in the `complete` event for the
+streaming variants); the binary Parquet transports expose it by cache key via
+`/api/v1/parse/symbolic/{key}` (see below).
+
+Every geometry endpoint's `ModelMetadata` carries `length_unit_scale` (factor to
+convert model length values to metres, e.g. `0.001` for millimetres) and, when
+the model has an `IfcMapConversion` / `IfcProjectedCRS`, a `georeferencing`
+object (CRS name, datum, false eastings/northings, orthogonal height, grid-north
+rotation, and a local→map 4×4 matrix) — matching `@ifc-lite/parser`. For the
+JSON/SSE endpoints it's on `metadata`; for the Parquet endpoints it's in the
+`X-IFC-Metadata` header.
 
 ### Cache Endpoints
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/api/v1/cache/check/{hash}` | GET | Check if file is cached (200 or 404) |
+| `/api/v1/cache/check/{hash}` | GET | Check if file is cached (200 or 404); pass the same `data_model_entities` the upload would, since a hit requires that data model |
 | `/api/v1/cache/geometry/{hash}` | GET | Fetch cached geometry (no upload) |
-| `/api/v1/cache/{key}` | GET | Retrieve cached JSON result |
-| `/api/v1/parse/data-model/{key}` | GET | Fetch cached data model |
+| `/api/v1/cache/{key}` | GET | Retrieve the cached `POST /api/v1/parse` result for the `cache_key` that route returned, with `stats.from_cache: true` (404 when that route has not cached one) |
+| `/api/v1/cache/{key}` | DELETE | Evict every cached representation of the source file that `cache_key` names (`200` with `{ key, deleted }`; `deleted: 0` when nothing was cached) |
+| `/api/v1/parse/data-model/{key}` | GET | Fetch cached data model (200 hit; 202 a fill is running right now for this key; 400 the fill refused the model, with the reason in the body; 404 nothing cached and nothing filling it); `?data_model_entities=rooted` fetches the rooted-only variant |
+| `/api/v1/parse/symbolic/{key}` | GET | Fetch 2D symbol data (`IfcAnnotation` + `IfcGrid`) as JSON (200 hit; 202 a parse that writes it is running right now; 404 nothing cached and nothing writing it) |
 
 ### Utility Endpoints
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/` | GET | API information |
-| `/api/v1/health` | GET | Health check |
+| `/api/v1/health` | GET | Health check (liveness; always open) |
+| `/api/v1/ready` | GET | Readiness probe (503 while the memory breaker is shedding load) |
+| `/api/v1/metrics` | GET | Prometheus text metrics (`404` unless `IFC_METRICS_ENABLED` is `1` or `true`); behind the bearer token when one is set, so a request without it gets `401` first |
+
+!!! note "One key for `GET` and `DELETE /api/v1/cache/{key}`"
+    Both methods take the same `{key}`: the request `cache_key` a parse
+    returned (`result.cache_key` from `POST /api/v1/parse`, or the `cache_key`
+    in a Parquet response's `X-IFC-Metadata` header). That is the file's
+    SHA-256, then `-{opening_filter}`, then `-q{level}` for a non-default
+    tessellation quality, then `-layers` for a parse sent with
+    `layer_slicing=true`, e.g. `71c9…34c9-default` or `71c9…34c9-ignore_all-qhigh`.
+    Both resolve it through the same function, so a key one accepts the other
+    accepts, and anything else (a bare SHA-256, an internal storage key with a
+    `-json-v9` or `-parquet-v8` suffix) is a `400 BAD_REQUEST` from both.
+    `GET` returns the entry for that exact variant. `DELETE` removes every
+    variant of that source file (all opening filters, quality levels and
+    transports), since they are all derived from one file. Before #5750
+    `DELETE` took the bare SHA-256 instead; pass the `cache_key` now.
+
+    A cache `GET` decodes and re-encodes the whole stored model, so a hit holds
+    a parse admission slot, like a parse does: under load it can answer
+    `503 OVERLOADED` with a `Retry-After` header. A miss is answered without one.
+
+!!! note "Cache reads are admitted too"
+    Every route that hands back a stored model (`GET /api/v1/cache/{key}`,
+    `/cache/geometry/{hash}`, `/parse/data-model/{key}`,
+    `/parse/symbolic/{key}`, and the `?sha256=` probes) is charged to the
+    admission budget for the stored entry's size until the client has read
+    the whole response, so a hit can answer `503 OVERLOADED` with
+    `Retry-After` under memory pressure. A read that only copies the entry out
+    needs no parse slot, so it does not wait behind a running parse.
+    `GET /api/v1/cache/check/{hash}` and every miss read no stored content and
+    are never shed. A stored entry that turns out to be damaged is a miss
+    (`404` on these routes, a re-parse on an upload) and is dropped from the
+    cache, so the next `cache/check` reports it absent and the client uploads.
+
+!!! note "Optional bearer-token auth"
+    When `IFC_SERVER_API_TOKEN` (or `API_TOKEN`) is set, all parse and cache
+    endpoints require an `Authorization: Bearer <token>` header and return 401
+    otherwise. The `/`, `/api/v1/health`, and `/api/v1/ready` probes stay open
+    so health checks keep working. When unset (the default), all routes are
+    open and the server logs a startup warning that it is unauthenticated.
 
 ## Client SDK
 
@@ -157,15 +220,24 @@ import { IfcServerClient } from '@ifc-lite/server-client';
 
 const client = new IfcServerClient({
   baseUrl: 'http://localhost:3001',
-  timeout: 300000  // 5 minutes (default)
+  timeout: 300000,  // 5 minutes (default)
+  token: 'my-token' // optional; sent as `Authorization: Bearer <token>`
 });
 ```
 
+Set `token` when the server runs with `IFC_SERVER_API_TOKEN`; without it the
+parse and cache routes answer `401`.
+
 ### Parse Methods
+
+Pass an `AbortSignal` in the parse options to cancel a request or stop reading
+its response. The client's request timeout still applies. If the caller cancels
+a Parquet cache probe, the client stops without starting an upload.
+
 
 #### parseParquet (Recommended)
 
-Best for most use cases - 15x smaller payloads than JSON.
+Best for most use cases - smaller payloads than JSON.
 
 ```typescript
 const result = await client.parseParquet(file);
@@ -181,7 +253,7 @@ const result = await client.parseParquet(file);
 
 #### parseParquetOptimized
 
-50x smaller payloads using integer quantization (0.1mm precision).
+Smaller payloads than `parseParquet`, using integer quantization (0.1mm precision) and mesh deduplication.
 
 ```typescript
 const result = await client.parseParquetOptimized(file);
@@ -189,7 +261,69 @@ const result = await client.parseParquetOptimized(file);
 // Same as parseParquet but with:
 // - Integer vertex quantization (0.1mm precision)
 // - Byte colors (0-255 instead of 0-1)
-// - Mesh deduplication (instancing)
+// - Mesh deduplication (instancing), rotation-aware: repeated occurrences of
+//   one shape at different orientations (e.g. IfcMappedItem reuse) share one
+//   template mesh, placed per instance by an origin + a 3x3 rotation
+```
+
+#### Which frame the meshes are in
+
+The one-shot parse responses and the Parquet metadata headers carry
+`mesh_coordinate_space`, declaring what the server subtracted before writing
+the f32 vertices:
+
+| Value | What was subtracted |
+|---|---|
+| `site_local` | the `IfcSite` placement's translation, and its rotation removed (`site_transform` puts it back) |
+| `model_rtc` | a detected model-level anchor, reported as `metadata.coordinate_info.origin_shift`; no rotation removed |
+| `raw_ifc` | nothing; vertices are in raw IFC world space |
+
+The field is typed `MeshCoordinateSpace | undefined` (it was `string` until
+the union landed), so a `switch` over the three tiers is exhaustive and a typo
+in a comparison is a compile error. Two things make absence load-bearing rather
+than a nuisance:
+
+- a server older than the tag sends nothing;
+- a server that sends a value outside the three has it DROPPED by the client,
+  with a console warning, rather than handed on looking like a tier. The Rust
+  side spells the tag `site_local` / `model_rtc` / `raw_ifc` and its own
+  deserializer rejects anything else, so a fourth value means a producer that
+  hand-rolled the JSON.
+
+So handle `undefined`; do not read it as `raw_ifc`.
+
+**The streaming API carries no tag at all.** `parseParquetStream`'s events and
+its `ParquetStreamResult` have no `mesh_coordinate_space` field, so a streamed
+model gives you no way to learn which frame its vertices are in. Use one of the
+one-shot methods when you need to know. This gap is tracked on issue #4611.
+
+```typescript
+import {
+  asMeshCoordinateSpace,
+  MESH_COORDINATE_SPACES,
+  withNarrowedCoordinateSpace,
+  type MeshCoordinateSpace,
+} from '@ifc-lite/server-client';
+
+const result = await client.parseParquet(file);
+if (result.mesh_coordinate_space === 'site_local') {
+  // `site_transform` is the IfcSite placement to put back to reach world space.
+  console.log(result.site_transform);
+}
+
+// From a string you obtained elsewhere (a config value, another server):
+const fromConfig: unknown = 'model_rtc';
+const space: MeshCoordinateSpace | undefined = asMeshCoordinateSpace(fromConfig);
+
+// For a wire object you parsed yourself, e.g. a cached JSON body. MUTATES the
+// object and returns it with the tag retyped, dropping an unrecognised one:
+const cachedBody = '{"mesh_coordinate_space":"raw_ifc"}';
+const checked = withNarrowedCoordinateSpace<{ mesh_coordinate_space?: unknown }>(
+  JSON.parse(cachedBody)
+);
+
+// readonly ['site_local', 'model_rtc', 'raw_ifc']
+console.log(space, checked.mesh_coordinate_space, MESH_COORDINATE_SPACES);
 ```
 
 #### parseParquetStream
@@ -197,9 +331,22 @@ const result = await client.parseParquetOptimized(file);
 Progressive rendering for large files (>50MB).
 
 ```typescript
+import type { MeshData as ServerMeshData } from '@ifc-lite/server-client';
+
+// Server meshes use snake_case fields (express_id); map them into the
+// renderer's camelCase MeshData shape before uploading.
+const toRendererMesh = (m: ServerMeshData) => ({
+  expressId: m.express_id,
+  ifcType: m.ifc_type,
+  positions: m.positions,
+  normals: m.normals,
+  indices: m.indices,
+  color: m.color,
+});
+
 const streamResult = await client.parseParquetStream(file, (batch) => {
   // Called for each geometry batch
-  renderer.addMeshes(batch.meshes);
+  renderer.addMeshes(batch.meshes.map(toRendererMesh));
 });
 
 // Or use async iterator
@@ -209,7 +356,7 @@ for await (const event of client.parseStream(file)) {
       console.log(`Processing ~${event.total_estimate} entities`);
       break;
     case 'batch':
-      renderer.addMeshes(event.meshes);
+      renderer.addMeshes(event.meshes.map(toRendererMesh));
       break;
     case 'progress':
       console.log(`${event.processed}/${event.total}`);
@@ -221,6 +368,11 @@ for await (const event of client.parseStream(file)) {
 }
 ```
 
+`/parse/stream` caches nothing, so its `complete` event carries no
+`cache_key`. It used to carry the file's bare SHA-256, which named no cache
+entry (`GET /api/v1/cache/{key}` refuses it with a `400`); use `parse()` or
+the Parquet routes when you need a key to fetch by later.
+
 #### getMetadata
 
 Quick metadata extraction without geometry processing.
@@ -229,48 +381,174 @@ Quick metadata extraction without geometry processing.
 const metadata = await client.getMetadata(file);
 
 // Returns:
-// - schema_version: 'IFC2X3' | 'IFC4' | 'IFC4X3'
+// - schema_version: string (e.g. 'IFC2X3', 'IFC4', 'IFC4X3')
 // - entity_count: number
-// - geometry_entity_count: number
-// - coordinate_info: { origin_shift, is_geo_referenced }
+// - geometry_count: number  // geometry jobs a default parse schedules (#8341)
+// - file_size: number
+// - oversized_id_count?: number  // records the scan refused (#3395)
+// - malformed_record_found?: boolean  // a record was dropped (#3695)
+```
+
+The last two report that `entity_count` covers less than the file declares:
+`oversized_id_count` is how many records were skipped for an instance name
+too large to represent, and `malformed_record_found` means the scan dropped at least one
+record with no terminating `;` of its own (an unterminated or unescaped
+string, an unterminated comment, or a truncated upload), so the count covers
+less than the file declares.
+
+Both are **optional**, and absence is not the same as zero. A server older
+than these fields sends neither, which means "not scanned for" — never
+"clean". Branch on presence before reading the value:
+
+```typescript
+const metadata = await client.getMetadata(file);
+if (metadata.malformed_record_found) {
+  console.warn('This file is truncated — the counts above are partial.');
+} else if (metadata.malformed_record_found === undefined) {
+  console.warn('This server does not check; the counts may still be partial.');
+}
 ```
 
 ### Cache Methods
 
 #### Checking Cache Before Upload
 
-The SDK automatically checks cache before uploading, but you can do it manually:
+`parseParquet` hashes the file client-side and checks the server cache
+before uploading, so re-parsing the same file skips the upload automatically:
 
 ```typescript
-// Compute file hash
-const hash = await client.computeFileHash(file);
-
-// Check if cached
-const cached = await client.getCached(hash);
-if (cached) {
-  console.log('File already processed!');
-  return cached;
-}
-
-// Upload if not cached
+// Automatic: parseParquet computes the SHA-256 and does the cache check
+// internally, returning the cached result without re-uploading on a hit.
 const result = await client.parseParquet(file);
 ```
 
+To retrieve a previously processed result later, keep its `cache_key`. Re-calling
+`parseParquet` serves the geometry straight from the cache; fetch the cached data
+model (properties + spatial hierarchy) with `fetchDataModel`:
+
+```typescript
+// Geometry: re-calling parseParquet returns the cached result without re-upload.
+const result = await client.parseParquet(file);
+
+// Data model (properties + hierarchy) for a known cache key:
+const controller = new AbortController();
+const dataModelBuffer = await client.fetchDataModel(result.cache_key, { signal: controller.signal });
+```
+
+`getCached(key)` is the lower-level lookup for the JSON `parse()` cache: pass
+it the `cache_key` a `parse()` call returned and it returns that
+`ParseResponse`, or `null` if the server has not cached one. It is not the
+retrieval path for Parquet geometry. The same `cache_key` is what
+`DELETE /api/v1/cache/{key}` takes to evict the file (see Cache Endpoints);
+a bare SHA-256 is refused by both with `400 BAD_REQUEST`.
+
 #### Fetching Data Model
 
-Properties and spatial hierarchy are computed in parallel and cached:
+Properties and spatial hierarchy are computed in parallel and cached. Both
+`/parse/parquet` and `/parse/parquet/optimized` write the data model
+synchronously, BEFORE their response goes out, so a fetch right after either
+one returns is already a hit; only the streaming route (`/parse/parquet-stream`)
+fills it in the background. That fill starts when the stream starts and runs
+beside it, so it may finish before or after the `complete` event. It is the one case
+`GET /api/v1/parse/data-model/{key}` answers `202` for (a fill genuinely
+running for that key — keep polling). A fill that refused the model (a table
+over its size budget) leaves a `400` with the reason, and `fetchDataModel`
+rejects with it. Everything else is `404`: no data model
+was ever written for that key and none is in flight, so a client should stop
+polling rather than retry forever. Both `fetchDataModel` and `fetchSymbolic` return
+`null` for a missing cache entry (404) or when all attempts report pending (202).
+HTTP errors, exhausted network/timeout retries, decoding errors, and caller
+cancellation reject the promise. Pass `{ maxRetries, signal }` as the second
+argument to cancel an in-flight request or retry delay; the numeric retry-count
+form remains supported. Catch failures when properties or symbols are optional.
+
+`fetchDataModel` treats `404` as terminal:
+
+```typescript
+import { decodeDataModel } from '@ifc-lite/server-client';
+
+const result = await client.parseParquet(file);
+
+// After parseParquet/parseParquetOptimized this is already cached; after the
+// streaming route it may still be 202 for a moment, so fetchDataModel polls
+// on 202 and gives up on 404.
+try {
+  const dataModel = await client.fetchDataModel(result.cache_key);
+
+  if (dataModel) {
+    const decoded = await decodeDataModel(dataModel);
+    console.log(`Entities: ${decoded.entities.size}`);
+    console.log(`Property sets: ${decoded.propertySets.size}`);
+  }
+} catch (error) {
+  console.warn('Optional model properties are unavailable; keep the geometry:', error);
+}
+
+```
+
+#### Rooted-only entities table (opt-in)
+
+By default the data model's entities table carries every STEP instance in the
+file. On a large model most of those rows are geometry and property plumbing
+with no GlobalId (`IfcPolyLoop`, `IfcFace`, `IfcCartesianPoint`,
+`IfcPropertySingleValue`, ...), and that one table can outweigh the optimized
+geometry. A client that only ever looks up objects can ask for
+`data_model_entities=rooted` (issue #6034): the entities table then carries
+
+- every rooted entity (`IfcRoot` subtypes, the rows with a GlobalId), and
+- every non-rooted instance another table of the same data model references by
+  id: the `IfcMaterial`, layer, profile and constituent sets and usages the
+  materials table names, and the `RelatingMaterial` / `RelatingClassification`
+  / `RelatingDocument` of every relationship row.
+
+So every id the relationships, property, quantity, material, classification,
+document and spatial tables name still resolves in the entities table. Those
+tables are byte-identical to the default payload's, `entity_id`s are unchanged,
+and the kept rows stay in file order. The response header's
+`data_model_stats.entity_count` still counts the whole model, in both variants.
+
+Asking for it is also the cheaper way to parse a large model. The narrowing is
+applied before the entity metadata is built, not after (issue #9582), so a
+rooted request never materialises the rows it is going to drop. Measured on the
+real route, a rooted parse of a large architectural model peaks at roughly half
+the server's resident memory and finishes materially sooner than the default
+variant; the table it produces is the same one either way, byte for byte. The
+harness and the measured deltas are in `scripts/perf/README.md` under #9582.
+
+The two variants are separate cache entries (`-datamodel-v9` and
+`-datamodel-rooted-v9`), and each is served only to a request that names it, so
+send the SAME value to the parse route, to `/cache/check`, and to
+`GET /api/v1/parse/data-model/{key}`. A rooted parse writes only the rooted
+table; fetching without the parameter afterwards asks for the full one and
+gets `404`. A parse that finds its geometry cached but not the requested
+variant's data model re-parses, as it does for a data model that predates the
+current payload version.
+
+```typescript
+const options = { dataModelEntities: 'rooted' } as const;
+const optimized = await client.parseParquetOptimized(file, options);
+const rootedDataModel = await client.fetchDataModel(optimized.cache_key, options);
+```
+
+#### Fetching Symbolic Data
+
+Symbolic fill records may include `geometry_item_id` for an unambiguous direct
+fill item. Combine it with `express_id` and model identity to match a mesh;
+absence means the occurrence is not qualified for that match. This provenance
+supports 3D overlay routing without removing fills from 2D drawing output.
+
+The JSON (`parse`) and streaming endpoints return the 2D symbol stream
+(`IfcAnnotation` + `IfcGrid`) inline as `symbolic_data`. The binary Parquet
+endpoints (`parseParquet`, `parseParquetOptimized`) can't carry it inline —
+fetch it by cache key instead:
 
 ```typescript
 const result = await client.parseParquet(file);
 
-// Data model might still be processing
-// Use polling to wait for it
-const dataModel = await client.fetchDataModel(result.cache_key);
-
-if (dataModel) {
-  const decoded = await decodeDataModel(dataModel);
-  console.log(`Entities: ${decoded.entities.size}`);
-  console.log(`Property sets: ${decoded.propertySets.size}`);
+const symbols = await client.fetchSymbolic(result.cache_key);
+if (symbols) {
+  console.log(`Grid axes: ${symbols.grid_axes.length}`);
+  console.log(`Annotations: ${symbols.polylines.length} polylines, ${symbols.texts.length} labels`);
 }
 ```
 
@@ -280,8 +558,9 @@ if (dataModel) {
 // Health check
 const health = await client.health();
 
-// Compress file before upload (optional, saves bandwidth)
-const compressed = await client.compressGzip(file);
+// parse() gzip-compresses every upload. parseParquet() compresses too,
+// except for files over 50 MiB or a base URL containing localhost/127.0.0.1;
+// parseParquetStream() uploads uncompressed.
 
 // Check Parquet decoder availability
 const available = await client.isParquetSupported();
@@ -289,9 +568,19 @@ const available = await client.isParquetSupported();
 
 ## Data Model
 
-The server computes a complete data model including:
+The server computes a complete data model including entities, property sets,
+quantity sets, relationships, spatial hierarchy, and — matching `@ifc-lite/parser`
+— per-element **classifications** (`IfcClassificationReference`), **materials**
+(`IfcMaterialLayerSet` layers with metre thicknesses), and **documents**
+(`IfcDocumentReference`). The latter three are exposed as flat, element-keyed
+arrays on the decoded `DataModel` (`classifications`, `materials`, `documents`)
+and decode to empty arrays when served by an older server/cache.
 
 ### Entities
+
+One row per STEP instance in the file, or only the rooted ones plus the
+instances other tables reference with `data_model_entities=rooted` (see
+[Rooted-only entities table](#rooted-only-entities-table-opt-in)).
 
 ```typescript
 interface EntityMetadata {
@@ -301,6 +590,8 @@ interface EntityMetadata {
   name?: string;
   description?: string;
   object_type?: string;
+  tag?: string;              // element Tag; absent from older servers
+  predefined_type?: string;  // PredefinedType token, dots stripped
   has_geometry: boolean;
 }
 ```
@@ -318,6 +609,9 @@ interface Property {
   property_name: string;
   property_value: string;
   property_type: string;
+  data_type?: string;        // raw IFC value type, e.g. 'IFCLENGTHMEASURE'
+  data_type_mixed?: true;    // IfcPropertyTableValue: no single data_type
+  values?: string[];         // candidate values of a multi-valued property
 }
 ```
 
@@ -338,6 +632,33 @@ interface Quantity {
 }
 ```
 
+### Relationships
+
+One row per (relating, related) pair: an `IfcRel*` record naming several
+related objects is flattened into one row each, so the same `rel_id` can appear
+on several rows.
+
+```typescript
+interface Relationship {
+  rel_type: string;      // e.g. 'IFCRELAGGREGATES', as declared in the file
+  relating_id: number;
+  related_id: number;
+  rel_id?: number;       // express id of the IfcRel entity
+}
+```
+
+`rel_id` is what a Parquet or DuckDB export writes as `RelId`, and what
+identifies the record to delete or edit. Two cases where it is not a live
+express id:
+
+- **Absent** (`undefined`) when the server predates the `datamodel-v6` payload,
+  which is where the column was added. Consumers fall back to `0`; the viewer
+  warns once naming the column, since every id reading 0 otherwise looks like a
+  normal graph.
+- **`0`** on the synthetic `TYPEHASPROPERTYSETS` rows. Those are read off
+  `IfcTypeObject.HasPropertySets` to attach a type's own property sets, and no
+  IFC entity declares them, so there is no id to carry.
+
 ### Spatial Hierarchy
 
 ```typescript
@@ -351,11 +672,15 @@ interface SpatialHierarchy {
 }
 
 interface SpatialNode {
-  id: number;
-  name: string;
-  type: string;
-  children: SpatialNode[];
+  entity_id: number;
+  parent_id: number;
+  level: number;
+  path: string;
+  type_name: string;
+  name?: string;
   elevation?: number;
+  children_ids: number[];
+  element_ids: number[];
 }
 ```
 
@@ -363,7 +688,7 @@ interface SpatialNode {
 
 The server uses Apache Parquet for efficient binary serialization.
 
-### Standard Format (15x Smaller)
+### Standard Format
 
 ```text
 [mesh_table][vertex_table][index_table]
@@ -373,7 +698,100 @@ The server uses Apache Parquet for efficient binary serialization.
 - **Vertex Table**: x, y, z (Float32), nx, ny, nz (Float32)
 - **Index Table**: i0, i1, i2 (Uint32 triangle indices)
 
-### Optimized Format (50x Smaller)
+#### Shared-shape layout (opt-in)
+
+`POST /api/v1/parse/parquet` and `/parse/parquet-stream` accept
+`?parquet_layout=shared-shapes`. Occurrences of one shape — repeated furniture,
+pipe runs, structural members — then share a single block of vertices instead of
+each carrying a full copy, and the mesh table gains nine `rot0..rot8` columns
+(row-major 3x3, Float32) placing each occurrence. Sharing runs in the same two
+stages `/parse/parquet/optimized` uses (issue #5130): rotation-aware
+`IfcMappedItem`/`IfcRepresentationMap` placement first, then a content hash of
+each remaining occurrence's vertex/index buffers, so bit-identical repeats with
+no instancing metadata at all still collapse onto one shape:
+
+```text
+world_vertex = origin + R * position
+```
+
+Both values in the same Y-up metres frame as the positions. On a model with
+repeats the geometry payload is markedly smaller (a server test holds it to at
+most 40% of the default layout on a real architectural model); a model with
+nothing to share is unchanged apart from the identity rotation columns.
+
+**It is opt-in, and it must stay that way.** The layout renders incorrectly on a
+client that does not apply the rotation — every occurrence of a shared shape
+lands at the template's placement — and this format carries no version marker
+such a client could reject, so the server cannot produce it unless the request
+says the client understands it. Omit the parameter and you get the layout above,
+byte for byte.
+
+Two further consequences:
+
+- **`origin_x/y/z` must be read.** On the default layout from a stock server it
+  is zero on every row, so a decoder could ignore it and be accidentally right.
+  Under `shared-shapes` it carries the placement.
+- **Send the same parameter to `/cache/check/{hash}` and
+  `/cache/geometry/{hash}`.** The two layouts are cached separately
+  (`-parquet-v8` / `-parquet-v9`) and never cross-serve, so a check that omits
+  it answers about the other entry. `@ifc-lite/server-client` does this for you.
+
+#### Sharing across stream batches (opt-in)
+
+On `/parse/parquet-stream`, `shared-shapes` alone shares nothing: every batch
+decodes on its own, so a shape is re-sent in every batch it occurs in, and the
+streamed model is barely smaller than the default layout. Add
+`&stream_shapes=cross-batch` (issue #5407) and the stream shares across batches
+the way `/parse/parquet` shares across the whole model, while still streaming:
+
+```bash
+curl -N -X POST -F "file=@model.ifc" \
+  "$SERVER/api/v1/parse/parquet-stream?parquet_layout=shared-shapes&stream_shapes=cross-batch"
+```
+
+A batch then carries only the shapes no earlier batch sent. Its mesh rows'
+`vertex_start` / `index_start` index the vertex and index rows of the WHOLE
+stream so far, so a row can point back into an earlier batch, and every `batch`
+event states where its own tables start:
+
+```json
+{"type":"batch","batch_number":3,"mesh_count":1000,"data":"...","vertex_base":81234,"index_base":402111}
+```
+
+`index_base` counts indices (three per index-table row), the unit of
+`index_start`. A client appends each batch's vertex and index tables at those
+bases and decodes the batch's mesh rows against everything it holds. It must
+refuse a batch whose base is not what it has received: that is a dropped or
+reordered batch.
+
+- **Why a second opt-in.** A client that sends only `shared-shapes` decodes each
+  batch against that batch's own tables; a row pointing into an earlier batch
+  would read out of range, or as another shape's vertices. The bases double as
+  the server's acknowledgement: a server that predates the parameter ignores it
+  and sends no bases, and each batch then decodes on its own as before.
+- **Requires `parquet_layout=shared-shapes`.** Without the rotation columns
+  nothing can be placed, so `stream_shapes=cross-batch` on the default layout
+  answers `400`. Every other route ignores the parameter.
+- **Cache.** Both stream modes fill the same `-parquet-v9` entry, a whole-model
+  blob with one row group per batch, which `/cache/geometry/{hash}` serves and
+  `decodeParquetGeometry` decodes either way. A cache hit replays to a
+  cross-batch client batch by batch, bases included. A batch-local client
+  cannot be handed rows that point backwards, so it receives an entry a
+  cross-batch stream wrote as a single batch: correct, only not progressive.
+- **Bounded server memory.** No occurrence outlives the batch it arrived in.
+  What persists across batches is, per distinct shape, where it landed (40
+  bytes, whatever the shape's size), and, per instanced representation, the one
+  template mesh its later rotated occurrences are verified against, capped at
+  256 MiB in total. Past the cap a representation is simply not carried forward:
+  its later occurrences are shared within their batch or by content hash
+  instead. Sharing degrades; correctness and the bound do not.
+- **Client memory.** The client keeps the distinct shapes the stream sent,
+  which is the size of the shared payload, not of the model.
+
+`@ifc-lite/server-client`'s `parseParquetStream` sends the opt-in and decodes
+both kinds of batch.
+
+### Optimized Format
 
 ```text
 [instance_table][mesh_table][material_table][vertex_table][index_table]
@@ -398,7 +816,7 @@ import {
 const meshes = await decodeParquetGeometry(parquetBuffer);
 
 // Optimized Parquet (with vertex dequantization)
-const meshes = await decodeOptimizedParquetGeometry(parquetBuffer, 10000);
+const optimizedMeshes = await decodeOptimizedParquetGeometry(parquetBuffer, 10000);
 
 // Data model
 const dataModel = await decodeDataModel(dataModelBuffer);
@@ -411,10 +829,58 @@ const dataModel = await decodeDataModel(dataModelBuffer);
 Cache keys are derived from file content:
 
 ```
-{SHA256}-parquet-v2         # Geometry
-{SHA256}-parquet-metadata-v2  # Metadata header
-{SHA256}-datamodel-v2        # Properties & hierarchy
+# {filter} is the opening filter (e.g. "default"); a non-default tessellation
+# quality appends a "-q{level}" suffix after it, and layer_slicing=true a
+# "-layers" suffix after that
+{SHA256}-{filter}-json-v9             # POST /parse JSON response
+{SHA256}-{filter}-parquet-v8          # Geometry (default layout)
+{SHA256}-{filter}-parquet-v9          # Geometry (parquet_layout=shared-shapes)
+{SHA256}-{filter}-parquet-metadata-v6 # Metadata header
+{SHA256}-{filter}-datamodel-v9        # Properties & hierarchy
+{SHA256}-{filter}-datamodel-rooted-v9 # Same, rooted-only entities table (data_model_entities=rooted)
+{SHA256}-{filter}-symbolic-v5         # 2D symbol stream
+
+# POST /parse/parquet/optimized has its own pair (issue #3889): the optimized
+# payload is quantized and deduplicated, so a hit on one route must never
+# satisfy the other. Both pairs are built from the same geometry pipeline, so
+# a bump of -parquet-v8 almost always needs a bump of -parquet-optimized-v3.
+# It shares the flat route's -datamodel-v9 above rather than having a data
+# model of its own: since #5129 this route writes one too, gated on
+# has_current_data_model before a replay (the same #3869 rule the flat route
+# already applied, now also checked by the ?sha256= probe below) so a hit
+# warmed before that change re-parses instead of replaying a geometry-only
+# entry with no data model behind it.
+# The optimized key ignores parquet_layout: this route has only ever emitted
+# one payload shape, so there is no second namespace to select between.
+{SHA256}-{filter}-parquet-optimized-v3          # Optimized geometry
+{SHA256}-{filter}-parquet-optimized-metadata-v4 # Optimized metadata header (v3: data_model_stats, #5129; v4: header-only schema_version, #7691)
 ```
+
+The two geometry keys are LAYOUTS, not versions: they coexist, and a request
+reaches one or the other according to its `parquet_layout` parameter (below).
+They never cross-serve, because the shared-shape layout renders incorrectly on
+a client that does not know to apply its rotation columns.
+
+The `{SHA256}` half is what a client can supply itself, and three endpoints let
+it: `GET /api/v1/cache/check/{hash}`, `POST /api/v1/parse/parquet-stream?sha256=`
+and (issue #5128) `POST /api/v1/parse/parquet/optimized?sha256=` (above). A
+client-supplied hash is a SELECTOR for entries that already exist and nothing
+more: it never causes a parse or a write, and on a request that also carries a
+file body it is discarded in favour of hashing that body. Both `?sha256=`
+probes additionally require it to be 64 lowercase hex characters and answer
+`400` otherwise, because the value is concatenated into the keys above and a
+caller-shaped hash would otherwise be a caller-shaped key. `/cache/check` and
+`/cache/geometry` do not check the shape; a malformed hash there simply names a
+key nobody wrote, and they answer `404`. `GET` and `DELETE /api/v1/cache/{key}`
+take the whole request `cache_key` rather than the hash, and refuse anything
+that is not one with `400`.
+
+Each suffix is bumped whenever the payload it names changes shape: a column
+added to or removed from its tables, or a change in what an existing column
+means. Without the bump a warm cache replays the old blob, the client decodes
+it cleanly as if an older server had answered, and the change is silently
+absent. The keys above are built in `apps/server/src/routes/parse/cache_keys.rs`;
+that module is the single definition of each one.
 
 ### Cache Flow
 
@@ -447,11 +913,12 @@ sequenceDiagram
 
 | Scenario | Without Cache | With Cache |
 |----------|--------------|------------|
-| 50 MB file, first load | ~800ms | ~800ms |
-| 50 MB file, repeat load | ~800ms | **~50ms** |
-| 169 MB file, first load | ~7s | ~7s |
-| 169 MB file, repeat load | ~7s | **~100ms** |
-| Skip upload | No | **Yes** |
+| First load of a file | Full parse + geometry extraction | Full parse + geometry extraction |
+| Repeat load of the same file | Full parse again | **Serve pre-computed Parquet from disk** |
+| Upload | Always | **Skipped entirely on a hit** (hash check first) |
+
+On a cache hit the server does no parsing at all: the response is a disk read
+plus network transfer, so repeat loads are much faster than the first load.
 
 ## Server Configuration
 
@@ -460,14 +927,25 @@ sequenceDiagram
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | 8080 | Server port |
-| `RUST_LOG` | info | Log level (error, warn, info, debug, trace) |
+| `RUST_LOG` | info (+ debug for server/http spans) | Log filter (error, warn, info, debug, trace) |
 | `MAX_FILE_SIZE_MB` | 500 | Maximum upload size in MB |
-| `WORKER_THREADS` | CPU cores | Parallel processing threads |
-| `CACHE_DIR` | ./.cache | Cache directory path |
+| `WORKER_THREADS` | CPU cores (`4` in the Docker image) | Server pool size and parallelism budget for parse workers. Each worker gets this divided by `IFC_MAX_CONCURRENT_PARSES`, rounded down to at least one thread |
+| `CACHE_DIR` | `./.cache` (`/app/cache` in Docker) | Cache directory path |
 | `REQUEST_TIMEOUT_SECS` | 300 | Request timeout in seconds |
-| `INITIAL_BATCH_SIZE` | 100 | Streaming initial batch size |
-| `MAX_BATCH_SIZE` | 1000 | Streaming maximum batch size |
-| `CACHE_MAX_AGE_DAYS` | 7 | Cache retention in days |
+| `IFC_STREAM_IDLE_TIMEOUT_SECS` | 600 | Seconds without socket-write progress before closing a connection. Even with this idle timer disabled (`0`), live parse streams allow 30 seconds of blocked writes, replenished by one second per 8 KiB written up to 30 seconds. This limit applies through the final socket flush, even after the worker exits. Expiry closes the connection and can truncate the stream |
+| `INITIAL_BATCH_SIZE` | 100 | Geometry jobs in the first streamed batch |
+| `MAX_BATCH_SIZE` | 1000 | Geometry jobs in every later streamed batch |
+| `CACHE_MAX_AGE_DAYS` | 7 | Days after it was written that a cache entry expires: expired entries are misses on read and are deleted by a sweep at startup and then hourly. `0` keeps entries until deleted |
+| `CORS_ORIGINS` | localhost dev origins | Allowed CORS origins (comma-separated, `*` for all) |
+| `IFC_SERVER_API_TOKEN` | unset | Optional bearer token for parse/cache routes (falls back to `API_TOKEN`) |
+| `IFC_MAX_CONCURRENT_PARSES` | `WORKER_THREADS` | Parse jobs admitted at once (CPU gate) |
+| `IFC_MEM_BUDGET_MB` | 70% of detected memory limit | Bytes admitted at once (models plus their parse limits); `0` disables the memory gate and the parse worker's memory cap (its heap; on Linux also its resident set) |
+| `IFC_PARSE_MEM_FACTOR` | 128 | Parse worker memory limit as a multiple of the model size, at least `IFC_PARSE_MEM_MIN_MB`, at most what the budget has left beside the model (which can be below the floor) |
+| `IFC_PARSE_MEM_MIN_MB` | 1024 | Smallest parse worker memory limit, unless the budget has less left |
+| `IFC_ADMISSION_QUEUE_DEPTH` | 2 x `WORKER_THREADS` | Requests allowed to queue for an admission permit |
+| `IFC_ADMISSION_QUEUE_TIMEOUT_SECS` | 5 | Longest a queued request waits for a permit |
+| `IFC_MEM_SHED_PCT` | 85 | RSS percentage of the budget above which new parses are shed |
+| `IFC_METRICS_ENABLED` | false | Expose `GET /api/v1/metrics` |
 
 ### Docker Compose
 
@@ -476,14 +954,13 @@ version: '3.8'
 
 services:
   ifc-lite-server:
-    image: ghcr.io/louistrue/ifc-lite-server:latest
+    image: ghcr.io/ltplus-ag/ifc-lite-server:latest
     ports:
       - "3001:8080"
     environment:
       - RUST_LOG=info
       - MAX_FILE_SIZE_MB=500
       - WORKER_THREADS=8
-      - CACHE_MAX_AGE_DAYS=30
     volumes:
       - ifc-cache:/app/cache
 
@@ -493,7 +970,9 @@ volumes:
 
 !!! tip "Adding Health Checks"
     For orchestration systems requiring health checks, the server exposes
-    `GET /api/v1/health`. If your runtime image includes `curl` or `wget`:
+    `GET /api/v1/health`. The published image already ships `curl` and
+    declares this check as its `HEALTHCHECK`. For your own image, if it
+    includes `curl` or `wget`:
 
     ```yaml
     healthcheck:
@@ -515,23 +994,16 @@ For production, consider:
 ```bash
 # Railway deployment
 railway up
-
-# Fly.io deployment
-fly deploy
-
-# Kubernetes
-kubectl apply -f k8s/deployment.yaml
 ```
+
+The repository ships a Railway configuration (`apps/server/railway.toml`). It
+has no Fly.io or Kubernetes manifests; write those for your own platform.
 
 ## Streaming
 
-### Dynamic Batch Sizing
+### Streaming batch sizes
 
-The server uses dynamic batch sizing for optimal streaming:
-
-- **Initial batch**: 100 entities (fast first frame)
-- **Growth**: Increases based on processing speed
-- **Maximum**: 1000 entities per batch
+The streaming routes target `INITIAL_BATCH_SIZE` geometry jobs in the first batch (default 100, at least 1). Later batches target `MAX_BATCH_SIZE` jobs (default 1000), with the first batch size as a minimum. The final batch can be shorter. The size does not adapt to processing speed.
 
 ### Streaming Flow
 
@@ -542,33 +1014,178 @@ sequenceDiagram
     participant Cache
 
     Client->>Server: POST /parse/parquet-stream
+    Server->>Server: Spawn data-model fill (background task)
     Server->>Client: SSE: start {total_estimate, cache_key}
 
-    loop For each batch
-        Server->>Server: Process geometry batch
-        Server->>Client: SSE: batch {data, mesh_count}
-        Client->>Client: Decode & render
+    par Geometry stream
+        loop For each batch
+            Server->>Server: Process geometry batch
+            Server->>Client: SSE: batch {data, mesh_count}
+            Client->>Client: Decode & render
+        end
+        Server->>Server: Start background task to finish and cache the Parquet row groups
+        Server->>Client: SSE: complete {stats, metadata}
+    and Data-model fill
+        Server->>Server: Extract data model
+        Server->>Cache: Store data model
     end
-
-    Server->>Cache: Store accumulated meshes
-    Server->>Server: Extract data model (background)
-    Server->>Cache: Store data model
-    Server->>Client: SSE: complete {stats, metadata}
 ```
+
+### Skipping the upload on a cache hit
+
+The cache key is the SHA-256 of the bytes the server receives, so the upload
+used to finish before the cache could be consulted: a hit on a 40 MB model
+still paid for 40 MB on the wire. `POST /api/v1/parse/parquet-stream` therefore
+accepts the hash on its own (issue #3901):
+
+```bash
+# No body. The hash names the entry; the query names which entry.
+curl -X POST "$SERVER/api/v1/parse/parquet-stream?sha256=$SHA&parquet_layout=shared-shapes"
+```
+
+- **200** with the SSE stream: everything the replay needs was cached, and it
+  replays exactly the events a live parse emits, batch by batch.
+- **404**: nothing cached under that key. Resend the request with the multipart
+  `file` body, which is the normal path. This is the same status
+  `GET /api/v1/cache/check/{hash}` uses for "upload it".
+- **400**: the `sha256` value is not 64 lowercase hex characters.
+
+Two rules keep the parameter honest:
+
+- **A hash sent alongside a body is ignored.** The received bytes decide which
+  entry is read and written, always. A client cannot store one file's geometry
+  under another file's key.
+- **The hash only selects.** It can not cause anything to be parsed or written;
+  a key with nothing behind it is a 404, never a parse.
+
+Send the same `opening_filter`, `tessellation_quality`, `parquet_layout` and
+`layer_slicing` you would send with the file. They are part of the cache identity, so a hash paired
+with a different layout asks about a different entry.
+
+`POST /api/v1/parse/parquet/optimized` accepts the same `?sha256=` parameter,
+with the same two rules and the same status codes (issue #5128) — the only
+difference is the response is a single body, not an SSE stream, so a hit is a
+plain `200` rather than a replayed `start`/`batch`/`complete` sequence:
+
+```bash
+curl -X POST "$SERVER/api/v1/parse/parquet/optimized?sha256=$SHA"
+```
+
+Send the same `opening_filter` and `tessellation_quality` you would send with
+the file, same as above — but not `parquet_layout`: that parameter is a
+flat-route-only concept (above), and the optimized route ignores it, cache key
+included, because it has only ever emitted one payload shape.
+
+`@ifc-lite/server-client` does this for you: `parseParquetStream` hashes the
+file locally, probes, and uploads on the 404. It also uploads when the probe is
+not answered at all, which is what a server built before this change does (its
+route still requires a multipart body, so a bodyless POST is rejected as a bad
+boundary), when a proxy refuses the shape, when admission sheds the probe, or
+when it times out. A probe gets a 5 second budget for its headers, not the
+client's full request timeout, because a probe that is not fast is not worth
+the upload it is delaying. Pass `{ skipCacheProbe: true }` to go straight to
+the upload.
+
+!!! note "Compressed uploads never hit the probe"
+
+    The server keys on the bytes it parses, which is what it receives after
+    unwrapping `.ifcZIP` or gzip. A probe carrying the hash of a still-packed
+    file names a key nothing was written under, so it answers 404 and the
+    client uploads. That is correct, just not a saving. `GET /cache/check`
+    behaves the same way, for the same reason.
+
+### Opening a stored result without the file
+
+A host that keeps the IFC on its own server, has had it processed once, and
+only wants a browser to show the result has no file to hash or upload. It
+passes a `ProcessedModelRef` in place of the file:
+
+```typescript
+// The SHA-256 of the IFC bytes the server parsed names the stored result (for .ifcZIP or gzip, the unpacked IFC, not the archive); `bytes` is its size (optional, not sent; the viewer streams a model of unknown size).
+const stored = { sha256: 'c0ffee…', bytes: 46_000_000 };
+const result = await client.parseParquetStream(stored, (batch) => {
+  console.log(`${batch.meshes.length} meshes`);
+});
+const dataModel = await client.fetchDataModel(result.cache_key);
+```
+
+`parseParquet` takes the same reference. Neither hashes or uploads anything,
+and a miss rejects with an `IfcServerError` (`404`, `NOT_FOUND`) instead of
+falling back to an upload: there are no bytes to send. Store the result with
+the layout the client asks for (`parquet_layout=shared-shapes`, and
+`stream_shapes=cross-batch` on the stream route), because the layout is part of
+the cache identity.
+
+The viewer has the same entry. Built with `VITE_IFC_SERVER_URL` (an absolute
+URL, or a same-origin path such as `/ifc` behind a reverse proxy), it opens
+
+```
+/?processed=<sha256>&bytes=<source size>&name=<file name>
+```
+
+from the server alone: no IFC is requested, and there is no local fallback.
+If a page URL contains both `?processed=` and `?model=`, the viewer uses the
+processed entry and skips the `?model=` request. A malformed processed hash
+still shows its link error.
+A host that builds its own entry does the same without a URL, and can name the
+server at runtime instead of at build time:
+
+```typescript
+import { mountViewer, type ProcessedModelRequest } from '@/bootstrap';
+
+function startViewer(container: HTMLElement, firstModel: ProcessedModelRequest) {
+  const viewer = mountViewer(container, {
+    processedModel: { ...firstModel, serverUrl: '/ifc' },
+  });
+
+  return (nextModel: ProcessedModelRequest) => {
+    viewer.openProcessedModel(nextModel, { serverUrl: '/ifc' });
+  };
+}
+```
+
+The `processedModel` option opens the first model at mount and takes precedence
+over a start model in the deployment configuration. The handle opens a later
+model in the same viewer. The host's model takes precedence over
+`?processed=` and `?model=` in the page URL. A collaboration link (`?room=`)
+also yields. If the page has started joining its room, the viewer leaves it
+before opening the host's model. A room the user joined independently keeps
+its session.
+
+Each `serverUrl` applies to that request and its Retry. Without it, the request
+uses the global server at load time. `viewer.setProcessingServerUrl(url)`
+sets that global server. This URL replaces
+`VITE_IFC_SERVER_URL` for every server request, so in a build with
+`VITE_USE_SERVER=true` it also receives the uploads of IFC files opened from
+disk. `VITE_USE_SERVER` still decides whether such uploads happen at all.
+The hash selects a result; it is not a credential. Decide who may read a result
+where the server is served, with its token or the proxy in front of it.
 
 ### Client-Side Streaming
 
 ```typescript
+import type { MeshData as ServerMeshData } from '@ifc-lite/server-client';
+
+// Server meshes use snake_case fields; map to the renderer's shape.
+const toRendererMesh = (m: ServerMeshData) => ({
+  expressId: m.express_id,
+  ifcType: m.ifc_type,
+  positions: m.positions,
+  normals: m.normals,
+  indices: m.indices,
+  color: m.color,
+});
+
 // Using callback
-await client.parseParquetStream(file, async (batch) => {
-  const meshes = await decodeParquetGeometry(batch.data);
-  renderer.addMeshes(meshes);
+await client.parseParquetStream(file, (batch) => {
+  // batch.meshes are already decoded server MeshData
+  renderer.addMeshes(batch.meshes.map(toRendererMesh));
 });
 
 // Using async iterator
 for await (const event of client.parseStream(file)) {
   if (event.type === 'batch') {
-    renderer.addMeshes(event.meshes);
+    renderer.addMeshes(event.meshes.map(toRendererMesh));
   }
 }
 ```
@@ -591,29 +1208,84 @@ for await (const event of client.parseStream(file)) {
 
 ### Network
 
-1. **Gzip Compression** - Optional client-side compression before upload
-2. **Parquet Format** - 15-50x smaller than JSON
+1. **Gzip Compression** - Applied on upload by `parse()`, and by `parseParquet()` for files up to 50 MiB (50 × 1024 × 1024 bytes) sent to a base URL that contains neither `localhost` nor `127.0.0.1`
+2. **Parquet Format** - smaller than JSON (see [Performance](performance.md))
 3. **SSE Streaming** - No polling overhead
 
 ## Error Handling
 
+### Error envelope
+
+Every error response, on every route and status, has the same JSON body:
+
+```json
+{ "error": "Not found: Cache key not found: 71c9…34c9-default", "code": "NOT_FOUND" }
+```
+
+`error` is a human-readable message; `code` is a stable identifier to branch
+on. That covers handler failures and the responses no handler writes: a
+malformed query string or non-multipart upload (`BAD_REQUEST`), a missing or
+wrong bearer token (`UNAUTHORIZED`, with `WWW-Authenticate: Bearer`), an
+unknown route (`NOT_FOUND`), a wrong method (`METHOD_NOT_ALLOWED`), the
+request timeout (`REQUEST_TIMEOUT`), and a caught panic (`INTERNAL_ERROR`).
+Before #5750 those used a `text/plain` body or no body at all.
+
+| `code` | Status | Meaning |
+|--------|--------|---------|
+| `BAD_REQUEST` | 400 | Malformed request: bad query value, bad path key, not multipart, a gzip / `.ifcZIP` upload that does not decompress, or an upload that is not IFC-SPF once decompressed (ifcXML, an empty file, other bytes, or no leading signature: after an optional UTF-8 BOM, whitespace and `/* */` comments, `ISO-10303-21`, `ISO 10303-21` or `ISO10303-21` in any letter case, then optional whitespace or comments and `;`) |
+| `MISSING_FILE` | 400 | Multipart upload with no `file` field |
+| `MULTIPART_ERROR` | 400 | The multipart body could not be read |
+| `UNAUTHORIZED` | 401 | Bearer token missing or wrong |
+| `NOT_FOUND` | 404 | Nothing cached for this key, or no such route |
+| `METHOD_NOT_ALLOWED` | 405 | Route exists, method does not (`Allow` lists the valid ones) |
+| `REQUEST_TIMEOUT` | 408 | The request ran past `REQUEST_TIMEOUT_SECS`, or its upload went 30 s without a byte or fell below 8 KiB/s on average after its first 15 s |
+| `FILE_TOO_LARGE` | 413 | Upload above `MAX_FILE_SIZE_MB` |
+| `MEMORY_BUDGET_EXCEEDED` | 413 | The request needs more memory than the whole budget |
+| `PARSE_MEMORY_LIMIT` | 413 | The parse passed its memory limit, or on a stream one mesh encodes larger than the frame the server reads (a sixteenth of the stream's reserve, see `OPERATIONS.md`); the server keeps serving. A stream ends in an `error` event instead |
+| `OVERLOADED` | 503 | Admission queue full or memory breaker shedding; retry after `Retry-After` seconds |
+| `PARSE_WORKER_DIED` | 503 | The parse worker could not initialize its large-stack geometry pool, was killed (for example by the OOM killer) or, on a stream, sent nothing for `IFC_STREAM_IDLE_TIMEOUT_SECS` |
+| `PROCESSING_ERROR`, `PARQUET_ERROR`, `CACHE_ERROR`, `TASK_ERROR`, `INTERNAL_ERROR` | 500 | Server-side failure |
+
+Two bodies are deliberately not the envelope: `GET /api/v1/ready` answers its
+`503` with the same `{ status, version, service }` document as its `200`,
+because it is a probe, and a failure after a stream has started arrives as an
+SSE `error` event (below), because the `200` has already been sent.
+
 ### Server Errors
 
+The client throws an `IfcServerError` for any non-2xx response, carrying the
+HTTP `status` and the envelope's `code`:
+
 ```typescript
+import { IfcServerError } from '@ifc-lite/server-client';
+
 try {
   const result = await client.parseParquet(file);
 } catch (error) {
-  if (error.status === 413) {
-    console.error('File too large - increase MAX_FILE_SIZE_MB');
-  } else if (error.status === 408) {
-    console.error('Timeout - try streaming for large files');
-  } else if (error.status === 500) {
-    console.error('Server error:', error.message);
+  if (error instanceof IfcServerError) {
+    if (error.code === 'FILE_TOO_LARGE') {
+      console.error('File too large - increase MAX_FILE_SIZE_MB');
+    } else if (error.code === 'REQUEST_TIMEOUT') {
+      console.error('Timeout - try streaming for large files');
+    } else if (error.code === 'OVERLOADED') {
+      console.error('Server busy - retry shortly');
+    } else {
+      console.error(`Server error ${error.status}:`, error.message);
+    }
   }
 }
 ```
 
+A body that is not the envelope (a proxy in front of the server answered)
+still produces an `IfcServerError`, with `code` set to `HTTP_<status>`.
+
 ### Streaming Errors
+
+A stream can fail in two different ways, and they surface differently.
+
+The server can **report** a failure, which arrives as an `error` event. Its
+`code`, when present, is the envelope code the same failure would have had
+before the stream started (`PARSE_MEMORY_LIMIT`, `PARSE_WORKER_DIED`, ...):
 
 ```typescript
 for await (const event of client.parseStream(file)) {
@@ -624,16 +1296,45 @@ for await (const event of client.parseStream(file)) {
 }
 ```
 
+Or the stream can simply **stop** — the connection drops, or the server dies
+mid-parse — in which case no `error` event is ever sent. There is nothing to
+inspect in the loop, so `parseStream()` **throws** once the body ends without a
+terminal event. Handle both:
+
+```typescript
+try {
+  for await (const event of client.parseStream(file)) {
+    if (event.type === 'error') {
+      console.error('Stream error:', event.message);
+      break;
+    }
+  }
+} catch (error) {
+  // "Stream ended without a complete event (connection dropped or the server
+  // failed mid-parse)" — the parse did NOT finish, and no partial result
+  // should be treated as one.
+  console.error('Stream did not complete:', error);
+}
+```
+
+Checking only for `event.type === 'error'` leaves the second case unhandled: the
+loop ends early and the throw escapes uncaught. `parseParquetStream()` rejects with
+the same error for the same condition.
+
 ### Connection Errors
 
 ```typescript
 try {
   await client.health();
 } catch (error) {
-  if (error.message.includes('ECONNREFUSED')) {
-    console.error('Server not running');
-  } else if (error.message.includes('timeout')) {
+  // health() aborts after the client's `timeout` with a TimeoutError.
+  if (error instanceof DOMException && error.name === 'TimeoutError') {
     console.error('Server not responding');
+  } else if (error instanceof TypeError) {
+    // fetch rejects with a TypeError when it cannot connect at all.
+    console.error('Server not reachable');
+  } else {
+    throw error;
   }
 }
 ```
@@ -644,3 +1345,11 @@ try {
 - [Rendering Guide](rendering.md) - WebGPU rendering features
 - [API Reference](../api/typescript.md) - Complete API documentation
 - [Architecture](../architecture/overview.md) - System design details
+
+Symbolic sidecars are cached under `-symbolic-v5` and full JSON responses under
+`-json-v9`, which carry direct fill provenance, each fill's authored `style` and lower-first
+space/zone bounded ranges with labelled reference values (#13749). Existing Parquet geometry keys stay valid;
+a replay needs current symbolic metadata, so stale sidecars trigger a reparse.
+Older symbol JSON remains decodable with unknown item provenance.
+
+Parse endpoints accept `?layer_slicing=true` to opt into material-layer wall slicing; omitted or false preserves unsliced geometry and its cache entries.

@@ -1,0 +1,310 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+/**
+ * Pure logic for the revert oracle (`scripts/check-test-revert-oracle.mjs`).
+ *
+ * The oracle answers one question: if the production hunks of this branch were
+ * reverted, would the branch's own tests notice? A test that stays green with
+ * its subject removed certifies nothing.
+ *
+ * THE TRAP THIS MODULE EXISTS FOR. A whole-file revert usually also removes
+ * test-only exports (`__resetCacheForTests`, a newly exported helper, a Rust
+ * `#[cfg(test)] mod tests` living in the reverted file). The test file then
+ * dies at import:
+ *
+ *   SyntaxError: The requested module './x.ts' does not provide an export
+ *   named '__resetCacheForTests'
+ *
+ * Not one assertion ran. Exit code is non-zero and `# fail` is non-zero, so a
+ * naive script scores it "tests failed, therefore the change is covered" —
+ * precisely the false reassurance the oracle exists to prevent. Exit code
+ * cannot tell an assertion failure from a module that never loaded, so the
+ * oracle parses the runner's own output instead, and any whiff of a load
+ * failure downgrades the whole run to INCONCLUSIVE rather than RED. That
+ * parsing lives in ./revert-oracle-runner-output.mjs.
+ *
+ * UNDER VITE THE TRAP IS INVISIBLE. Vite does not throw on a missing named
+ * export — it binds the import to `undefined`. The module loads, the test body
+ * runs, and vitest reports `Failed Tests` with `TypeError: x is not a
+ * function`, which has the exact shape of an honest assertion failure. Only
+ * the error text tells the two apart.
+ *
+ * Everything here is a pure function over strings so it can be tested against
+ * synthetic fixtures (`revert-oracle.test.mjs`) without reverting anything.
+ */
+
+import { severityCandidates } from './revert-oracle-all-skipped.mjs';
+import { passVerdict } from './revert-oracle-pass-verdict.mjs';
+import { ALL_SKIPPED, ASSERTION_FAILURE, LOAD_FAILURE, NO_TESTS, PASS, RUNNER_MISSING, UNPARSEABLE } from './revert-oracle-runner-output.mjs';
+import { isInertPath, isTestSupportPath } from './revert-oracle-inert.mjs';
+import { isDependencyVersionOnlyPackageJson } from './revert-oracle-version-bump.mjs';
+export { cargoRunner } from './revert-oracle-cargo.mjs';
+// ---------------------------------------------------------------------------
+// Diff classification
+// ---------------------------------------------------------------------------
+
+/** Release, CI and docs inputs, including generated viewer shard timings and the retained-notice outputs checked by their own gates. */
+const IGNORED_PREFIXES = ['.changeset/', '.github/', 'docs/', '.vscode/'];
+const IGNORED_EXACT = new Set(['licenses/retained/manifest.json', 'licenses/retained/README.md', 'licenses/retained/THIRD_PARTY_NOTICES.txt', 'pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'Cargo.lock', 'rust/python/Cargo.lock', 'CHANGELOG.md', 'playwright.config.ts', 'apps/viewer/test-durations.json']);
+const IGNORED_SUFFIXES = ['.md', '.mdx', '.txt', '.snap.orig'];
+
+/**
+ * Vercel deploy config: read by Vercel's build pipeline, imported by nothing
+ * here, so no test can observe it — the same reason `.github/` is ignored.
+ * Anchored on the basename on purpose; a blanket `scripts/**` or `*.sh` would
+ * swallow `scripts/lib/*.mjs`, which is real tested logic. Both directions are
+ * pinned in revert-oracle.test.mjs, which carries the full rationale.
+ */
+const DEPLOY_CONFIG_RE = /(^|\/)(vercel\.json|\.vercelignore|vercel-[a-z0-9-]*\.sh)$/;
+
+/** Known test entrypoint names. Unsupported families still classify as tests so planning reports a capability gap. */
+const TEST_FILE_RE = /(^|\/)(?:[^/]*\.(?:test|spec)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)|test_[^/]*\.py|[^/]*_test\.(?:py|go))$/;
+/** Directories whose entire contents are test scaffolding, not production. `__corpus__`/`corpus`/`__test__`/`test-data` added for #4142 -- see `revert-oracle.test.mjs` for the trade-off and sibling sweep. */
+const TEST_DIR_RE = /(^|\/)(__corpus__|__fixtures__|__snapshots__|__test__|__tests__|corpus|test-data|test-fixtures|testdata)(\/|$)/;
+/** `tests/` and `test/` as a directory segment (but not `src/test-utils.ts`). */
+const TEST_SEGMENT_RE = /(^|\/)tests?(\/)/;
+/**
+ * Rust puts unit tests INSIDE the production file behind `#[cfg(test)]`. Such a
+ * file is production, but reverting it takes its tests with it — the Rust form
+ * of the export-removal trap. Callers get a warning, not a reclassification.
+ */
+export function isRustFile(path) {
+  return path.endsWith('.rs');
+}
+
+export function classifyPath(path) {
+  if (IGNORED_EXACT.has(path)) return 'ignored';
+  for (const p of IGNORED_PREFIXES) if (path.startsWith(p)) return 'ignored';
+  for (const s of IGNORED_SUFFIXES) if (path.endsWith(s)) return 'ignored';
+  if (DEPLOY_CONFIG_RE.test(path)) return 'ignored';
+  if (TEST_FILE_RE.test(path) || /(^|\/)(?:[^/]+_tests|tests)\.rs$/.test(path)) return 'test';
+  if (TEST_DIR_RE.test(path)) return 'test';
+  if (TEST_SEGMENT_RE.test(path)) return 'test';
+  if (isTestSupportPath(path)) return 'test';
+  return isInertPath(path) ? 'inert' : 'production';
+}
+
+/**
+ * @param {Array<{status: string, path: string, oldPath?: string}>} entries from `git diff --name-status`
+ * @param {(path: string) => {before?: string, after?: string}} [readSides] merge-base/head text; without it, or when either side does not parse, a dependency-version-only package.json stays production
+ */
+export function classifyDiff(entries, readSides) {
+  const [production, test, ignored, inert, warnings] = [[], [], [], [], []];
+  for (const entry of entries) {
+    let kind = classifyPath(entry.path);
+    if (kind === 'production' && readSides && isDependencyVersionOnlyPackageJson(entry.path, readSides)) kind = 'ignored';
+    const bucket = kind === 'production' ? production : kind === 'test' ? test : kind === 'inert' ? inert : ignored;
+    bucket.push(entry);
+  }
+  if (production.some((e) => isRustFile(e.path))) {
+    warnings.push(
+      'Rust production files are in the revert set. `#[cfg(test)] mod tests` lives ' +
+        'inside the file it tests, so a whole-file revert deletes those tests as well ' +
+        'as the code — expect INCONCLUSIVE and use --mutation for a surgical revert.',
+    );
+  }
+  return { production, test, ignored, inert, warnings, cargoLockChanged: entries.some((entry) => entry.path === 'Cargo.lock') };
+}
+
+/** Parse `git diff --name-status -z`-free plain output. Renames carry two paths. */
+export function parseNameStatus(text) {
+  const out = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    const parts = line.split('\t');
+    const status = parts[0];
+    // Keep the old rename location for a complete inverse; copy sources stay.
+    const path = parts.length >= 3 ? parts[2] : parts[1];
+    if (path) out.push({ status: status[0], path, ...(status[0] === 'R' ? { oldPath: parts[1] } : {}) });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Runner detection
+// ---------------------------------------------------------------------------
+
+/**
+ * Turn a package's `scripts.test` into a command that runs an EXPLICIT file
+ * list. We reuse the script's own flags rather than guessing, because two
+ * packages in this repo only work with theirs: `packages/renderer` globs
+ * `src/*.test.ts` top-level-only, and `apps/viewer` has no vitest at all and
+ * needs `--import ./src/test/vite-module-hooks.mjs`.
+ *
+ * @returns {{family: string, bin: string, args: string[]}|null}
+ */
+export function detectRunner(testScript, files) {
+  if (typeof testScript !== 'string' || testScript.trim() === '') return null;
+
+  if (/(^|[\s/])vitest\b/.test(testScript)) {
+    const args = ['run', '--reporter=default'];
+    if (/--passWithNoTests\b/.test(testScript)) {
+      // Deliberately NOT forwarded: "no tests" must stay an error for us.
+    }
+    return { family: 'vitest', bin: 'vitest', args: [...args, ...files] };
+  }
+
+  const nodeTest = /--test\b/.test(testScript);
+  if (nodeTest) {
+    const bin = /(^|[\s/])tsx\b/.test(testScript) ? 'tsx' : 'node';
+    const flags = extractNodeFlags(testScript);
+    return { family: 'node-test', bin, args: [...flags, '--test', ...files] };
+  }
+
+  if (/(^|[\s/])cargo\b/.test(testScript)) return { family: 'cargo', bin: 'cargo', args: ['test'] };
+
+  return null;
+}
+
+/** Flags that must survive from the package's own test script. A `$var` value cannot expand here (no shell; node would ignore it and run files in parallel), so --test-concurrency falls back to 1, apps/viewer's serial default (#3061, #9791); any other such flag is dropped. */
+export function extractNodeFlags(script) {
+  const flags = [];
+  const paired = /(--import|--tsconfig|--conditions|--loader|--require)[\s=]+(\S+)/g;
+  let m;
+  while ((m = paired.exec(script)) !== null) flags.push(m[1], m[2].replace(/^["']|["']$/g, ''));
+  const standalone = /--(test-concurrency|test-timeout|test-force-exit|experimental-[\w-]+)(=\S+)?/g;
+  while ((m = standalone.exec(script)) !== null) { if (!m[2]?.includes('$')) flags.push(`--${m[1]}${m[2] ?? ''}`); else if (m[1] === 'test-concurrency') flags.push('--test-concurrency=1'); }
+  return flags;
+}
+
+/**
+ * `scripts/**` has no package of its own: the root `scripts.test` is
+ * `turbo test`, which runs the workspace and not these files. CI runs each one
+ * with an explicit `node --test scripts/<x>.test.mjs` step, so that is what we
+ * reproduce. Loader-dependent entrypoints require a declared runner.
+ */
+export function rootScriptsRunner(files) {
+  if (!Array.isArray(files) || files.length === 0) return null;
+  // #4036: retain scaffolding during reversion, but execute only test entrypoints.
+  if (!files.every((f) => classifyPath(f) === 'test')) return null;
+  const entries = files.filter((f) => /\.(test|spec)\.[^/]+$/.test(f));
+  if (entries.length === 0 || !entries.every((f) => /^scripts\/.*\.test\.(mjs|js|cjs)$/.test(f))) return null;
+  return { family: 'node-test', bin: 'node', args: ['--test', ...entries] };
+}
+
+// ---------------------------------------------------------------------------
+// Verdict
+// ---------------------------------------------------------------------------
+
+export const OBSERVED = 'OBSERVED';
+export const UNOBSERVED = 'UNOBSERVED';
+export const INCONCLUSIVE = 'INCONCLUSIVE';
+export const BASELINE_BROKEN = 'BASELINE-BROKEN';
+export const REVERT_BROKE_BUILD = 'REVERT-BROKE-BUILD';
+
+/**
+ * @param {{baseline: object, reverted: object}} args results from parseRunnerOutput
+ */
+export function verdict({ baseline, reverted }) {
+  if (!baseline || !reverted) {
+    return { verdict: INCONCLUSIVE, exitCode: 3, reason: 'a run is missing', advice: SURGICAL_ADVICE };
+  }
+  if (baseline.kind !== PASS) {
+    return {
+      verdict: BASELINE_BROKEN,
+      exitCode: 3,
+      reason:
+        `the branch's own tests do not pass before any revert (${baseline.kind}` +
+        `${baseline.evidence?.length ? `: ${baseline.evidence[0]}` : ''}). ` +
+        'Nothing can be concluded from reverting on top of a red baseline.',
+      advice: 'Get the branch green first (build workspace deps if the failure is a missing dist/).',
+    };
+  }
+  if (baseline.total === 0) {
+    return { verdict: INCONCLUSIVE, exitCode: 3, reason: 'baseline collected zero tests', advice: SURGICAL_ADVICE };
+  }
+
+  if (reverted.kind === LOAD_FAILURE) {
+    return {
+      verdict: INCONCLUSIVE,
+      exitCode: 3,
+      reason:
+        'with production reverted the test file failed to LOAD, so no assertion ever ran. ' +
+        `This is NOT evidence the change is covered. Evidence: ${reverted.evidence[0] ?? 'load error'}`,
+      advice: SURGICAL_ADVICE,
+    };
+  }
+  if (reverted.kind === RUNNER_MISSING || reverted.kind === UNPARSEABLE) {
+    return {
+      verdict: INCONCLUSIVE,
+      exitCode: 3,
+      reason: `the reverted run produced no readable result (${reverted.kind}): ${reverted.evidence[0] ?? ''}`,
+      advice: SURGICAL_ADVICE,
+    };
+  }
+  if (reverted.kind === NO_TESTS) {
+    return {
+      verdict: INCONCLUSIVE,
+      exitCode: 3,
+      reason: 'with production reverted the runner collected zero tests — the suite vanished rather than failed.',
+      advice: SURGICAL_ADVICE,
+    };
+  }
+  // Tests silently disappeared: some file died on the way in even though other
+  // files produced honest assertion failures. Cannot attribute the RED.
+  if (
+    typeof baseline.total === 'number' &&
+    typeof reverted.total === 'number' &&
+    reverted.total < baseline.total
+  ) {
+    return {
+      verdict: INCONCLUSIVE,
+      exitCode: 3,
+      reason:
+        `the reverted run collected FEWER tests than the baseline (${reverted.total} < ${baseline.total}). ` +
+        'Tests disappeared rather than failed, so the RED cannot be attributed to the production change.',
+      advice: SURGICAL_ADVICE,
+    };
+  }
+  if (reverted.kind === ASSERTION_FAILURE) {
+    return {
+      verdict: OBSERVED,
+      exitCode: 0,
+      reason: `reverting production turned ${reverted.failed} assertion(s) RED out of ${reverted.total} collected. The change is observed.`,
+      advice: null,
+    };
+  }
+  if (reverted.kind === PASS) {
+    return passVerdict(baseline, reverted);
+  }
+  return { verdict: INCONCLUSIVE, exitCode: 3, reason: `unhandled reverted kind: ${reverted.kind}`, advice: SURGICAL_ADVICE };
+}
+
+export const SURGICAL_ADVICE =
+  'Re-run with --mutation <patch>: hand-write a reverse patch that removes ONLY the behavioural lines ' +
+  'and keeps the test-only exports / signatures the test file imports. A blunt whole-file revert ' +
+  'deletes the seam the test enters through, and a dead import is not a RED.';
+
+// ---------------------------------------------------------------------------
+// Aggregation across packages
+// ---------------------------------------------------------------------------
+
+/**
+ * A branch can touch several packages, each with its own runner. The aggregate
+ * takes the WORST kind, not the most common one: one package whose suite failed
+ * to load poisons the whole conclusion, however green the others were.
+ */
+const KIND_SEVERITY = [PASS, ASSERTION_FAILURE, ALL_SKIPPED, NO_TESTS, LOAD_FAILURE, UNPARSEABLE, RUNNER_MISSING];
+
+export function aggregate(results) {
+  if (!Array.isArray(results) || results.length === 0) {
+    return { kind: UNPARSEABLE, passed: null, failed: null, total: null, evidence: ['no packages were run'] };
+  }
+  const candidates = severityCandidates(results);
+  let worst = candidates[0];
+  for (const r of candidates) {
+    if (KIND_SEVERITY.indexOf(r.kind) > KIND_SEVERITY.indexOf(worst.kind)) worst = r;
+  }
+  const sum = (key) =>
+    results.every((r) => typeof r[key] === 'number') ? results.reduce((a, r) => a + r[key], 0) : null;
+  return {
+    kind: worst.kind,
+    passed: sum('passed'),
+    failed: sum('failed'),
+    total: sum('total'),
+    allSkippedRuns: results.filter((r) => r.kind === ALL_SKIPPED).length,
+    evidence: results.flatMap((r) => r.evidence ?? []),
+  };
+}

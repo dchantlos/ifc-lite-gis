@@ -7,7 +7,7 @@ use ifc_lite_geometry::GeometryRouter;
 use std::fs;
 
 fn main() {
-    let content = fs::read_to_string("../../../01_Snowdon_Towers_Sample_Structural(1).ifc")
+    let content = fs::read("../../../01_Snowdon_Towers_Sample_Structural(1).ifc")
         .expect("Failed to read IFC file");
 
     println!("File size: {} bytes", content.len());
@@ -34,10 +34,6 @@ fn main() {
                 println!(
                     "Has geometry: {}",
                     ifc_lite_core::has_geometry_by_name(type_name)
-                );
-                println!(
-                    "Has geometry (schema): {}",
-                    router.schema().has_geometry(&ifc_type)
                 );
 
                 // Try to decode

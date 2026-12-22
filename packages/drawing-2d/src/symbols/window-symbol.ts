@@ -204,8 +204,14 @@ export class WindowSymbolGenerator {
     const halfThickness = wallThickness / 2;
 
     switch (partitioning) {
+      // One vertical divider at the centre. TRIPLE_PANEL_LEFT/RIGHT (IFC4.3: one tall panel
+      // beside two stacked ones) have it at every cut height (#12634); TRIPLE_PANEL_TOP/BOTTOM
+      // draw it for the pair of side-by-side panels.
       case 'DOUBLE_PANEL_VERTICAL':
-        // Single vertical mullion in center
+      case 'TRIPLE_PANEL_LEFT':
+      case 'TRIPLE_PANEL_RIGHT':
+      case 'TRIPLE_PANEL_BOTTOM':
+      case 'TRIPLE_PANEL_TOP':
         lines.push({
           start: {
             x: center.x + perpDirection.x * halfThickness,
@@ -240,21 +246,6 @@ export class WindowSymbolGenerator {
         }
         break;
 
-      case 'TRIPLE_PANEL_BOTTOM':
-      case 'TRIPLE_PANEL_TOP':
-        // One horizontal mullion and one vertical in lower/upper section
-        lines.push({
-          start: {
-            x: center.x + perpDirection.x * halfThickness,
-            y: center.y + perpDirection.y * halfThickness,
-          },
-          end: {
-            x: center.x - perpDirection.x * halfThickness,
-            y: center.y - perpDirection.y * halfThickness,
-          },
-        });
-        break;
-
       default:
         // SINGLE_PANEL and others - no mullions
         break;
@@ -283,26 +274,4 @@ export class WindowSymbolGenerator {
   private getPerpendicularDirection(dir: Point2D): Point2D {
     return { x: -dir.y, y: dir.x };
   }
-}
-
-/**
- * Generate simple window lines (frame only, no symbol object)
- */
-export function generateSimpleWindowLines(
-  center: Point2D,
-  width: number,
-  wallDirection: Point2D,
-  wallThickness: number = 0.2
-): Line2D[] {
-  const generator = new WindowSymbolGenerator();
-  const perpDirection = { x: -wallDirection.y, y: wallDirection.x };
-  const result = generator.generateSymbol(
-    center,
-    width,
-    wallThickness,
-    wallDirection,
-    perpDirection,
-    'SINGLE_PANEL'
-  );
-  return result.lines;
 }

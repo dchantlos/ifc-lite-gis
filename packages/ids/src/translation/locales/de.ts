@@ -6,6 +6,8 @@
  * German translations for IDS validation
  */
 
+import { auditDe } from './audit-de.js';
+
 export const de = {
   // ============================================================================
   // Status
@@ -38,11 +40,15 @@ export const de = {
   // ============================================================================
   relations: {
     IfcRelAggregates: 'Teil von',
+    IfcRelAssignsToGroup: 'gruppiert in',
     IfcRelContainedInSpatialStructure: 'enthalten in',
     IfcRelNests: 'verschachtelt in',
     IfcRelVoidsElement: 'durchbrechend',
     IfcRelFillsElement: 'ausfüllend',
+    'IfcRelVoidsElement IfcRelFillsElement': 'über eine Öffnung verbunden mit',
   },
+  /** A partOf without a relation: any partOf relation, followed recursively (#7401). */
+  anyRelation: 'Teil von',
 
   // ============================================================================
   // Constraint Descriptions
@@ -50,6 +56,7 @@ export const de = {
   constraints: {
     simpleValue: '"{value}"',
     pattern: 'entsprechend Muster "{pattern}"',
+    conjunction: '{first} und {second}',
     enumeration: {
       single: '"{value}"',
       multiple: 'eines von [{values}]',
@@ -60,6 +67,17 @@ export const de = {
       atMost: 'höchstens {max}',
       greaterThan: 'größer als {min}',
       lessThan: 'kleiner als {max}',
+      length: 'genau {count} Zeichen lang',
+      minLength: 'mindestens {count} Zeichen lang',
+      maxLength: 'höchstens {count} Zeichen lang',
+      totalDigits: 'höchstens {count}-stellig',
+      fractionDigits: 'mit höchstens {count} Nachkommastellen angegeben',
+      lengthOne: 'genau {count} Zeichen lang',
+      minLengthOne: 'mindestens {count} Zeichen lang',
+      maxLengthOne: 'höchstens {count} Zeichen lang',
+      totalDigitsOne: 'höchstens {count}-stellig',
+      fractionDigitsOne: 'mit höchstens {count} Nachkommastelle angegeben',
+      unreadable: 'innerhalb einer nicht lesbaren Einschränkung ({facets})',
     },
   },
 
@@ -171,6 +189,7 @@ export const de = {
     propertyValueMismatch: 'Eigenschaft "{pset}.{property}" ist "{actual}", erwartet {expected}',
     propertyPatternMismatch: 'Eigenschaft "{pset}.{property}" Wert "{actual}" entspricht nicht {expected}',
     propertyDatatypeMismatch: 'Eigenschaft "{pset}.{property}" Datentyp ist "{actual}", erwartet {expected}',
+    propertyDatatypeUnknown: 'Eigenschaft "{pset}.{property}" hat keinen bekannten Datentyp und kann daher nicht gegen {expected} geprüft werden',
     propertyOutOfBounds: 'Eigenschaft "{pset}.{property}" Wert {actual} liegt außerhalb des Bereichs {expected}',
     propertyProhibited: 'Verbotene Eigenschaft "{pset}.{property}" existiert mit Wert "{actual}"',
 
@@ -181,9 +200,12 @@ export const de = {
     classificationValueMismatch: 'Klassifizierungscode "{actual}" entspricht nicht dem erwarteten {expected}',
     classificationValueMissingAvailable: 'Klassifizierungscode {expected} nicht gefunden. Verfügbar: {available}',
     classificationProhibited: 'Verbotene Klassifizierung "{actual}" existiert im System "{system}"',
+    classificationUnresolved: 'Entität ist klassifiziert, aber die Klassifizierungsdetails können aus dieser Datenquelle nicht gelesen werden',
+    classificationPresenceUnresolved: 'Ob diese Entität klassifiziert ist, kann aus dieser Datenquelle nicht bestimmt werden',
 
     // Material failures
     materialMissing: 'Kein Material zugewiesen',
+    materialUnresolved: 'Entität hat ein Material, aber dessen Details können aus dieser Datenquelle nicht gelesen werden',
     materialValueMismatch: 'Material "{actual}" entspricht nicht dem erwarteten {expected}',
     materialValueMissingAvailable: 'Material {expected} nicht gefunden. Verfügbar: {available}',
     materialProhibited: 'Verbotenes Material "{actual}" ist zugewiesen',
@@ -239,4 +261,9 @@ export const de = {
     runValidation: 'Validierung starten',
     clearResults: 'Ergebnisse löschen',
   },
+
+  // ============================================================================
+  // IDS Document Audit
+  // ============================================================================
+  audit: auditDe,
 };

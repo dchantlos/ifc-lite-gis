@@ -25,14 +25,43 @@ The `FederationRegistry` (singleton in `@ifc-lite/renderer`) assigns each model 
 ┌─────────────────────────────────────────────────────────────┐
 │ Global ID Space                                             │
 │                                                             │
-│  Model A (offset=0)     Model B (offset=5000)    Model C   │
+│  Model A (offset=0)   Model B (offset=A.end+1+H) Model C  │
 │  ┌──────────────────┐  ┌──────────────────┐  ┌────────────┐│
-│  │  IDs 1 - 5000    │  │  IDs 5001 - 8000 │  │ 8001-10000 ││
+│  │  IDs 1 - 5000    │  │  B.off+1 - +3000 │  │ B.end+H..  ││
 │  │  (maxExpressId:   │  │  (maxExpressId:  │  │            ││
 │  │   5000)           │  │   3000)          │  │            ││
 │  └──────────────────┘  └──────────────────┘  └────────────┘│
 └─────────────────────────────────────────────────────────────┘
 ```
+
+The registry accepts the range `offset … offset + maxExpressId` (express id 0 is
+valid at the registry boundary, although normal STEP entities start at 1). The next offset is
+`offset + maxExpressId + 1 + OVERLAY_ID_HEADROOM` (H = 1,000,000): the headroom is
+reserved so ids the mutation overlay allocates into a loaded model after load
+(added walls, spaces, …) cannot collide with the next model's real entities while
+the overlay stays within that 1,000,000-ID reservation.
+
+The range can be larger than that and can grow after registration
+(`packages/renderer/src/federation-registry.ts`,
+`packages/renderer/src/retained-creation-range.ts`):
+
+- Internally the next offset is `offset + overlayMaxExpressId + 1`. A retained
+  `nextRetainedExpressId` can extend the reservation beyond `maxExpressId + H`
+  when no first retained creation is present and the watermark fits.
+  `firstRetainedExpressId` can reserve the gap before a retained creation
+  within capacity.
+- `extendModel` grows a fully published, overlay-free model's source ownership
+  in place. Only the newest model also moves the next offset; an older model is
+  clamped to its existing reservation.
+- Progressive loaders call `reserveModel` first and publish contiguous local
+  ranges with `publishRange`; overlay IDs publish from the headroom with
+  `publishOverlayRange`, and `OverlayIdSpaceExhaustedError` is thrown when it
+  runs out. For a registered model, `toGlobalId` throws when the local id has
+  not been published; for an unregistered model it returns the input id.
+  `fromGlobalId` returns `null` when the global id has no published range.
+- The registry allows global ids through `MAX_SAFE_OFFSET` (2,000,000,000),
+  within WebGPU's `r32uint` picking range. Registration throws if the source
+  range would exceed this limit.
 
 ```typescript
 // Registration (maxExpressId = highest expressId in the model)
@@ -87,13 +116,17 @@ interface ModelSlice {
 ### FederatedModel
 
 ```typescript
+// apps/viewer/src/store/types.ts (abridged)
 interface FederatedModel {
-  id: string;
-  name: string;
-  idOffset: number;
-  maxExpressId: number;
+  id: string;                          // UUID generated on load
+  name: string;                        // filename by default, renameable
+  ifcDataStore: IfcDataStore | null;   // parsed data model
+  geometryResult: GeometryResult | null; // meshes carry globalIds, not raw expressIds
   visible: boolean;
-  collapsed: boolean;
+  collapsed: boolean;                  // hierarchy panel state
+  schemaVersion: SchemaVersion;
+  idOffset: number;                    // from FederationRegistry
+  maxExpressId: number;
 }
 ```
 
@@ -105,7 +138,7 @@ flowchart TD
     File2[IFC File 2] --> Parse2[Parse]
 
     Parse1 --> Register1[Register Model 1<br/>offset = 0]
-    Parse2 --> Register2[Register Model 2<br/>offset = maxId1]
+    Parse2 --> Register2[Register Model 2<br/>offset = maxId1 + 1 + headroom]
 
     Register1 --> Store[Zustand Store<br/>models Map]
     Register2 --> Store
@@ -150,7 +183,7 @@ Section planes cut through **all visible models** simultaneously. The section pl
 |-----------|------------|-------|
 | Register model | O(1) | Compute offset from max existing |
 | toGlobalId | O(1) | Simple addition |
-| fromGlobalId | O(n) where n = model count | Iterate sorted offsets (typically 2-5 models) |
+| fromGlobalId | O(log N) | Binary search on sorted ranges (typically 2-5 models) |
 | resolveGlobalIdFromModels | O(n) | Uses Zustand state for reliability |
 | Model visibility toggle | O(1) | GPU-level filtering |
 | Entity selection | O(1) | Direct lookup after ID resolution |

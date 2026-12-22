@@ -13,8 +13,14 @@ import type {
   FillRelationship,
   EntityMetadata,
   DoorOperationType,
-  Vec3,
+  WindowPartitioningType,
 } from '../types.js';
+import { parseDoorOperation, parseWindowPartitioning } from './operation-types.js';
+
+function psetValue(properties: Record<string, unknown>, pset: string, name: string): unknown {
+  const set = properties[pset];
+  return set !== null && typeof set === 'object' && name in set ? Reflect.get(set, name) : undefined;
+}
 
 /**
  * Builder for creating OpeningRelationships from raw relationship data
@@ -91,8 +97,16 @@ export class OpeningRelationshipBuilder {
         };
 
         // Add door operation type if available
-        if (type === 'door' && fillingMeta?.properties) {
-          info.doorOperation = this.extractDoorOperation(fillingMeta.properties);
+        if (type === 'door' && fillingMeta) {
+          info.doorOperation = this.extractDoorOperation(
+            fillingMeta.properties ?? {},
+            fillingMeta.typeOperationType
+          );
+        }
+
+        // Add window partitioning type if available
+        if (type === 'window' && fillingMeta?.properties) {
+          info.windowPartitioning = this.extractWindowPartitioning(fillingMeta.properties);
         }
 
         this.openingInfo.set(openingId, info);
@@ -119,34 +133,28 @@ export class OpeningRelationshipBuilder {
     return 'opening';
   }
 
-  private extractDoorOperation(properties: Record<string, unknown>): DoorOperationType {
-    // Look for OperationType in properties
-    const operationType = properties['OperationType'] as string | undefined;
-    if (operationType) {
-      return operationType as DoorOperationType;
-    }
-
-    // Look in nested property sets
-    const psets = properties['Pset_DoorCommon'] as Record<string, unknown> | undefined;
-    if (psets?.['OperationType']) {
-      return psets['OperationType'] as DoorOperationType;
-    }
-
-    return 'SINGLE_SWING_LEFT'; // Default
+  /**
+   * The occurrence's OperationType unless it is NOTDEFINED or absent, else the type's
+   * (`typeOperationType`), else the default. NOTDEFINED states no handedness, so it must not
+   * shadow the type's value (#8232).
+   */
+  private extractDoorOperation(
+    properties: Record<string, unknown>,
+    typeOperationType?: string
+  ): DoorOperationType {
+    return (
+      parseDoorOperation(properties['OperationType']) ??
+      parseDoorOperation(psetValue(properties, 'Pset_DoorCommon', 'OperationType')) ??
+      parseDoorOperation(typeOperationType) ??
+      'SINGLE_SWING_LEFT'
+    );
   }
-}
 
-/**
- * Create OpeningRelationships from raw data
- */
-export function buildOpeningRelationshipsFromData(
-  voids: VoidRelationship[],
-  fills: FillRelationship[],
-  entityMetadata?: Map<number, EntityMetadata>,
-  modelIndex: number = 0
-): OpeningRelationships {
-  return new OpeningRelationshipBuilder(entityMetadata)
-    .addVoidRelationships(voids)
-    .addFillRelationships(fills)
-    .build(modelIndex);
+  private extractWindowPartitioning(properties: Record<string, unknown>): WindowPartitioningType {
+    return (
+      parseWindowPartitioning(properties['PartitioningType']) ??
+      parseWindowPartitioning(psetValue(properties, 'Pset_WindowCommon', 'PartitioningType')) ??
+      'SINGLE_PANEL'
+    );
+  }
 }

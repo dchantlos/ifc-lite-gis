@@ -1,0 +1,64 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+import type { DerivedEntities, StringTable, SpatialHierarchy, EntityTable, PropertyTable, QuantityTable, RelationshipGraph } from '@ifc-lite/data';
+import type { MeshData } from './geometry-extractor.js';
+import type { PointCloudExtraction } from './pointcloud-extractor.js';
+import type { extractGeoreference } from './georeference.js';
+import type { Evaluator, ParamDiagnostic } from './param/evaluator.js';
+
+/**
+ * Result of parsing an IFCX file.
+ * Compatible with existing ifc-lite data structures.
+ */
+export interface IfcxParseResult {
+  /** Columnar entity table */
+  entities: EntityTable;
+  /** Rows of `entities` the file does not state as such (a derived type or material): export writes the file's classes. */
+  derivedEntities: DerivedEntities;
+  /** Columnar property table */
+  properties: PropertyTable;
+  /** Columnar quantity table */
+  quantities: QuantityTable;
+  /** Relationship graph */
+  relationships: RelationshipGraph;
+  /** Spatial hierarchy */
+  spatialHierarchy: SpatialHierarchy;
+  /** String table for interned strings */
+  strings: StringTable;
+  /** Parametric bake diagnostics for this composed scene, also delivered to the optional callback. */
+  paramDiagnostics?: ParamDiagnostic[];
+  /** Pre-tessellated geometry meshes */
+  meshes: MeshData[];
+  /** Geometry retained for inspection after a failed bake check. Do not analyze or export it. */
+  displayOnlyMeshes?: MeshData[];
+  /** Decoded point clouds (pcd::base64, points::array, points::base64) */
+  pointClouds: PointCloudExtraction[];
+  /** Mapping from IFCX path to express ID */
+  pathToId: Map<string, number>;
+  /** Mapping from express ID to IFCX path */
+  idToPath: Map<number, string>;
+  /** Schema version */
+  schemaVersion: 'IFC5';
+  /** Factor from the file's length unit to metres: always `IFCX_LENGTH_UNIT_SCALE` (1), the unit IFCX defines. */
+  lengthUnitScale: number;
+  /** File size in bytes */
+  fileSize: number;
+  /** Number of entities */
+  entityCount: number;
+  /** Parse time in milliseconds */
+  parseTime: number;
+  /** Canonical IFC EXPRESS attributes carried by the IFCX georeference extension. */
+  georeferencing?: ReturnType<typeof extractGeoreference>;
+}
+
+export interface IfcxParseOptions {
+  /** Progress callback */
+  onProgress?: (progress: { phase: string; percent: number }) => void;
+  /** Optional evaluation of stale parametric geometry after composition. */
+  evaluator?: Evaluator;
+  /** Parametric occurrences that are stale, unresolved, invalid, failed, pending or unverified. */
+  onParamDiagnostic?: (diagnostic: ParamDiagnostic) => void;
+}
+

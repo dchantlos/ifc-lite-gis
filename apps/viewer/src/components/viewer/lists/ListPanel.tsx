@@ -11,48 +11,46 @@
  * - List library (saved lists + presets)
  */
 
-import React, { useCallback, useState, useMemo } from 'react';
-import {
-  X,
-  Plus,
-  Play,
-  FileSpreadsheet,
-  Trash2,
-  Download,
-  Upload,
-  Loader2,
-  Table2,
-  Pencil,
-  Copy,
-  Settings2,
-} from 'lucide-react';
+import React, { useCallback, useState } from 'react';
+import { useChanged } from '@/hooks/useChanged';
+import { ArrowLeft, Plus, Settings2, Table2, Upload } from 'lucide-react';
+import { HiddenFileInput } from '@/components/ui/hidden-file-input';
 import { Button } from '@/components/ui/button';
-import { ScrollArea } from '@/components/ui/scroll-area';
-import { Separator } from '@/components/ui/separator';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { PanelHeader } from '@/components/ui/panel-header';
 import { useViewerStore } from '@/store';
-import { useIfc } from '@/hooks/useIfc';
 import {
-  executeList,
-  LIST_PRESETS,
+  summariseListRows,
   importListDefinition,
   exportListDefinition,
-  createListDataProvider,
 } from '@/lib/lists';
-import type { ListDefinition, ListResult, ListDataProvider } from '@/lib/lists';
+import type { ListDefinition, ListGrouping } from '@/lib/lists';
+import { executeNativeList } from '@/lib/lists/execute-native-list';
+import { carryListRun, listResultGrouping, listRunDefinition } from '@/lib/lists/run-provenance';
+import { beginActivity, finishActivity } from '@/lib/activity/activity-journal';
+import { analysisStampOf, useAnalysisStaleness } from '@/hooks/useAnalysisStaleness';
+import { useAssistantAction } from '@/components/viewer/assistant/AssistantAction';
+import { useListProviders } from './useListProviders';
 import { ListBuilder } from './ListBuilder';
 import { ListResultsTable } from './ListResultsTable';
-
-interface ListPanelProps {
-  onClose?: () => void;
-}
+import { ListErrorBox } from './ListErrorBox';
+import { downloadListWorkbook } from './download-list-workbook';
+import { ListLibrary } from './ListLibrary';
+import { useTranslation } from '@/i18n/useTranslation';
+import { formatLocaleCount } from './formatLocaleCount';
 
 type PanelView = 'library' | 'builder' | 'results';
 
-export function ListPanel({ onClose }: ListPanelProps) {
-  const { ifcDataStore, models } = useIfc();
-  const [view, setView] = useState<PanelView>('library');
-  const [editingList, setEditingList] = useState<ListDefinition | null>(null);
+/** An edit settles for this long before the open result runs again. */
+const AUTO_REFRESH_DELAY_MS = 200;
+/** A result that took longer than this to run is not re-run on every edit; it shows as out of date instead. */
+const AUTO_REFRESH_MAX_RUN_MS = 1000;
+
+export function ListPanel() {
+  const { t, locale } = useTranslation();
+  const assistant = useAssistantAction();
+  const pendingListDraft = useViewerStore((s) => s.pendingListDraft);
+  const [view, setView] = useState<PanelView>(() => (pendingListDraft ? 'builder' : 'library'));
+  const [editingList, setEditingList] = useState<ListDefinition | null>(() => pendingListDraft);
 
   const listDefinitions = useViewerStore((s) => s.listDefinitions);
   const activeListId = useViewerStore((s) => s.activeListId);
@@ -64,63 +62,96 @@ export function ListPanel({ onClose }: ListPanelProps) {
   const setActiveListId = useViewerStore((s) => s.setActiveListId);
   const setListResult = useViewerStore((s) => s.setListResult);
   const setListExecuting = useViewerStore((s) => s.setListExecuting);
+  const listError = useViewerStore((s) => s.listError);
+  const setListError = useViewerStore((s) => s.setListError);
+
+  // A draft handed off from "Create list" (search filter) opens straight into
+  // the builder for column configuration, then is cleared so it fires once.
+  if (useChanged([pendingListDraft]) && pendingListDraft) {
+    setEditingList(pendingListDraft);
+    setView('builder');
+  }
+  React.useEffect(() => {
+    if (!pendingListDraft) return;
+    const state = useViewerStore.getState();
+    if (state.pendingListDraft === pendingListDraft) {
+      state.setPendingListDraft(null);
+    }
+  }, [pendingListDraft]);
 
   const importInputRef = React.useRef<HTMLInputElement>(null);
+  const listRunRef = React.useRef<AbortController | null>(null);
+  const refreshedFor = React.useRef('');
 
-  // Build the {modelId, provider} pairs in a single pass so the two
-  // arrays can never drift out of alignment (skipping a model without
-  // an ifcDataStore must not shift every later model's provider index).
-  const modelProviderPairs = useMemo(() => {
-    const pairs: Array<{ modelId: string; provider: ListDataProvider }> = [];
-    if (models.size > 0) {
-      for (const [modelId, model] of models) {
-        // Skip native-metadata models — they don't have a parsed
-        // IfcDataStore, so the list provider can't query them.
-        if (!model.ifcDataStore) continue;
-        pairs.push({ modelId, provider: createListDataProvider(model.ifcDataStore) });
-      }
-    } else if (ifcDataStore) {
-      pairs.push({ modelId: 'default', provider: createListDataProvider(ifcDataStore) });
-    }
-    return pairs;
-  }, [models, ifcDataStore]);
+  // Providers + declared units per model, shared with document table blocks (#5142).
+  const { pairs: modelProviderPairs, providers: allProviders, stores: allStores, modelUnits, hasData } = useListProviders();
+  React.useEffect(() => () => listRunRef.current?.abort(), [modelProviderPairs]);
+  const listModelIds = React.useMemo(() => modelProviderPairs.map((pair) => pair.modelId), [modelProviderPairs]);
 
-  const allProviders = useMemo(() => modelProviderPairs.map((p) => p.provider), [modelProviderPairs]);
-
-  const hasData = allProviders.length > 0;
-
-  const handleExecuteList = useCallback((definition: ListDefinition) => {
+  const handleExecuteList = useCallback((definition: ListDefinition, refresh = false) => {
     if (!hasData) return;
+    listRunRef.current?.abort();
+    const controller = new AbortController();
+    listRunRef.current = controller;
+    // A refresh of the open result is not a run the person started: it gets no Activity row.
+    const job = refresh ? null : beginActivity({ kind: 'check', title: 'activityTray.job.list', panel: 'lists', subject: definition.name,
+      cancel: () => controller.abort() });
+    let outcome: 'completed' | 'failed' | 'cancelled' = 'cancelled';
+    let detail: string | undefined;
 
     setListExecuting(true);
-    setActiveListId(definition.id);
+    setListError(null);
     setEditingList(definition);
 
     // Use requestAnimationFrame to avoid blocking UI during execution
-    requestAnimationFrame(() => {
+    requestAnimationFrame(() => { void (async () => {
       try {
-        const resultParts: ListResult[] = [];
-        for (const { modelId, provider } of modelProviderPairs) {
-          resultParts.push(executeList(definition, provider, modelId));
-        }
-
-        const allRows = resultParts.flatMap(r => r.rows);
-        const totalTime = resultParts.reduce((sum, r) => sum + r.executionTime, 0);
-
-        setListResult({
-          columns: definition.columns,
-          rows: allRows,
-          totalCount: allRows.length,
-          executionTime: totalTime,
+        if (controller.signal.aborted) return;
+        const result = await executeNativeList(definition, {
+          pairs: modelProviderPairs, signal: controller.signal, legacyName: t('lists.resultChrome.loadedModel'),
         });
+        if (controller.signal.aborted) return;
+        setActiveListId(definition.id);
+        setListResult(result);
         setView('results');
+        outcome = 'completed';
       } catch (err) {
+        if (controller.signal.aborted) return;
+        // Must be user-visible, not just logged (#4317) — e.g. a name-pattern
+        // column compileNameMatcher's ReDoS guard rejects. `view` stays put
+        // (never reaches 'results'), so the error box renders over it.
         console.error('[Lists] Execution failed:', err);
+        detail = err instanceof Error ? err.message : String(err);
+        outcome = 'failed';
+        setListError(detail);
       } finally {
-        setListExecuting(false);
+        if (job !== null) finishActivity(job, controller.signal.aborted ? 'cancelled' : outcome, detail ? { detail } : {});
+        if (listRunRef.current === controller) {
+          // A provider swap (for example remeshing) cancels an unfinished run.
+          // It has not refreshed this state yet; allow the stale result to retry.
+          if (refresh && controller.signal.aborted) refreshedFor.current = '';
+          listRunRef.current = null;
+          setListExecuting(false);
+        }
       }
-    });
-  }, [hasData, modelProviderPairs, setActiveListId, setListResult, setListExecuting]);
+    })(); });
+  }, [hasData, modelProviderPairs, setActiveListId, setListResult, setListExecuting, setListError, t]);
+
+  // An open schedule follows the model (#9296): when an edit makes the shown result stale, it
+  // runs again shortly after, with the grouping on screen. Once per model state, so a run that
+  // fails is not retried in a loop; a list that took long to run waits for the person instead.
+  const stale = useAnalysisStaleness(analysisStampOf(listResult));
+  const mutationVersion = useViewerStore((s) => s.mutationVersion);
+  const geometryContentVersion = useViewerStore((s) => s.geometryContentVersion);
+  React.useEffect(() => {
+    const definition = listResult ? listRunDefinition(listResult) : null;
+    const state = `${mutationVersion}:${geometryContentVersion}`;
+    if (view !== 'results' || !stale || !listResult || !definition || listExecuting || refreshedFor.current === state) return;
+    // Only a run known to have been quick: a missing or non-finite time is not one.
+    if (!(listResult.executionTime <= AUTO_REFRESH_MAX_RUN_MS)) return;
+    const timer = setTimeout(() => { refreshedFor.current = state; handleExecuteList(definition, true); }, AUTO_REFRESH_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [view, stale, listResult, listExecuting, mutationVersion, geometryContentVersion, handleExecuteList]);
 
   const handleCreateNew = useCallback(() => {
     setEditingList(null);
@@ -136,12 +167,12 @@ export function ListPanel({ onClose }: ListPanelProps) {
     const clone: ListDefinition = {
       ...definition,
       id: crypto.randomUUID(),
-      name: `${definition.name} (Copy)`,
+      name: t('lists.panel.copyName', { name: definition.name }),
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
     addListDefinition(clone);
-  }, [addListDefinition]);
+  }, [addListDefinition, t]);
 
   const handleSaveList = useCallback((definition: ListDefinition) => {
     // Check if updating existing or adding new
@@ -159,22 +190,46 @@ export function ListPanel({ onClose }: ListPanelProps) {
   }, [deleteListDefinition]);
 
   const handleEditFromResults = useCallback(() => {
-    if (editingList) {
+    const result = useViewerStore.getState().listResult;
+    const definition = (result ? listRunDefinition(result) : null) ?? editingList;
+    if (definition) {
+      setEditingList(definition);
       setView('builder');
     }
   }, [editingList]);
 
+  // Grouping/summing changed directly from the results table: update the
+  // executed definition (so Settings reflects it), persist if it's saved, and
+  // re-derive groups/summary over the current rows for a consistent result.
+  const handleGroupingFromTable = useCallback((grouping: ListGrouping | undefined) => {
+    const current = useViewerStore.getState().listResult;
+    const def = (current ? listRunDefinition(current) : null) ?? editingList;
+    if (!def) return;
+    const next: ListDefinition = { ...def, grouping };
+    setEditingList(next);
+    if (listDefinitions.some((d) => d.id === def.id)) {
+      updateListDefinition(def.id, { grouping });
+    }
+    if (current) {
+      const summ = summariseListRows(next, current.rows);
+      setListResult(carryListRun(current, { ...current, groups: summ.groups, summary: summ.summary }, next));
+    }
+  }, [editingList, listDefinitions, updateListDefinition, setListResult]);
+
   const handleImport = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setListError(null);
     try {
       const definition = await importListDefinition(file);
       addListDefinition(definition);
     } catch (err) {
+      // Same bar as execution (#4317): a bad file must not silently no-op.
       console.error('[Lists] Import failed:', err);
+      setListError(err instanceof Error ? err.message : String(err));
     }
     e.target.value = '';
-  }, [addListDefinition]);
+  }, [addListDefinition, setListError]);
 
   const handleExportDefinition = useCallback((definition: ListDefinition) => {
     exportListDefinition(definition);
@@ -182,54 +237,38 @@ export function ListPanel({ onClose }: ListPanelProps) {
 
   return (
     <div className="flex flex-col h-full">
-      {/* Header */}
-      <div className="flex items-center justify-between px-3 py-2 border-b">
-        <div className="flex items-center gap-2">
-          <Table2 className="h-4 w-4" />
-          <span className="font-medium text-sm">
-            {view === 'library' && 'Lists'}
-            {view === 'builder' && (editingList ? 'Edit List' : 'New List')}
-            {view === 'results' && 'Results'}
+      <PanelHeader
+        icon={<Table2 />}
+        showHostedTitle={view !== 'library'}
+        title={view === 'library' ? t('lists.panel.title') : view === 'builder'
+          ? (editingList ? t('lists.panel.editList') : t('lists.panel.newList')) : t('lists.panel.results')}
+        meta={view === 'results' && listResult && (
+          <span className="text-xs text-muted-foreground">
+            ({listRunDefinition(listResult)?.materialLayers ? t(listRunDefinition(listResult)?.materialLayers === 'components' ? 'lists.componentCount' : 'lists.layerCount', { count: listResult.totalCount }) : t('lists.panel.resultsSummary', {
+              count: listResult.totalCount,
+              countDisplay: formatLocaleCount(listResult.totalCount, locale),
+              ms: listResult.executionTime.toFixed(0),
+            })})
           </span>
-          {view === 'results' && listResult && (
-            <span className="text-xs text-muted-foreground">
-              ({listResult.totalCount} rows, {listResult.executionTime.toFixed(0)}ms)
-            </span>
-          )}
-        </div>
-        <div className="flex items-center gap-1">
-          {view === 'results' && (
-            <>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button variant="ghost" size="icon-sm" onClick={handleEditFromResults}>
-                    <Settings2 className="h-3.5 w-3.5" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Edit Configuration</TooltipContent>
-              </Tooltip>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button variant="ghost" size="icon-sm" onClick={() => setView('library')}>
-                    <Table2 className="h-3.5 w-3.5" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Back to Lists</TooltipContent>
-              </Tooltip>
-            </>
-          )}
-          {view === 'builder' && (
-            <Button variant="ghost" size="sm" onClick={() => setView('library')} className="text-xs h-7">
-              Cancel
-            </Button>
-          )}
-          {onClose && (
-            <Button variant="ghost" size="icon-sm" onClick={onClose}>
-              <X className="h-3.5 w-3.5" />
-            </Button>
-          )}
-        </div>
-      </div>
+        )}
+        leading={view === 'builder' && (
+          <Button variant="ghost" size="sm" onClick={() => setView('library')} className="h-7 px-2 text-xs">
+            {t('common.cancel')}
+          </Button>
+        )}
+        actions={view === 'library' ? [
+          { id: 'list-new', label: t('lists.library.newList'), icon: <Plus className="h-4 w-4" />, disabled: !hasData, onSelect: handleCreateNew },
+          { id: 'list-import', label: t('lists.library.import'), icon: <Upload className="h-4 w-4" />, onSelect: () => importInputRef.current?.click() },
+          assistant,
+        ] : view === 'results' ? [
+          { id: 'list-edit', label: t('lists.panel.editConfiguration'), icon: <Settings2 className="h-4 w-4" />, onSelect: handleEditFromResults },
+          { id: 'list-back', label: t('lists.panel.backToLists'), icon: <ArrowLeft className="h-4 w-4" />, onSelect: () => setView('library') },
+          assistant,
+        ] : [assistant]}
+      />
+
+      {/* Rendered over whichever view is active — #4317. */}
+      {listError && <ListErrorBox message={listError} onDismiss={() => setListError(null)} />}
 
       {/* Content */}
       {view === 'library' && (
@@ -243,14 +282,16 @@ export function ListPanel({ onClose }: ListPanelProps) {
           onEdit={handleEdit}
           onDuplicate={handleDuplicate}
           onDelete={handleDelete}
+          onWorkbook={lists => downloadListWorkbook(lists, modelProviderPairs, modelUnits, t('lists.library.modelChanged'))}
           onExport={handleExportDefinition}
-          onImport={() => importInputRef.current?.click()}
         />
       )}
 
       {view === 'builder' && hasData && (
         <ListBuilder
           providers={allProviders}
+          stores={allStores}
+          modelIds={listModelIds}
           initial={editingList}
           onSave={handleSaveList}
           onCancel={() => setView('library')}
@@ -259,254 +300,20 @@ export function ListPanel({ onClose }: ListPanelProps) {
       )}
 
       {view === 'results' && listResult && (
-        <ListResultsTable result={listResult} />
+        <ListResultsTable
+          result={listResult}
+          listName={listRunDefinition(listResult)?.name}
+          grouping={listResultGrouping(listResult)}
+          onGroupingChange={handleGroupingFromTable}
+          modelUnits={modelUnits}
+        />
       )}
 
-      {/* Hidden import input */}
-      <input
+      <HiddenFileInput
         ref={importInputRef}
-        type="file"
         accept=".json"
         onChange={handleImport}
-        className="hidden"
       />
-    </div>
-  );
-}
-
-// ============================================================================
-// List Library Sub-Component
-// ============================================================================
-
-interface ListLibraryProps {
-  definitions: ListDefinition[];
-  activeListId: string | null;
-  executing: boolean;
-  hasData: boolean;
-  onExecute: (def: ListDefinition) => void;
-  onCreateNew: () => void;
-  onEdit: (def: ListDefinition) => void;
-  onDuplicate: (def: ListDefinition) => void;
-  onDelete: (id: string) => void;
-  onExport: (def: ListDefinition) => void;
-  onImport: () => void;
-}
-
-function ListLibrary({
-  definitions,
-  activeListId,
-  executing,
-  hasData,
-  onExecute,
-  onCreateNew,
-  onEdit,
-  onDuplicate,
-  onDelete,
-  onExport,
-  onImport,
-}: ListLibraryProps) {
-  return (
-    <div className="flex-1 flex flex-col min-h-0">
-      {/* Actions */}
-      <div className="flex items-center gap-1 px-3 py-2 border-b">
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={onCreateNew}
-          disabled={!hasData}
-          className="text-xs h-7"
-        >
-          <Plus className="h-3 w-3 mr-1" />
-          New List
-        </Button>
-        <Button variant="ghost" size="sm" onClick={onImport} className="text-xs h-7">
-          <Upload className="h-3 w-3 mr-1" />
-          Import
-        </Button>
-      </div>
-
-      <ScrollArea className="flex-1">
-        {/* User's saved lists */}
-        {definitions.length > 0 && (
-          <div className="px-3 py-2">
-            <span className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
-              Saved Lists
-            </span>
-            <div className="mt-1 space-y-1">
-              {definitions.map(def => (
-                <ListItem
-                  key={def.id}
-                  definition={def}
-                  isActive={activeListId === def.id}
-                  executing={executing && activeListId === def.id}
-                  hasData={hasData}
-                  onExecute={onExecute}
-                  onEdit={onEdit}
-                  onDuplicate={onDuplicate}
-                  onDelete={onDelete}
-                  onExport={onExport}
-                />
-              ))}
-            </div>
-          </div>
-        )}
-
-        {definitions.length > 0 && <Separator className="my-1" />}
-
-        {/* Presets */}
-        <div className="px-3 py-2">
-          <span className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
-            Templates
-          </span>
-          <div className="mt-1 space-y-1">
-            {LIST_PRESETS.map(preset => (
-              <ListItem
-                key={preset.id}
-                definition={preset}
-                isActive={activeListId === preset.id}
-                executing={executing && activeListId === preset.id}
-                hasData={hasData}
-                onExecute={onExecute}
-                onDuplicate={onDuplicate}
-                isPreset
-              />
-            ))}
-          </div>
-        </div>
-      </ScrollArea>
-    </div>
-  );
-}
-
-// ============================================================================
-// List Item
-// ============================================================================
-
-interface ListItemProps {
-  definition: ListDefinition;
-  isActive: boolean;
-  executing: boolean;
-  hasData: boolean;
-  onExecute: (def: ListDefinition) => void;
-  onEdit?: (def: ListDefinition) => void;
-  onDuplicate?: (def: ListDefinition) => void;
-  onDelete?: (id: string) => void;
-  onExport?: (def: ListDefinition) => void;
-  isPreset?: boolean;
-}
-
-function ListItem({ definition, isActive, executing, hasData, onExecute, onEdit, onDuplicate, onDelete, onExport, isPreset }: ListItemProps) {
-  return (
-    <div
-      className={`group flex items-center gap-2 px-2 py-1.5 rounded-md text-sm cursor-pointer hover:bg-muted/50 ${
-        isActive ? 'bg-muted' : ''
-      }`}
-      onClick={() => hasData && onExecute(definition)}
-    >
-      <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-      <div className="flex-1 min-w-0">
-        <div className="truncate text-xs font-medium">{definition.name}</div>
-        {definition.description && (
-          <div className="truncate text-xs text-muted-foreground">{definition.description}</div>
-        )}
-      </div>
-      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
-        {executing ? (
-          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-        ) : (
-          <>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className="h-6 w-6"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (hasData) onExecute(definition);
-                  }}
-                  disabled={!hasData}
-                >
-                  <Play className="h-3 w-3" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>Run</TooltipContent>
-            </Tooltip>
-            {!isPreset && onEdit && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    className="h-6 w-6"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onEdit(definition);
-                    }}
-                  >
-                    <Pencil className="h-3 w-3" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Edit</TooltipContent>
-              </Tooltip>
-            )}
-            {onDuplicate && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    className="h-6 w-6"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDuplicate(definition);
-                    }}
-                  >
-                    <Copy className="h-3 w-3" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{isPreset ? 'Use as Template' : 'Duplicate'}</TooltipContent>
-              </Tooltip>
-            )}
-            {!isPreset && onExport && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    className="h-6 w-6"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onExport(definition);
-                    }}
-                  >
-                    <Download className="h-3 w-3" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Export</TooltipContent>
-              </Tooltip>
-            )}
-            {!isPreset && onDelete && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    className="h-6 w-6 hover:text-destructive"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDelete(definition.id);
-                    }}
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Delete</TooltipContent>
-              </Tooltip>
-            )}
-          </>
-        )}
-      </div>
     </div>
   );
 }

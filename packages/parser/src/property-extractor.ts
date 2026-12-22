@@ -4,9 +4,13 @@
 
 /**
  * Property extractor - extracts PropertySets and their values
+ *
+ * @deprecated Legacy eager `ParseResult` helper. Use
+ * `extractPropertiesOnDemand(store, expressId)` with `parseColumnar()`.
  */
 
 import type { IfcEntity, PropertySet, PropertyValue } from './types.js';
+import { yieldForPaint } from '@ifc-lite/data';
 
 export class PropertyExtractor {
   private entities: Map<number, IfcEntity>;
@@ -33,7 +37,7 @@ export class PropertyExtractor {
       processed++;
       // Yield to event loop every 2000 entities to prevent blocking
       if (processed % 2000 === 0) {
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await yieldForPaint();
       }
     }
 
@@ -113,7 +117,7 @@ export class PropertyExtractor {
     }
   }
 
-  private parsePropertyValue(value: any): PropertyValue {
+  private parsePropertyValue(value: unknown): PropertyValue {
     if (value === null || value === undefined) {
       return { type: 'null', value: null };
     }
@@ -138,7 +142,7 @@ export class PropertyExtractor {
     return { type: 'string', value: String(value) };
   }
 
-  private getAttributeValue(entity: IfcEntity, index: number): any {
+  private getAttributeValue(entity: IfcEntity, index: number): unknown {
     if (index < 0 || index >= entity.attributes.length) {
       return null;
     }

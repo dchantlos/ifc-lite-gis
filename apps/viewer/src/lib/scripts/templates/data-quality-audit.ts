@@ -1,3 +1,7 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
 export {} // module boundary (stripped by transpiler)
 
 // ── Data Quality Audit ──────────────────────────────────────────────────
@@ -22,7 +26,7 @@ const typePsetCoverage: Record<string, { total: number; withPsets: number }> = {
 
 for (const e of all) {
   let score = 0
-  const maxScore = 5 // Name, Description, ObjectType, has properties, has quantities
+  // 5 checks: Name, Description, ObjectType, has properties, has quantities
 
   if (e.Name && e.Name !== '') score++
   else issues.push({ entity: e, field: 'Name' })

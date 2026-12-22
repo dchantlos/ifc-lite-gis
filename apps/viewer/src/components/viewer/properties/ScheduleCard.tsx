@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 /**
- * ScheduleCard — surface 4D / construction-schedule data in the Inspector.
+ * ScheduleCard — surface 4D / construction-schedule data in Properties.
  *
  * Two complementary views, picked automatically based on the selection:
  *   • Selected entity is a *product* controlled by one or more IfcTasks →
@@ -19,9 +19,17 @@
  */
 
 import { useMemo } from 'react';
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
-import { CalendarClock, Diamond, Flag } from 'lucide-react';
+import { CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { CalendarClock, Diamond, Flag, ChevronDown } from 'lucide-react';
 import type { ScheduleExtraction, ScheduleTaskInfo } from '@ifc-lite/parser';
+import { taskProductExpressIds, taskProductGlobalIds } from '@ifc-lite/parser';
+import { useTranslation } from '@/i18n';
+import { formatLocaleNumber } from '@/i18n/intlFormat';
+import { PersistentCollapsible } from './PersistentCollapsible';
+import { taskStartIso, taskFinishIso, taskDurationIso } from '@/store/slices/schedule-task-dates';
+import { parseIsoDate } from '@/store/slices/schedule-edit-helpers';
+import { cn } from '@/lib/utils';
+import { INSPECTOR_SECTION, INSPECTOR_TRIGGER, INSPECTOR_TITLE, INSPECTOR_COUNT, INSPECTOR_CHEVRON, INSPECTOR_ROWS, InspectorRow } from './inspector-ui';
 
 interface ScheduleCardProps {
   /** Schedule data from the viewer's slice (parsed or generated). */
@@ -45,6 +53,7 @@ export function ScheduleCard({
   selectedGlobalId,
   isGenerated,
 }: ScheduleCardProps) {
+  const { t, locale } = useTranslation();
   const tasks = useMemo(
     () => findControllingTasks(scheduleData, selectedExpressId, selectedGlobalId),
     [scheduleData, selectedExpressId, selectedGlobalId],
@@ -57,55 +66,59 @@ export function ScheduleCard({
   if (tasks.length === 0) return null;
 
   return (
-    <Collapsible
-      defaultOpen
-      className="border-2 border-sky-200 dark:border-sky-800 bg-sky-50/20 dark:bg-sky-950/20 w-full max-w-full overflow-hidden"
+    <PersistentCollapsible
+      id="schedule"
+      className={INSPECTOR_SECTION}
     >
-      <CollapsibleTrigger className="flex items-center gap-2 w-full p-2.5 hover:bg-sky-50 dark:hover:bg-sky-900/30 text-left transition-colors overflow-hidden">
-        <CalendarClock className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
-        <span className="font-bold text-xs text-sky-700 dark:text-sky-400 truncate flex-1 min-w-0">
-          Construction Schedule
+      <CollapsibleTrigger className={INSPECTOR_TRIGGER}>
+        <CalendarClock className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+        <span className={INSPECTOR_TITLE}>
+          {t('properties.schedule.heading')}
         </span>
         {isGenerated && (
           <span
-            className="flex items-center gap-1 text-[10px] font-medium bg-amber-100 dark:bg-amber-900/40 px-1.5 py-0.5 border border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300 shrink-0"
-            title="Pending schedule edits — included on IFC export"
+            className="flex items-center gap-1 text-2xs font-medium bg-warn-surface px-1.5 py-0.5 border border-warn-border text-warn shrink-0"
+            title={t('properties.schedule.pendingTooltip')}
           >
-            <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden />
-            Pending
+            <span className="h-1.5 w-1.5 rounded-full bg-warn-solid" aria-hidden />
+            {t('properties.schedule.pendingBadge')}
           </span>
         )}
-        <span className="text-[10px] font-mono bg-sky-100 dark:bg-sky-900/50 px-1.5 py-0.5 border border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-300 shrink-0">
-          {tasks.length} {tasks.length === 1 ? 'task' : 'tasks'}
+        <span className={INSPECTOR_COUNT}>
+          {t('properties.schedule.taskCount', {
+            count: tasks.length,
+            countDisplay: formatLocaleNumber(locale, tasks.length),
+          })}
         </span>
+        <ChevronDown className={INSPECTOR_CHEVRON} aria-hidden="true" />
       </CollapsibleTrigger>
       <CollapsibleContent>
-        <div className="border-t-2 border-sky-200 dark:border-sky-800">
-          {isGenerated && (
-            <div className="px-3 py-1.5 text-[10px] text-amber-700 dark:text-amber-300 bg-amber-50/80 dark:bg-amber-900/20 border-b border-amber-200/60 dark:border-amber-800/50">
-              Generated locally — will be spliced into the next IFC export.
-            </div>
-          )}
-          <div className="divide-y divide-sky-100 dark:divide-sky-900/30">
-            {tasks.map((task) => (
-              <TaskRow key={task.globalId} task={task} scheduleNames={scheduleNames} />
-            ))}
-          </div>
+        {isGenerated && (
+          <p className="px-3 py-1.5 text-2xs text-warn">
+            {t('properties.schedule.generatedLocallyNote')}
+          </p>
+        )}
+        <div className={INSPECTOR_ROWS}>
+          {tasks.map((task) => (
+            <TaskRow key={task.globalId} task={task} scheduleNames={scheduleNames} locale={locale} />
+          ))}
         </div>
       </CollapsibleContent>
-    </Collapsible>
+    </PersistentCollapsible>
   );
 }
 
 interface TaskRowProps {
   task: ScheduleTaskInfo;
   scheduleNames: Map<string, string>;
+  locale: string;
 }
 
-function TaskRow({ task, scheduleNames }: TaskRowProps) {
-  const start = formatDate(task.taskTime?.scheduleStart);
-  const finish = formatDate(task.taskTime?.scheduleFinish);
-  const duration = task.taskTime?.scheduleDuration;
+function TaskRow({ task, scheduleNames, locale }: TaskRowProps) {
+  const { t } = useTranslation();
+  const start = formatDate(taskStartIso(task), locale);
+  const finish = formatDate(taskFinishIso(task), locale);
+  const duration = taskDurationIso(task);
   const completion = task.taskTime?.completion;
   const isCritical = task.taskTime?.isCritical === true;
   const scheduleLabels = task.controllingScheduleGlobalIds
@@ -113,61 +126,32 @@ function TaskRow({ task, scheduleNames }: TaskRowProps) {
     .filter((s): s is string => Boolean(s));
 
   return (
-    <div className="px-3 py-2 text-xs hover:bg-sky-50/50 dark:hover:bg-sky-900/20">
-      <div className="flex items-center gap-1.5 mb-1">
+    <div className="pt-1">
+      <div className="flex h-6 min-w-0 items-center gap-1.5 px-3 text-xs">
         {task.isMilestone ? (
-          <Diamond className="h-3 w-3 text-amber-500 fill-amber-500 shrink-0" />
+          <Diamond className="h-3 w-3 text-foreground fill-current shrink-0" />
         ) : isCritical ? (
-          <Flag className="h-3 w-3 text-red-500 fill-red-500 shrink-0" />
+          <Flag className="h-3 w-3 text-foreground fill-current shrink-0" />
         ) : null}
         <span
-          className={
-            'font-medium text-foreground truncate ' + (isCritical ? 'text-red-600 dark:text-red-400' : '')
-          }
+          className={cn('min-w-0 flex-1 truncate font-medium', isCritical ? 'text-danger' : 'text-foreground')}
           title={task.name}
         >
           {task.name || task.identification || task.globalId.slice(0, 12)}
         </span>
         {task.predefinedType && (
-          <span className="text-[9px] font-mono bg-sky-100 dark:bg-sky-900/50 px-1 py-0.5 border border-sky-200 dark:border-sky-800 text-sky-600 dark:text-sky-300 shrink-0">
-            {task.predefinedType}
-          </span>
+          <span className={cn(INSPECTOR_COUNT, 'pr-1 font-mono')}>{task.predefinedType}</span>
         )}
       </div>
-      <div className="grid grid-cols-[minmax(60px,auto)_1fr] gap-x-2 gap-y-0.5 ml-1 text-[11px]">
-        {start && (
-          <>
-            <span className="text-muted-foreground">Start</span>
-            <span className="font-mono text-foreground/90">{start}</span>
-          </>
-        )}
-        {finish && (
-          <>
-            <span className="text-muted-foreground">Finish</span>
-            <span className="font-mono text-foreground/90">{finish}</span>
-          </>
-        )}
-        {duration && (
-          <>
-            <span className="text-muted-foreground">Duration</span>
-            <span className="font-mono text-foreground/90">{duration}</span>
-          </>
-        )}
-        {completion !== undefined && (
-          <>
-            <span className="text-muted-foreground">Complete</span>
-            <span className="font-mono text-foreground/90">{Math.round(completion)}%</span>
-          </>
-        )}
-        {scheduleLabels.length > 0 && (
-          <>
-            <span className="text-muted-foreground">Schedule</span>
-            <span className="text-foreground/90 truncate" title={scheduleLabels.join(', ')}>
-              {scheduleLabels.join(', ')}
-            </span>
-          </>
-        )}
-      </div>
+      {start && <InspectorRow label={t('properties.schedule.start')} value={start} />}
+      {finish && <InspectorRow label={t('properties.schedule.finish')} value={finish} />}
+      {duration && <InspectorRow label={t('properties.schedule.duration')} value={duration} mono />}
+      {completion !== undefined && (
+        <InspectorRow label={t('properties.schedule.complete')} value={`${Math.round(completion)}%`} />
+      )}
+      {scheduleLabels.length > 0 && (
+        <InspectorRow label={t('properties.schedule.schedule')} value={scheduleLabels.join(', ')} />
+      )}
     </div>
   );
 }
@@ -190,15 +174,16 @@ function findControllingTasks(
   if (selectedExpressId === null && !selectedGlobalId) return [];
   const out: ScheduleTaskInfo[] = [];
   for (const task of data.tasks) {
-    const taskHasGlobalIds = task.productGlobalIds.some(Boolean);
+    const productGlobalIds = taskProductGlobalIds(task);
+    const taskHasGlobalIds = productGlobalIds.some(Boolean);
     if (selectedGlobalId && taskHasGlobalIds) {
-      if (task.productGlobalIds.includes(selectedGlobalId)) out.push(task);
+      if (productGlobalIds.includes(selectedGlobalId)) out.push(task);
       // When globalIds are the authoritative side, do NOT also match on
       // expressId — a collision across models would produce a false positive.
       continue;
     }
     if (selectedExpressId !== null && selectedExpressId > 0
-        && task.productExpressIds.includes(selectedExpressId)) {
+        && taskProductExpressIds(task).includes(selectedExpressId)) {
       out.push(task);
     }
   }
@@ -214,11 +199,12 @@ function buildScheduleNameLookup(data: ScheduleExtraction | null): Map<string, s
   return map;
 }
 
-function formatDate(iso: string | undefined): string | undefined {
+/** Parsed like the Gantt (TZ-less IfcDateTime is UTC, `parseIsoDate`), displayed in local time like its bars. */
+function formatDate(iso: string | undefined, locale: string): string | undefined {
   if (!iso) return undefined;
-  const t = Date.parse(iso);
-  if (Number.isNaN(t)) return iso;
-  return new Date(t).toLocaleDateString(undefined, {
+  const t = parseIsoDate(iso);
+  if (t === undefined) return iso;
+  return new Date(t).toLocaleDateString(locale, {
     year: 'numeric', month: 'short', day: 'numeric',
   });
 }

@@ -14,79 +14,35 @@
  * - Inheritance is resolved across layer boundaries
  */
 
-import type { IfcxFile, IfcxNode, ComposedNode } from './types.js';
-import type { IfcxLayer } from './layer-stack.js';
-import { LayerStack } from './layer-stack.js';
-import { PathIndex, parsePath } from './path-resolver.js';
+import { type IfcxLayer, LayerStack } from './layer-stack.js';
+import { PathIndex, composedPathIndex } from './path-resolver.js';
+import { resolveChildPaths } from './composition-paths.js';
+import { composeInheritance } from './federated-inheritance.js';
+import { applyTombstones } from './tombstones.js';
+import { recordLayerOpinions } from './opinions.js';
+import { rememberOwn, transferOwn } from './param/carrier.js';
+import { inheritsField } from './definitions.js';
+import type {
+  ComposeOptions, ComposedNodeWithSources, FederatedCompositionResult, PreComposedNode,
+} from './federated-types.js';
 
-/**
- * Options for federated composition.
- */
-export interface ComposeOptions {
-  /** Progress callback */
-  onProgress?: (phase: string, percent: number) => void;
-  /** Maximum inheritance depth (default: 10) */
-  maxInheritDepth?: number;
-}
-
-/**
- * Pre-composed node before inheritance resolution.
- */
-interface PreComposedNode {
-  path: string;
-  children: Record<string, string | null>;
-  inherits: Record<string, string | null>;
-  attributes: Record<string, unknown>;
-  /** Track which layer contributed each attribute */
-  attributeSources: Map<string, string>;
-  /** Layers that define this path */
-  definedInLayers: Set<string>;
-}
-
-/**
- * Extended ComposedNode with source tracking.
- */
-export interface ComposedNodeWithSources extends ComposedNode {
-  /** Track which layer contributed each attribute */
-  attributeSources: Map<string, { layerId: string; layerName: string }>;
-  /** All layers that contributed to this node */
-  contributingLayers: Set<string>;
-}
-
-/**
- * Result of federated composition.
- */
-export interface FederatedCompositionResult {
-  /** Composed nodes by path */
-  composed: Map<string, ComposedNodeWithSources>;
-  /** Path index for lookups */
-  pathIndex: PathIndex;
-  /** Root nodes (no parent) */
-  roots: ComposedNodeWithSources[];
-  /** Statistics */
-  stats: {
-    totalNodes: number;
-    layersUsed: number;
-    inheritanceResolutions: number;
-    crossLayerReferences: number;
-  };
-}
+export type { ComposeOptions, ComposedNodeWithSources, FederatedCompositionResult } from './federated-types.js';
 
 /**
  * Compose multiple IFCX layers into a unified stage.
  *
  * Algorithm:
- * 1. Build path index across all layers
+ * 1. Select enabled layers in strength order
  * 2. Collect all unique paths
  * 3. For each path, merge nodes from all layers (strongest first)
  * 4. Resolve inheritance references (may cross layers)
- * 5. Build parent-child tree from children references
+ * 5. Build the tree, apply deletions and index the surviving edges
  */
 export function composeFederated(
   layerStack: LayerStack,
   options: ComposeOptions = {}
 ): FederatedCompositionResult {
-  const { onProgress, maxInheritDepth = 10 } = options;
+  const { onProgress, maxInheritDepth = 10, retainOpinions = false } = options;
 
   onProgress?.('indexing', 0);
 
@@ -106,10 +62,6 @@ export function composeFederated(
     };
   }
 
-  // Build path index
-  const pathIndex = new PathIndex();
-  pathIndex.buildIndex(layers);
-
   onProgress?.('indexing', 100);
   onProgress?.('merging', 0);
 
@@ -123,7 +75,8 @@ export function composeFederated(
     // Skip hierarchical paths - they're references, not definitions
     if (path.includes('/')) continue;
 
-    const pre = mergeNodesForPath(path, layers);
+    const pre = mergeNodesForPath(path, layers, retainOpinions);
+    rememberOwn(pre, pre);
     preComposed.set(path, pre);
 
     pathCount++;
@@ -135,25 +88,18 @@ export function composeFederated(
   onProgress?.('merging', 100);
   onProgress?.('inheritance', 0);
 
-  // Phase 2: Resolve inheritance
-  let inheritanceResolutions = 0;
-  let crossLayerReferences = 0;
-  const visited = new Set<string>();
+  // Phase 2: Resolve inheritance, retaining the authored carrier edges on rebuild.
+  const { inheritanceResolutions, crossLayerReferences } = composeInheritance(
+    preComposed, maxInheritDepth, path => {
+      const pre = mergeNodesForPath(path, layers, retainOpinions);
+      rememberOwn(pre, pre);
+      return pre;
+    },
+  );
 
-  for (const [path, pre] of preComposed) {
-    const result = resolveInheritance(
-      path,
-      pre,
-      preComposed,
-      pathIndex,
-      visited,
-      new Set(),
-      maxInheritDepth
-    );
-    inheritanceResolutions += result.resolutions;
-    crossLayerReferences += result.crossLayer;
-  }
-
+  // Resolve child aliases from the actual merged fields, including masks.
+  // Walking raw templates again would bypass maxInheritDepth.
+  resolveChildPaths(preComposed, 0);
   onProgress?.('inheritance', 100);
   onProgress?.('tree', 0);
 
@@ -162,18 +108,24 @@ export function composeFederated(
 
   for (const [path] of preComposed) {
     if (!composed.has(path)) {
-      composeNode(path, preComposed, composed, new Set(), layers, pathIndex);
+      composeNode(path, preComposed, composed, new Set(), layers);
     }
   }
 
   onProgress?.('tree', 100);
+
+  // Phase 4: Apply deletion overlays. Attribute merging already resolved
+  // the strongest `ifclite::deleted` opinion per path; here tombstoned
+  // nodes and their subtrees are removed (stronger layers can resurrect
+  // with `ifclite::deleted: false`).
+  applyTombstones(composed);
 
   // Find roots
   const roots = findRoots(composed);
 
   return {
     composed,
-    pathIndex,
+    pathIndex: composedPathIndex(layers, composed),
     roots,
     stats: {
       totalNodes: composed.size,
@@ -188,7 +140,7 @@ export function composeFederated(
  * Merge all nodes for a path across layers.
  * Layers are processed in strength order (strongest first).
  */
-function mergeNodesForPath(path: string, layers: IfcxLayer[]): PreComposedNode {
+function mergeNodesForPath(path: string, layers: IfcxLayer[], retainOpinions: boolean): PreComposedNode {
   const result: PreComposedNode = {
     path,
     children: {},
@@ -197,6 +149,7 @@ function mergeNodesForPath(path: string, layers: IfcxLayer[]): PreComposedNode {
     attributeSources: new Map(),
     definedInLayers: new Set(),
   };
+  if (retainOpinions) result.opinions = new Map();
 
   // Process layers in reverse order (weakest first) so stronger layers override
   for (let i = layers.length - 1; i >= 0; i--) {
@@ -205,19 +158,19 @@ function mergeNodesForPath(path: string, layers: IfcxLayer[]): PreComposedNode {
     if (!nodes) continue;
 
     result.definedInLayers.add(layer.id);
+    // This layer's own values: the last node for the path wins within it.
+    const layerValues = retainOpinions ? new Map<string, unknown>() : undefined;
 
     // Process all nodes for this path in this layer
     for (const node of nodes) {
-      // Merge children
+      // Merge children. Null opinions are removal masks that must stay in
+      // pre.children: resolveInheritance only copies inherited children for
+      // ABSENT keys, so the mask shadows an inherited child of the same
+      // name too (mirrors the attribute mask, #1031); composeNode drops
+      // masks from the final output. A later non-null opinion overwrites
+      // the mask (resurrect).
       if (node.children) {
-        for (const [key, value] of Object.entries(node.children)) {
-          if (value === null) {
-            // null removes the child
-            delete result.children[key];
-          } else {
-            result.children[key] = value;
-          }
-        }
+        Object.assign(result.children, node.children);
       }
 
       // Merge inherits
@@ -231,111 +184,23 @@ function mergeNodesForPath(path: string, layers: IfcxLayer[]): PreComposedNode {
         }
       }
 
-      // Merge attributes
+      // Merge attributes. Null opinions are removal masks that must stay
+      // in pre.attributes: resolveInheritance only copies inherited
+      // values for ABSENT keys, so the mask shadows them; composeNode
+      // drops masks from the final output (#1031). A later non-null
+      // opinion overwrites the mask (resurrect).
       if (node.attributes) {
         for (const [key, value] of Object.entries(node.attributes)) {
           result.attributes[key] = value;
           result.attributeSources.set(key, layer.id);
+          layerValues?.set(key, value);
         }
       }
     }
+    if (layerValues && result.opinions) recordLayerOpinions(result.opinions, layer, layerValues);
   }
 
   return result;
-}
-
-/**
- * Resolve inheritance for a pre-composed node.
- */
-function resolveInheritance(
-  path: string,
-  pre: PreComposedNode,
-  allNodes: Map<string, PreComposedNode>,
-  pathIndex: PathIndex,
-  resolved: Set<string>,
-  visiting: Set<string>,
-  maxDepth: number,
-  depth = 0
-): { resolutions: number; crossLayer: number } {
-  if (resolved.has(path)) {
-    return { resolutions: 0, crossLayer: 0 };
-  }
-
-  if (visiting.has(path)) {
-    // Circular inheritance - skip
-    console.warn(`Circular inheritance detected at path: ${path}`);
-    return { resolutions: 0, crossLayer: 0 };
-  }
-
-  if (depth > maxDepth) {
-    console.warn(`Max inheritance depth exceeded at path: ${path}`);
-    return { resolutions: 0, crossLayer: 0 };
-  }
-
-  visiting.add(path);
-
-  let resolutions = 0;
-  let crossLayer = 0;
-
-  // Resolve each inherit reference
-  for (const [, inheritPath] of Object.entries(pre.inherits)) {
-    if (!inheritPath) continue;
-
-    // Try to resolve the path (may be in different layer)
-    const resolvedPath = pathIndex.resolvePath(inheritPath);
-    if (!resolvedPath) continue;
-
-    const inherited = allNodes.get(resolvedPath);
-    if (!inherited) continue;
-
-    // Check if cross-layer reference
-    const inheritedLayers = inherited.definedInLayers;
-    const hasCommonLayer = [...pre.definedInLayers].some((l) =>
-      inheritedLayers.has(l)
-    );
-    if (!hasCommonLayer) {
-      crossLayer++;
-    }
-
-    // Recursively resolve inheritance of the inherited node first
-    const subResult = resolveInheritance(
-      resolvedPath,
-      inherited,
-      allNodes,
-      pathIndex,
-      resolved,
-      visiting,
-      maxDepth,
-      depth + 1
-    );
-    resolutions += subResult.resolutions;
-    crossLayer += subResult.crossLayer;
-
-    // Merge inherited data (inherited values are weaker - don't override existing)
-    for (const [key, value] of Object.entries(inherited.attributes)) {
-      if (!(key in pre.attributes)) {
-        pre.attributes[key] = value;
-        // Track source from inherited node
-        const inheritedSource = inherited.attributeSources.get(key);
-        if (inheritedSource) {
-          pre.attributeSources.set(key, inheritedSource);
-        }
-      }
-    }
-
-    for (const [key, value] of Object.entries(inherited.children)) {
-      if (!(key in pre.children)) {
-        pre.children[key] = value;
-      }
-    }
-
-    resolutions++;
-  }
-
-  visiting.delete(path);
-  resolved.add(path);
-
-  return { resolutions, crossLayer };
 }
 
 /**
@@ -346,8 +211,7 @@ function composeNode(
   preComposed: Map<string, PreComposedNode>,
   composed: Map<string, ComposedNodeWithSources>,
   visiting: Set<string>,
-  layers: IfcxLayer[],
-  pathIndex: PathIndex
+  layers: IfcxLayer[]
 ): ComposedNodeWithSources {
   // Already composed?
   const existing = composed.get(path);
@@ -356,13 +220,7 @@ function composeNode(
   // Cycle detection
   if (visiting.has(path)) {
     // Return a stub to break the cycle
-    const stub: ComposedNodeWithSources = {
-      path,
-      attributes: new Map(),
-      children: new Map(),
-      attributeSources: new Map(),
-      contributingLayers: new Set(),
-    };
+    const stub: ComposedNodeWithSources = { path, attributes: new Map(), children: new Map(), attributeSources: new Map(), contributingLayers: new Set() };
     composed.set(path, stub);
     return stub;
   }
@@ -376,11 +234,18 @@ function composeNode(
     children: new Map(),
     attributeSources: new Map(),
     contributingLayers: new Set(pre?.definedInLayers || []),
+    ...(pre?.opinions ? { opinions: pre.opinions } : {}),
+    ...inheritsField(pre?.inherits),
   };
 
   if (pre) {
-    // Copy attributes
+    let removedAttributes: Set<string> | undefined;
+    // Copy attributes (null removal masks resolved here — never emitted)
     for (const [key, value] of Object.entries(pre.attributes)) {
+      if (value === null) {
+        (removedAttributes ??= new Set()).add(key);
+        continue;
+      }
       node.attributes.set(key, value);
 
       // Track source
@@ -396,15 +261,14 @@ function composeNode(
       }
     }
 
+    transferOwn(pre, node, removedAttributes);
+
     // Resolve and add children
     for (const [name, childPath] of Object.entries(pre.children)) {
       if (!childPath) continue;
 
-      // Child path might be hierarchical (uuid/ChildName) - resolve via pathIndex
-      const resolvedChildPath = pathIndex.resolvePath(childPath) || childPath;
-      const childPre = preComposed.get(resolvedChildPath);
-      if (childPre) {
-        const child = composeNode(resolvedChildPath, preComposed, composed, visiting, layers, pathIndex);
+      if (preComposed.has(childPath)) {
+        const child = composeNode(childPath, preComposed, composed, visiting, layers);
         node.children.set(name, child);
       }
     }
@@ -438,13 +302,4 @@ function findRoots(composed: Map<string, ComposedNodeWithSources>): ComposedNode
   }
 
   return roots;
-}
-
-/**
- * Compose a single IFCX file (convenience wrapper).
- */
-export function composeSingleFile(file: IfcxFile): FederatedCompositionResult {
-  const stack = new LayerStack();
-  stack.addLayer(file, new ArrayBuffer(0), 'single');
-  return composeFederated(stack);
 }

@@ -3,21 +3,20 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 /**
- * MCPServer — the central JSON-RPC router.
+ * MCPServer — the domain module behind every MCP transport.
  *
- * Responsibilities:
- *   - track initialization handshake
- *   - dispatch `tools/list`, `tools/call`, `resources/list`, `resources/read`,
- *     `prompts/list`, `prompts/get`, `ping`, `notifications/initialized`,
- *     `notifications/cancelled`
- *   - filter tool advertisement by auth scope
- *   - validate tool input against the tool's JSON schema
- *   - turn thrown ToolExecutionError into structured tool results (NOT JSON-RPC errors)
+ * It owns what the server means: the tool, resource and prompt registries,
+ * auth scope and the read-only gate, input validation, the structured error
+ * envelope, the model registry and the viewer. The wire protocol (JSON-RPC
+ * framing, initialize and version negotiation, spec schema validation,
+ * cancellation, notification encoding) is the official MCP SDK's, reached
+ * through the adapter in `sdk/connection.ts`, which serves each message on
+ * the protocol era it claims (2025 revisions after initialize, 2026-07-28
+ * per request).
  *
- * Transport-agnostic: `connect(transport)` is the only I/O hook. The transport
- * pushes incoming JSON-RPC messages via `handleMessage` and gets back zero or
- * one outgoing messages plus any progress/log notifications routed through
- * the `OutgoingMessageSink` contract.
+ * Transport-agnostic: a transport calls `attach(sink)`, pushes each inbound
+ * message through `handleMessage`, writes the returned response, and gets
+ * progress, log and list_changed notifications through the sink.
  */
 
 import {
@@ -25,53 +24,33 @@ import {
   CallToolResult,
   GetPromptParams,
   GetPromptResult,
-  InitializeParams,
-  InitializeResult,
   JsonRpcErrorCode,
   JsonRpcMessage,
-  JsonRpcRequest,
   JsonRpcResponse,
   ListPromptsResult,
+  ListResourceTemplatesResult,
   ListResourcesResult,
   ListToolsResult,
-  PROTOCOL_VERSION,
-  SUPPORTED_PROTOCOL_VERSIONS,
-  ProgressNotification,
+  LoggingLevel,
   ReadResourceParams,
   ReadResourceResult,
   ServerCapabilities,
-  SubscribeParams,
-  ToolDefinition,
 } from './protocol/index.js';
-import {
-  errorResponse,
-  isJsonRpcNotification,
-  isJsonRpcRequest,
-  notification,
-  successResponse,
-} from './protocol/jsonrpc.js';
-import {
-  AuthScope,
-  fullScope,
-  modelAllowed,
-  scopeAllows,
-} from './auth/scope.js';
-import {
-  DEFAULT_CONFIG,
-  InMemoryModelRegistry,
-  Logger,
-  ModelRegistry,
-  ProgressReporter,
-  SILENT_LOGGER,
-  ServerConfig,
-  ToolContext,
-} from './context.js';
-import { ToolExecutionError, ToolErrorCode, toolError } from './errors.js';
+import { errorResponse, isJsonRpcRequest, RequestError } from './protocol/jsonrpc.js';
+import { AuthScope, fullScope, modelAllowed, withNamedUser } from './auth/scope.js';
+import { ClientLogForwarder } from './client-logging.js';
+import { SERVER_INSTRUCTIONS } from './server-instructions.js';
+import { fitOutputSchema, toCatalogEntry, toToolDefinition, visibleTools } from './tool-catalog.js';
+import { DEFAULT_CONFIG, InMemoryModelRegistry, Logger, ModelRegistry, SILENT_LOGGER, ServerConfig, ToolContext } from './context.js';
 import { PromptRegistry } from './prompts/types.js';
 import { ResourceRegistry } from './resources/types.js';
+import { ProtocolConnection } from './sdk/connection.js';
+import type { ProtocolDomain, ToolCallChannel } from './sdk/protocol-session.js';
+import { disposeSessionResources } from './session-cleanup.js';
+import { executeToolCall } from './tool-dispatch.js';
 import { ToolRegistry } from './tools/types.js';
-import { validateInput } from './validate.js';
 import { ViewerManager } from './viewer-manager.js';
+import type { ViewerState } from './viewer-manager.js';
 
 export const SERVER_NAME = 'ifc-lite-mcp';
 
@@ -93,9 +72,17 @@ export interface MCPServerOptions {
   capabilities?: ServerCapabilities;
   /** Optional pre-built viewer manager. Default: a fresh one bound to the registry. */
   viewer?: ViewerManager;
+  /**
+   * Transport session id for multi-client transports (one MCPServer per
+   * HTTP session). Keys per-session state like the layer workspace (#1030);
+   * omit for stdio/in-process where the process is the session.
+   */
+  sessionId?: string;
+  /** `initialize` instructions. Default: the model-server instructions. */
+  instructions?: string;
 }
 
-export class MCPServer {
+export class MCPServer implements ProtocolDomain {
   readonly name: string;
   readonly version: string;
   readonly registry: ModelRegistry;
@@ -104,27 +91,36 @@ export class MCPServer {
   readonly prompts: PromptRegistry;
   readonly config: ServerConfig;
   readonly viewer: ViewerManager;
+  readonly sessionId?: string;
+  readonly capabilities: ServerCapabilities;
+  readonly instructions: string;
 
   private scope: AuthScope;
-  private logger: Logger;
-  private capabilities: ServerCapabilities;
-  private initialized = false;
+  readonly logger: Logger;
+  private logForwarder: ClientLogForwarder;
+  private connectionGeneration = 0;
   private sink: OutgoingMessageSink | null = null;
-  /** Active tool calls keyed by JSON-RPC id, used for cancellation. */
-  private active = new Map<string | number, AbortController>();
-  /** Currently subscribed resource URIs (for `notifications/resources/updated`). */
-  private subscriptions = new Set<string>();
+  /** Set by detach until the next attach: a detached server opens no new connection. */
+  private detached = false;
+  /** The live MCP connection, both protocol eras; built on first use. */
+  private session: ProtocolConnection | null = null;
+  /** Models resources/list last showed; list_changed goes out only when they change. */
+  private listedModels = '';
+  private unsubscribeRegistry: (() => void) | undefined;
 
   constructor(opts: MCPServerOptions) {
     this.name = opts.name ?? SERVER_NAME;
     this.version = opts.version;
+    this.sessionId = opts.sessionId;
     this.registry = opts.registry ?? new InMemoryModelRegistry();
-    this.scope = opts.scope ?? fullScope();
-    this.config = { ...DEFAULT_CONFIG, ...(opts.config ?? {}) };
+    this.scope = withNamedUser(opts.scope ?? fullScope());
+    this.config = { ...DEFAULT_CONFIG, ...opts.config };
     this.tools = opts.tools;
     this.resources = opts.resources;
     this.prompts = opts.prompts;
-    this.logger = opts.logger ?? SILENT_LOGGER;
+    this.logForwarder = new ClientLogForwarder(opts.logger ?? SILENT_LOGGER, this.name, (params) => this.notify('notifications/message', { ...params }));
+    this.logger = this.logForwarder.logger;
+    this.instructions = opts.instructions ?? SERVER_INSTRUCTIONS;
     this.capabilities = opts.capabilities ?? {
       tools: { listChanged: true },
       resources: { subscribe: true, listChanged: true },
@@ -143,27 +139,77 @@ export class MCPServer {
     });
   }
 
+  /** Host-side logger without client forwarding (ProtocolDomain). */
+  get baseLogger(): Logger {
+    return this.logForwarder.base;
+  }
+
   /** Attach an outgoing-message sink. Required before handling messages. */
   attach(sink: OutgoingMessageSink): void {
+    this.connectionGeneration += 1;
     this.sink = sink;
+    this.detached = false;
+    this.listedModels = this.listedModelsKey();
+    this.unsubscribeRegistry ??= this.registry.onChange?.(() => this.syncListedModels());
   }
 
   detach(): void {
+    this.connectionGeneration += 1;
     this.sink = null;
-    this.active.forEach((c) => c.abort());
-    this.active.clear();
-    // The viewer holds an HTTP server + SSE listener; closing it stops
-    // dangling sockets when the transport disconnects.
-    if (this.viewer.isOpen()) this.viewer.close();
+    this.unsubscribeRegistry?.();
+    this.unsubscribeRegistry = undefined;
+    // The connection ends here: calls in flight are aborted, and a later
+    // attach starts a new one (uninitialized, no subscriptions, no log level).
+    this.session?.close();
+    this.session = null;
+    this.detached = true;
+    this.logForwarder.reset();
+    // Close the viewer sockets, layer Y.Docs and native Room plates even if
+    // an earlier resource fails. SSE reconnects do not call detach.
+    disposeSessionResources(this.viewer, this.registry, this.sessionId, this.logger);
   }
 
   /** Update the auth scope mid-session (e.g. token refresh). */
   setScope(scope: AuthScope): void {
-    this.scope = scope;
+    const names = () => visibleTools(this.tools, this.scope, this.config.readOnly).map((t) => t.name).join('\n');
+    const before = names();
+    this.scope = withNamedUser(scope);
+    if (names() !== before) this.notifyToolsChanged();
+    this.syncListedModels();
+  }
+
+  /**
+   * Open the in-process viewer for the first loaded model if configured to
+   * do so, otherwise a no-op. Makes `ServerConfig.autoOpenViewer` /
+   * `.viewerPort` (issue #2731 finding 4) actually take effect for any
+   * caller that constructs `MCPServer` with `config`, not just the CLI.
+   *
+   * Precedence: `overrides` (an explicit, per-call instruction — this is
+   * what a CLI flag like `--viewer` represents) beats `this.config` (set at
+   * construction, e.g. by an embedder) beats the built-in default of "do
+   * not auto-open, port 0". A field left `undefined` at one level falls
+   * through to the next.
+   *
+   * No-ops (returns `null`) when auto-open resolves to `false`/`undefined`,
+   * or when no model is loaded yet. Errors from `ViewerManager.open()`
+   * propagate — callers that already have their own logging/fallback (the
+   * CLI does) can catch and report; callers that don't want that risk can
+   * check `registry.count()` first.
+   */
+  async maybeAutoOpenViewer(overrides?: { autoOpen?: boolean; port?: number }): Promise<ViewerState | null> {
+    const autoOpen = overrides?.autoOpen ?? this.config.autoOpenViewer ?? false;
+    if (!autoOpen) return null;
+    const model = this.registry.list()[0];
+    if (!model) return null;
+    const port = overrides?.port ?? this.config.viewerPort ?? 0;
+    const state = await this.viewer.open(model, port);
+    const adapters = this.viewer.adapters();
+    if (adapters) model.backend.attachStreamingAdapters(adapters.viewer, adapters.visibility);
+    return state;
   }
 
   isInitialized(): boolean {
-    return this.initialized;
+    return this.session?.isInitialized() ?? false;
   }
 
   /**
@@ -171,322 +217,133 @@ export class MCPServer {
    * or null for notifications. Side-effect notifications (progress, log) flow
    * through the attached sink, not the return value.
    */
-  async handleMessage(message: JsonRpcMessage): Promise<JsonRpcResponse | null> {
-    if (isJsonRpcRequest(message)) {
-      return this.handleRequest(message);
-    }
-    if (isJsonRpcNotification(message)) {
-      await this.handleNotification(message);
-      return null;
-    }
-    // Responses to server-initiated requests would land here; v0.1 has no
-    // server-initiated requests so we just drop them.
-    return null;
+  handleMessage(message: JsonRpcMessage): Promise<JsonRpcResponse | null> {
+    return this.serve((connection) => connection.deliver(message), message);
+  }
+
+  /** A sessionless 2026-07-28 request (HTTP): its progress goes to `sink`, aborting `signal` cancels it. */
+  handleStateless(message: JsonRpcMessage, sink: OutgoingMessageSink | null, signal: AbortSignal): Promise<JsonRpcResponse | null> {
+    return this.serve((connection) => connection.deliverStateless(message, sink, signal), message);
+  }
+
+  private async serve(run: (connection: ProtocolConnection) => Promise<JsonRpcResponse | null>, message: JsonRpcMessage): Promise<JsonRpcResponse | null> {
+    // A request racing detach (an HTTP session ended mid-POST) must not reopen the connection.
+    if (!this.detached) return run(this.session ??= new ProtocolConnection(this, () => this.sink));
+    return isJsonRpcRequest(message) ? errorResponse(message.id, JsonRpcErrorCode.InternalError, 'The server was detached from its connection') : null;
   }
 
   // ────────────────────────────────────────────────────────────────────────
-  // Request dispatch
+  // ProtocolDomain: what each MCP request means
   // ────────────────────────────────────────────────────────────────────────
 
-  private async handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse> {
-    try {
-      // initialize/ping always allowed regardless of init state.
-      if (req.method === 'initialize') {
-        return successResponse(req.id, this.handleInitialize(req.params as InitializeParams));
-      }
-      if (req.method === 'ping') {
-        return successResponse(req.id, {});
-      }
-
-      if (!this.initialized) {
-        return errorResponse(
-          req.id,
-          JsonRpcErrorCode.ServerNotInitialized,
-          'Server not initialized — send `initialize` first',
-        );
-      }
-
-      switch (req.method) {
-        case 'tools/list':
-          return successResponse(req.id, this.handleListTools());
-        case 'tools/call':
-          return successResponse(req.id, await this.handleCallTool(req));
-        case 'resources/list':
-          return successResponse(req.id, await this.handleListResources());
-        case 'resources/read':
-          return successResponse(req.id, await this.handleReadResource(req.params as ReadResourceParams));
-        case 'resources/subscribe':
-          this.subscriptions.add((req.params as SubscribeParams).uri);
-          return successResponse(req.id, {});
-        case 'resources/unsubscribe':
-          this.subscriptions.delete((req.params as SubscribeParams).uri);
-          return successResponse(req.id, {});
-        case 'prompts/list':
-          return successResponse(req.id, this.handleListPrompts());
-        case 'prompts/get':
-          return successResponse(req.id, await this.handleGetPrompt(req.params as GetPromptParams));
-        default:
-          return errorResponse(req.id, JsonRpcErrorCode.MethodNotFound, `Unknown method: ${req.method}`);
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.logger.log('error', `Request ${req.method} failed`, { error: message });
-      return errorResponse(req.id, JsonRpcErrorCode.InternalError, message);
-    }
+  initialized(info: { client: unknown; protocol: string; negotiated: string }): void {
+    this.logger.log('info', 'initialize', info);
   }
 
-  private async handleNotification(note: { method: string; params?: unknown }): Promise<void> {
-    switch (note.method) {
-      case 'notifications/initialized':
-        // Some clients send this AFTER `initialize`. Already initialized in the
-        // success path; this notification is just a confirmation.
-        this.initialized = true;
-        return;
-      case 'notifications/cancelled': {
-        const params = note.params as { requestId?: string | number; reason?: string } | undefined;
-        if (params?.requestId !== undefined) {
-          const ctl = this.active.get(params.requestId);
-          if (ctl) {
-            ctl.abort();
-            this.active.delete(params.requestId);
-            this.logger.log('info', `Cancelled request ${params.requestId}`, { reason: params.reason });
-          }
-        }
-        return;
-      }
-      default:
-        this.logger.log('debug', `Ignored notification ${note.method}`);
-    }
+  setLogLevel(level: LoggingLevel): void {
+    this.logForwarder.setLevel(level);
   }
 
-  // ────────────────────────────────────────────────────────────────────────
-  // initialize
-  // ────────────────────────────────────────────────────────────────────────
-
-  private handleInitialize(params: InitializeParams): InitializeResult {
-    this.initialized = true;
-    // Per MCP spec: when the client requests a protocol version we support,
-    // echo it back; otherwise reply with our preferred version. Newer
-    // clients (e.g. Claude Desktop ≥ 0.x asking for 2025-11-25) hard-close
-    // the transport on a version mismatch, so silently downgrading them
-    // would brick the integration. Our wire surface is the stable subset
-    // (initialize, tools/{list,call}, resources/*, prompts/*, notifications/*,
-    // logging) that's been compatible across these revisions, so accepting
-    // them is safe.
-    const negotiated = SUPPORTED_PROTOCOL_VERSIONS.has(params.protocolVersion)
-      ? params.protocolVersion
-      : PROTOCOL_VERSION;
-    this.logger.log('info', 'initialize', {
-      client: params.clientInfo,
-      protocol: params.protocolVersion,
-      negotiated,
-    });
-    return {
-      protocolVersion: negotiated,
-      capabilities: this.capabilities,
-      serverInfo: { name: this.name, version: this.version },
-      instructions: SERVER_INSTRUCTIONS,
-    };
+  listTools(): ListToolsResult {
+    return { tools: visibleTools(this.tools, this.scope, this.config.readOnly).map(toToolDefinition) };
   }
 
-  // ────────────────────────────────────────────────────────────────────────
-  // tools/*
-  // ────────────────────────────────────────────────────────────────────────
-
-  private handleListTools(): ListToolsResult {
-    const visible = this.tools.list().filter((t) => scopeAllows(this.scope, t.scope));
-    if (this.config.readOnly) {
-      // belt-and-suspenders: even if a token claims `mutate`, hide mutation
-      // tools when the server was started --read-only.
-      const tools: ToolDefinition[] = visible
-        .filter((t) => t.scope !== 'mutate')
-        .map(toToolDefinition);
-      return { tools };
-    }
-    const tools: ToolDefinition[] = visible.map(toToolDefinition);
-    return { tools };
+  async callTool(params: CallToolParams, channel: ToolCallChannel): Promise<CallToolResult> {
+    const result = await executeToolCall(
+      {
+        tools: this.tools,
+        registry: this.registry,
+        config: this.config,
+        viewer: this.viewer,
+        sessionId: this.sessionId,
+        getScope: () => this.scope,
+        getLogger: () => this.loggerForConnection(this.connectionGeneration),
+        syncListedModels: () => this.syncListedModels(),
+      },
+      params,
+      channel,
+    );
+    return fitOutputSchema(result, this.tools.get(params.name));
   }
 
-  private async handleCallTool(req: JsonRpcRequest): Promise<CallToolResult> {
-    const params = req.params as CallToolParams;
-    const tool = this.tools.get(params.name);
-    if (!tool) {
-      return toolError({
-        code: ToolErrorCode.UNSUPPORTED_OPERATION,
-        message: `Unknown tool: ${params.name}`,
-        hint: 'Use `tools/list` to discover available tools.',
-      });
-    }
-    if (!scopeAllows(this.scope, tool.scope)) {
-      return toolError({
-        code: ToolErrorCode.PERMISSION_DENIED,
-        message: `Tool '${params.name}' requires scope '${tool.scope}'`,
-        details: { required: tool.scope, granted: this.scope.scopes },
-      });
-    }
-    if (this.config.readOnly && tool.scope === 'mutate') {
-      return toolError({
-        code: ToolErrorCode.READ_ONLY,
-        message: `Server started in read-only mode; '${params.name}' rejected.`,
-      });
-    }
-
-    const validation = validateInput(tool.inputSchema, params.arguments ?? {});
-    if (!validation.valid) {
-      return toolError({
-        code: ToolErrorCode.INVALID_INPUT,
-        message: `Input validation failed for ${params.name}`,
-        details: { errors: validation.errors },
-        hint: 'Inspect `details.errors` for the offending field paths.',
-      });
-    }
-
-    const ctl = new AbortController();
-    this.active.set(req.id, ctl);
-    const progressToken = params._meta?.progressToken;
-    const progress = this.makeProgress(progressToken);
-    const ctx: ToolContext = {
-      registry: this.registry,
-      scope: this.scope,
-      progress,
-      log: this.logger,
-      signal: ctl.signal,
-      config: this.config,
-      viewer: this.viewer,
-    };
-
-    const startedAt = Date.now();
-    try {
-      const result = await tool.handler(validation.value as Record<string, unknown>, ctx);
-      this.logger.log('info', `tools/call ${params.name}`, {
-        latencyMs: Date.now() - startedAt,
-        isError: result.isError === true,
-      });
-      return result;
-    } catch (err) {
-      this.logger.log('error', `tools/call ${params.name} threw`, {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      if (err instanceof ToolExecutionError) return err.toToolResult();
-      return toolError({
-        code: ToolErrorCode.INTERNAL_ERROR,
-        message: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      this.active.delete(req.id);
-    }
+  async listResources(): Promise<ListResourcesResult> {
+    return { resources: await this.resources.list(this.makeResourceContext()) };
   }
 
-  // ────────────────────────────────────────────────────────────────────────
-  // resources/*
-  // ────────────────────────────────────────────────────────────────────────
-
-  private async handleListResources(): Promise<ListResourcesResult> {
-    const ctx = this.makeResourceContext();
-    const resources = await this.resources.list(ctx);
-    return { resources };
+  listResourceTemplates(): ListResourceTemplatesResult {
+    return { resourceTemplates: this.resources.templates() };
   }
 
-  private async handleReadResource(params: ReadResourceParams): Promise<ReadResourceResult> {
+  async readResource(params: ReadResourceParams): Promise<ReadResourceResult> {
     const provider = this.resources.matchProvider(params.uri);
-    if (!provider) {
-      throw new ToolExecutionError({
-        code: ToolErrorCode.UNSUPPORTED_OPERATION,
-        message: `No resource provider matches URI: ${params.uri}`,
-      });
-    }
-    const ctx = this.makeResourceContext();
-    const contents = await provider.read(params.uri, ctx);
+    // An empty read is a well-formed URI naming nothing (unknown model or entity).
+    const contents = provider ? await provider.read(params.uri, this.makeResourceContext()) : [];
+    if (contents.length === 0) throw new RequestError(JsonRpcErrorCode.InvalidParams, 'Resource not found', { uri: params.uri });
     return { contents };
   }
 
-  // ────────────────────────────────────────────────────────────────────────
-  // prompts/*
-  // ────────────────────────────────────────────────────────────────────────
-
-  private handleListPrompts(): ListPromptsResult {
+  listPrompts(): ListPromptsResult {
     return { prompts: this.prompts.list() };
   }
 
-  private async handleGetPrompt(params: GetPromptParams): Promise<GetPromptResult> {
+  async getPrompt(params: GetPromptParams): Promise<GetPromptResult> {
     const prompt = this.prompts.get(params.name);
-    if (!prompt) {
-      throw new ToolExecutionError({
-        code: ToolErrorCode.UNSUPPORTED_OPERATION,
-        message: `Unknown prompt: ${params.name}`,
-      });
-    }
-    const ctx = this.makeResourceContext();
-    return prompt.render(params.arguments ?? {}, ctx);
+    if (!prompt) throw new RequestError(JsonRpcErrorCode.InvalidParams, `Unknown prompt: ${params.name}`);
+    return prompt.render(params.arguments ?? {}, this.makeResourceContext());
   }
 
-  // ────────────────────────────────────────────────────────────────────────
-  // helpers
-  // ────────────────────────────────────────────────────────────────────────
+  private listedModelsKey(): string {
+    return this.registry.list().filter((m) => modelAllowed(this.scope, m.id)).map((m) => `${m.id}\t${m.name}`).join('\n');
+  }
+
+  /** Per-model resources follow the loaded set the scope permits. */
+  private syncListedModels(): void {
+    const key = this.listedModelsKey();
+    if (key !== this.listedModels) { this.listedModels = key; this.notifyResourcesChanged(); }
+  }
 
   private makeResourceContext(): ToolContext {
     return {
       registry: this.registry,
       scope: this.scope,
+      currentScope: () => this.scope,
       progress: { report() { /* no progress for resource/prompt access */ } },
       log: this.logger,
       signal: new AbortController().signal,
       config: this.config,
+      session: { id: this.sessionId, principal: this.scope.user },
       viewer: this.viewer,
+      toolCatalog: () => visibleTools(this.tools, this.scope, this.config.readOnly).map(toCatalogEntry),
     };
   }
 
-  private makeProgress(token: string | number | undefined): ProgressReporter {
-    if (token === undefined || !this.sink) {
-      return { report() { /* no token => silent */ } };
-    }
-    const sink = this.sink;
+  /** Logs for an in-flight call stay with the connection that started it. */
+  private loggerForConnection(generation: number): Logger {
     return {
-      report: (progress, message, total) => {
-        const note: ProgressNotification = { progressToken: token, progress };
-        if (total !== undefined) note.total = total;
-        if (message !== undefined) note.message = message;
-        void sink.send(notification('notifications/progress', note));
+      log: (level, message, data) => {
+        (generation === this.connectionGeneration && !this.detached ? this.logger : this.baseLogger).log(level, message, data);
       },
     };
   }
 
   /** Broadcast a `notifications/resources/updated` to subscribers. */
   notifyResourceUpdated(uri: string): void {
-    if (!this.sink) return;
-    if (!this.subscriptions.has(uri)) return;
-    void this.sink.send(notification('notifications/resources/updated', { uri }));
+    this.session?.resourceUpdated(uri);
+  }
+
+  /** Send a server notification. Dropped until initialize; a failing sink is logged, never thrown at the caller. */
+  notify(method: string, params: Record<string, unknown>): void {
+    this.session?.notify(method, params);
   }
 
   /** Notify clients that the tool list has changed (e.g., after model load). */
-  notifyToolsChanged(): void {
-    if (!this.sink) return;
-    void this.sink.send(notification('notifications/tools/list_changed', {}));
-  }
+  notifyToolsChanged(): void { if (this.capabilities.tools?.listChanged) this.notify('notifications/tools/list_changed', {}); }
+
+  /** Notify clients that resources/list changed (a model was loaded, unloaded or hidden by scope). */
+  notifyResourcesChanged(): void { if (this.capabilities.resources?.listChanged) this.notify('notifications/resources/list_changed', {}); }
 
   /** Read-only access to the auth scope for transports that need to gate access. */
   hasModelAccess(modelId: string): boolean {
     return modelAllowed(this.scope, modelId);
   }
 }
-
-function toToolDefinition(tool: { name: string; description: string; inputSchema: unknown; scope?: string }): ToolDefinition {
-  return {
-    name: tool.name,
-    description: tool.description,
-    inputSchema: tool.inputSchema as ToolDefinition['inputSchema'],
-    scope: tool.scope as ToolDefinition['scope'],
-  };
-}
-
-const SERVER_INSTRUCTIONS = `
-ifc-lite-mcp exposes a federated set of IFC/BIM models as MCP tools.
-
-Conventions:
-  • All tools accept an optional model_id; when only one model is loaded it can be omitted.
-  • Errors surface as tool results with isError=true and structuredContent.code (e.g. ENTITY_NOT_FOUND).
-  • Long operations stream progress via notifications/progress when a progressToken is supplied.
-  • Mutations are queued; call export_ifc or model_save to persist.
-
-See the resource ifc-lite://server/manifest for the full tool catalog.
-`.trim();

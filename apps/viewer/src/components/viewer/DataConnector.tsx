@@ -2,112 +2,79 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+import { useToolDialog, type ToolDialogProps } from './useToolDialog';
 /**
  * Data Connector UI - Import data from CSV files and map to IFC properties
  *
- * Full integration with CsvConnector from @ifc-lite/mutations
+ * Full integration with CsvConnector from @ifc-lite/mutations. "Review as
+ * changes" (#6912) is the primary action; the direct import stays secondary
+ * for Express ID / property matches, one-row-to-many writes and large tables.
  */
 
-import { useState, useCallback, useMemo, useRef, useEffect, type DragEvent } from 'react';
-import {
-  Upload,
-  FileSpreadsheet,
-  Link2,
-  ArrowRight,
-  Check,
-  AlertCircle,
-  Loader2,
-  Trash2,
-  Plus,
-  Eye,
-  Play,
-  Wand2,
-  ChevronRight,
-} from 'lucide-react';
+import { useState, useCallback, useMemo, useRef, useEffect, type ChangeEvent } from 'react';
+import { useChanged } from '@/hooks/useChanged';
+import { Upload } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
-import { Badge } from '@/components/ui/badge';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
   DialogTrigger,
 } from '@/components/ui/dialog';
-import {
-  Alert,
-  AlertDescription,
-  AlertTitle,
-} from '@/components/ui/alert';
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table';
-import { ScrollArea } from '@/components/ui/scroll-area';
-import { Progress } from '@/components/ui/progress';
 import { Separator } from '@/components/ui/separator';
 import { useViewerStore } from '@/store';
-import { useIfc } from '@/hooks/useIfc';
-import { configureMutationView } from '@/utils/configureMutationView';
+import { useTranslation } from '@/i18n';
 import { PropertyValueType } from '@ifc-lite/data';
 import {
-  CsvConnector,
-  MutablePropertyView,
   type CsvRow,
-  type MatchStrategy,
-  type PropertyMapping,
-  type DataMapping,
   type MatchResult,
   type ImportStats,
   type ImportProgress,
 } from '@ifc-lite/mutations';
-import type { IfcDataStore } from '@ifc-lite/parser';
+import type { ChangeConversion } from '@/lib/actions/change-conversion';
+import { tableRowsOf, tableToModelChanges } from '@/lib/actions/table-changes';
+import type { TableMapping } from '@/lib/actions/table-mapping';
+import { useTableSuggestion } from './useTableSuggestion';
+import { ChangeReviewDialog } from './actions/ChangeReviewDialog';
+import { TableMappingCard } from './actions/TableMappingCard';
+import { DataConnectorMappings, type MappingRow } from './DataConnectorMappings';
+import { DataConnectorUploadSection } from './DataConnectorUploadSection';
+import { DataConnectorPreviewAndMatch, DataConnectorStatusAlerts } from './DataConnectorPreviewAndMatch';
+import { DataConnectorFooter, DataConnectorHeader } from './DataConnectorDialogChrome';
+import {
+  buildCsvDataMapping,
+  buildPreviewData,
+  buildReviewTableMapping,
+  computeMatchStats,
+  deriveConnectorStep,
+  filterAutoDetectedMappings,
+  parseCsvDraft,
+  REVIEW_KEYS,
+  type CsvColumn,
+  type MatchType,
+} from './data-connector-helpers';
+import { importCsvDraft } from './import-csv-draft';
+import { useDataConnectorModel } from './useDataConnectorModel';
 
-type MatchType = 'globalId' | 'expressId' | 'name' | 'property';
+export function DataConnector(props: ToolDialogProps) {
+  const { t } = useTranslation();
 
-interface DataConnectorProps {
-  trigger?: React.ReactNode;
-}
-
-interface CsvColumn {
-  name: string;
-  sampleValues: string[];
-}
-
-interface MappingRow {
-  id: string;
-  sourceColumn: string;
-  targetPset: string;
-  targetProperty: string;
-  valueType: PropertyValueType;
-}
-
-export function DataConnector({ trigger }: DataConnectorProps) {
-  const { models } = useIfc();
-  const getMutationView = useViewerStore((s) => s.getMutationView);
-  const registerMutationView = useViewerStore((s) => s.registerMutationView);
-  // Also get legacy single-model state for backward compatibility
-  const legacyIfcDataStore = useViewerStore((s) => s.ifcDataStore);
-  const legacyGeometryResult = useViewerStore((s) => s.geometryResult);
-
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const fileReadGeneration = useRef(0);
+  const [draftGeneration, setDraftGeneration] = useState(0);
   const scrollAreaRef = useRef<HTMLDivElement>(null);
-  const [open, setOpen] = useState(false);
-  const [selectedModelId, setSelectedModelId] = useState<string>('');
+  const { trigger } = props;
+  const [open, setOpen] = useToolDialog(props);
+  const {
+    modelList,
+    selectedModelId,
+    setSelectedModelId,
+    selectedModel,
+    selectedView,
+    editDenial,
+    canEditInSession,
+    isCurrent,
+    isDraftCurrent,
+    csvConnector,
+  } = useDataConnectorModel({ open, draftGeneration, fileReadGeneration });
 
   // Raw CSV content
   const [csvContent, setCsvContent] = useState<string>('');
@@ -134,188 +101,61 @@ export function DataConnector({ trigger }: DataConnectorProps) {
   const [error, setError] = useState<string | null>(null);
   // Track whether config changed since last import (disables button after success)
   const [importDirty, setImportDirty] = useState(true);
+  // Reviewed import (P15): the conversion under review and an AI-drafted mapping being edited.
+  const [review, setReview] = useState<ChangeConversion | null>(null);
+  const [aiMapping, setAiMapping] = useState<TableMapping | null>(null);
 
-  // Get list of models - includes both federated models and legacy single-model
-  const modelList = useMemo(() => {
-    const list = Array.from(models.values()).map((m) => ({
-      id: m.id,
-      name: m.name,
-    }));
-
-    // If no models in Map but legacy data exists, add a synthetic entry
-    if (list.length === 0 && legacyIfcDataStore) {
-      list.push({
-        id: '__legacy__',
-        name: 'Current Model',
-      });
-    }
-
-    return list;
-  }, [models, legacyIfcDataStore]);
-
-  // Get selected model's data - supports both federated and legacy mode
-  const selectedModel = useMemo(() => {
-    if (selectedModelId === '__legacy__' && legacyIfcDataStore && legacyGeometryResult) {
-      // Return a synthetic FederatedModel-like object for legacy mode
-      return {
-        id: '__legacy__',
-        name: 'Current Model',
-        ifcDataStore: legacyIfcDataStore,
-        geometryResult: legacyGeometryResult,
-        visible: true,
-        collapsed: false,
-      };
-    }
-    return models.get(selectedModelId);
-  }, [models, selectedModelId, legacyIfcDataStore, legacyGeometryResult]);
-
-  // Auto-select first model
-  useMemo(() => {
-    if (modelList.length > 0 && !selectedModelId) {
-      setSelectedModelId(modelList[0].id);
-    }
-  }, [modelList, selectedModelId]);
-
-  // Ensure mutation view exists for selected model
-  useEffect(() => {
-    if (!selectedModel?.ifcDataStore || !selectedModelId) return;
-
-    // Check if mutation view already exists
-    let mutationView = getMutationView(selectedModelId);
-    if (mutationView) return;
-
-    // Create new mutation view with on-demand property extractor
-    const dataStore = selectedModel.ifcDataStore;
-    mutationView = new MutablePropertyView(dataStore.properties || null, selectedModelId);
-
-    configureMutationView(mutationView, dataStore as IfcDataStore);
-
-    // Register the mutation view
-    registerMutationView(selectedModelId, mutationView);
-  }, [selectedModel, selectedModelId, getMutationView, registerMutationView]);
-
-  // Create CsvConnector instance
-  const csvConnector = useMemo(() => {
-    if (!selectedModel?.ifcDataStore) return null;
-
-    const mutationView = getMutationView(selectedModelId);
-    if (!mutationView) return null;
-
-    const dataStore = selectedModel.ifcDataStore;
-
-    return new CsvConnector(
-      dataStore.entities,
-      mutationView,
-      dataStore.strings || null
-    );
-  }, [selectedModel, selectedModelId, getMutationView]);
+  if (useChanged([isDraftCurrent])) { setIsProcessing(false); setImportProgress(null); }
+  if (useChanged([selectedModelId, selectedModel?.ifcDataStore, selectedView])) {
+    setImportDirty(true); setImportStats(null); setMatchResults(null); setAiMapping(null); setReview(null); setError(null);
+  }
 
   // Parse CSV file
-  const handleFileSelect = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileSelect = useCallback((e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    setFileName(file.name);
-    setMatchResults(null);
-    setImportStats(null);
-    setError(null);
-    setImportDirty(true);
-
+    const generation = ++fileReadGeneration.current;
+    setDraftGeneration(generation);
     const reader = new FileReader();
     reader.onload = (event) => {
+      if (!isCurrent() || generation !== fileReadGeneration.current) return;
       const text = event.target?.result as string;
-      if (!text) return;
+      if (typeof text !== 'string') return;
 
+      // Publish the accepted file and its payload together. A retired read must
+      // leave the previous draft intact, including the filename shown to users.
+      setFileName(file.name);
+      setMatchResults(null);
+      setImportStats(null);
+      setError(null);
+      setImportDirty(true);
+      setAiMapping(null);
       setCsvContent(text);
+      setParsedRows([]); setCsvColumns([]); setMappings([]); setMatchColumn('');
 
-      // Use CsvConnector to parse if available, otherwise do basic parsing for preview
-      if (csvConnector) {
-        try {
-          const rows = csvConnector.parse(text);
-          setParsedRows(rows);
-
-          // Extract column names and sample values
-          if (rows.length > 0) {
-            const headers = Object.keys(rows[0]);
-            const columns: CsvColumn[] = headers.map((name) => ({
-              name,
-              sampleValues: rows.slice(0, 3).map((row) => row[name] || ''),
-            }));
-            setCsvColumns(columns);
-
-            // Auto-detect match column
-            const globalIdCol = columns.find(
-              (c) =>
-                c.name.toLowerCase().includes('globalid') ||
-                c.name.toLowerCase().includes('guid')
-            );
-            if (globalIdCol) {
-              setMatchColumn(globalIdCol.name);
-              setMatchType('globalId');
-            }
-
-            // Auto-detect property mappings
-            const autoMappings = csvConnector.autoDetectMappings(headers);
-            const mappingRows: MappingRow[] = autoMappings.map((m, idx) => ({
-              id: `auto_${idx}_${Date.now()}`,
-              sourceColumn: m.sourceColumn,
-              targetPset: m.targetPset,
-              targetProperty: m.targetProperty,
-              valueType: m.valueType,
-            }));
-
-            // Filter out ID columns from auto mappings
-            const filteredMappings = mappingRows.filter(
-              (m) =>
-                !m.sourceColumn.toLowerCase().includes('globalid') &&
-                !m.sourceColumn.toLowerCase().includes('expressid') &&
-                !m.sourceColumn.toLowerCase().includes('guid') &&
-                m.sourceColumn.toLowerCase() !== 'id'
-            );
-
-            if (filteredMappings.length > 0) {
-              setMappings(filteredMappings);
-            }
-          }
-        } catch (err) {
-          setError(`Failed to parse CSV: ${err instanceof Error ? err.message : 'Unknown error'}`);
-        }
-      } else {
-        // Basic parsing for preview before model selected
-        const lines = text.split('\n').filter((line) => line.trim());
-        if (lines.length < 2) {
-          setError('CSV must have at least a header row and one data row');
-          return;
-        }
-
-        const headers = lines[0].split(',').map((h) => h.trim().replace(/^"|"$/g, ''));
-        const columns: CsvColumn[] = headers.map((name, idx) => ({
-          name,
-          sampleValues: lines
-            .slice(1, 4)
-            .map((line) => {
-              const values = line.split(',');
-              return values[idx]?.trim().replace(/^"|"$/g, '') || '';
-            }),
-        }));
-        setCsvColumns(columns);
-
-        // Auto-detect match column
-        const globalIdCol = columns.find(
-          (c) =>
-            c.name.toLowerCase().includes('globalid') ||
-            c.name.toLowerCase().includes('guid')
-        );
-        if (globalIdCol) {
-          setMatchColumn(globalIdCol.name);
-          setMatchType('globalId');
-        }
+      const parsed = parseCsvDraft(text);
+      if (!parsed.ok) {
+        setError(parsed.error);
+        return;
       }
+      setParsedRows(parsed.rows);
+      setCsvColumns(parsed.columns);
+
+      if (parsed.detectedMatchColumn) {
+        setMatchColumn(parsed.detectedMatchColumn);
+        setMatchType('globalId');
+      }
+      if (!csvConnector) return;
+
+      const headers = parsed.columns.map((c) => c.name);
+      const filteredMappings = filterAutoDetectedMappings(csvConnector.autoDetectMappings(headers));
+      if (filteredMappings.length > 0) setMappings(filteredMappings);
     };
 
     reader.readAsText(file);
     e.target.value = ''; // Reset input
-  }, [csvConnector]);
+  }, [csvConnector, isCurrent]);
 
   // Re-parse when model changes and we have content
   const handleModelChange = useCallback((modelId: string) => {
@@ -324,7 +164,8 @@ export function DataConnector({ trigger }: DataConnectorProps) {
     setImportStats(null);
     setError(null);
     setImportDirty(true);
-  }, []);
+    setAiMapping(null);
+  }, [setSelectedModelId]);
 
   // Add a mapping row
   const addMapping = useCallback(() => {
@@ -360,47 +201,14 @@ export function DataConnector({ trigger }: DataConnectorProps) {
     if (!csvConnector || csvColumns.length === 0) return;
 
     const headers = csvColumns.map((c) => c.name);
-    const autoMappings = csvConnector.autoDetectMappings(headers);
-
-    const mappingRows: MappingRow[] = autoMappings
-      .filter(
-        (m) =>
-          !m.sourceColumn.toLowerCase().includes('globalid') &&
-          !m.sourceColumn.toLowerCase().includes('expressid') &&
-          !m.sourceColumn.toLowerCase().includes('guid') &&
-          m.sourceColumn.toLowerCase() !== 'id'
-      )
-      .map((m, idx) => ({
-        id: `auto_${idx}_${Date.now()}`,
-        sourceColumn: m.sourceColumn,
-        targetPset: m.targetPset,
-        targetProperty: m.targetProperty,
-        valueType: m.valueType,
-      }));
-
-    setMappings(mappingRows);
+    setMappings(filterAutoDetectedMappings(csvConnector.autoDetectMappings(headers)));
   }, [csvConnector, csvColumns]);
 
   // Build DataMapping from UI state
-  const buildDataMapping = useCallback((): DataMapping | null => {
-    if (!matchColumn) return null;
-
-    const matchStrategy: MatchStrategy =
-      matchType === 'property'
-        ? { type: 'property', psetName: matchPset, propName: matchProp, column: matchColumn }
-        : { type: matchType, column: matchColumn };
-
-    const propertyMappings: PropertyMapping[] = mappings
-      .filter((m) => m.sourceColumn && m.targetProperty)
-      .map((m) => ({
-        sourceColumn: m.sourceColumn,
-        targetPset: m.targetPset,
-        targetProperty: m.targetProperty,
-        valueType: m.valueType,
-      }));
-
-    return { matchStrategy, propertyMappings };
-  }, [matchColumn, matchType, matchPset, matchProp, mappings]);
+  const buildDataMapping = useCallback(
+    () => buildCsvDataMapping(matchColumn, matchType, matchPset, matchProp, mappings),
+    [matchColumn, matchType, matchPset, matchProp, mappings],
+  );
 
   // Preview matches using CsvConnector.preview
   const handlePreview = useCallback(() => {
@@ -433,42 +241,28 @@ export function DataConnector({ trigger }: DataConnectorProps) {
   }, [csvConnector, csvContent, matchColumn, buildDataMapping]);
 
   // Import using CsvConnector.importAsync for non-blocking progress
-  const handleImport = useCallback(async () => {
-    if (!csvConnector || !csvContent) return;
+  const handleImport = () => importCsvDraft({
+    connector: csvConnector, content: csvContent, canEdit: canEditInSession, modelId: selectedModelId,
+    isCurrent: isDraftCurrent, mapping: buildDataMapping, processing: setIsProcessing, stats: setImportStats,
+    progress: setImportProgress, error: setError, dirty: setImportDirty,
+  });
 
-    setIsProcessing(true);
-    setImportStats(null);
-    setImportProgress(null);
-    setError(null);
-
-    try {
-      const dataMapping = buildDataMapping();
-      if (!dataMapping) {
-        setError('Invalid mapping configuration');
-        setIsProcessing(false);
-        return;
-      }
-
-      const stats = await csvConnector.importAsync(
-        csvContent,
-        dataMapping,
-        (progress) => setImportProgress(progress)
-      );
-
-      setImportStats(stats);
-      setImportProgress(null);
-      setImportDirty(false);
-
-      if (stats.errors.length > 0) {
-        setError(stats.errors.join('\n'));
-      }
-    } catch (err) {
-      console.error('Import failed:', err);
-      setError(`Import failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
-    } finally {
-      setIsProcessing(false);
-    }
-  }, [csvConnector, csvContent, buildDataMapping]);
+  const tableRows = useMemo(() => tableRowsOf(csvConnector, csvContent), [csvConnector, csvContent]);
+  const headers = useMemo(() => csvColumns.map((c) => c.name), [csvColumns]);
+  const reviewKey = REVIEW_KEYS[matchType];
+  // Review as changes: the same mapping, converted to checked changes with the model's current values expected.
+  const handleReview = useCallback(() => {
+    if (!reviewKey || !matchColumn) return;
+    const mapping = buildReviewTableMapping(
+      t('tableChanges.importTitle', { file: fileName }),
+      matchColumn,
+      reviewKey,
+      mappings,
+    );
+    setReview(tableToModelChanges(useViewerStore.getState(), { modelId: selectedModelId, rows: tableRows, mapping }));
+  }, [reviewKey, matchColumn, mappings, fileName, selectedModelId, tableRows, t]);
+  const { suggesting, handleSuggest } = useTableSuggestion({ isDraftCurrent, selectedModelId, headers, tableRows,
+    setAiMapping, setError, t });
 
   // Scroll to bottom of the body area — double rAF ensures DOM is painted
   const scrollToBottom = useCallback(() => {
@@ -482,10 +276,10 @@ export function DataConnector({ trigger }: DataConnectorProps) {
     });
   }, []);
 
-  // Auto-scroll when import completes or errors appear
+  // Auto-scroll when import completes; errors remain visible at the top.
   useEffect(() => {
-    if (importStats || error) scrollToBottom();
-  }, [importStats, error, scrollToBottom]);
+    if (importStats) scrollToBottom();
+  }, [importStats, scrollToBottom]);
 
   // Auto-scroll when progress first appears (so user sees the bar)
   const prevProgressRef = useRef<ImportProgress | null>(null);
@@ -495,546 +289,95 @@ export function DataConnector({ trigger }: DataConnectorProps) {
   }, [importProgress, scrollToBottom]);
 
   // Mark config dirty when match/mapping settings change after a completed import
-  useEffect(() => {
-    if (importStats) setImportDirty(true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- only fire on config changes, not importStats itself
-  }, [matchType, matchColumn, matchPset, matchProp, mappings]);
+  if (useChanged([matchType, matchColumn, matchPset, matchProp, mappings]) && importStats) setImportDirty(true);
 
   // Stats from match results
-  const matchStats = useMemo(() => {
-    if (!matchResults) return null;
-    const matched = matchResults.filter((r) => r.matchedEntityIds.length > 0).length;
-    const unmatched = matchResults.filter((r) => r.matchedEntityIds.length === 0).length;
-    const multiMatch = matchResults.filter((r) => r.matchedEntityIds.length > 1).length;
-    const highConfidence = matchResults.filter((r) => r.confidence === 1).length;
-    return { matched, unmatched, multiMatch, highConfidence, total: matchResults.length };
-  }, [matchResults]);
+  const matchStats = useMemo(() => computeMatchStats(matchResults), [matchResults]);
 
   // Convert parsed rows to array for table display
-  const previewData = useMemo(() => {
-    if (parsedRows.length === 0) return [];
-    return parsedRows.slice(0, 5).map((row) => {
-      return csvColumns.map((col) => row[col.name] || '');
-    });
-  }, [parsedRows, csvColumns]);
-
-  // Drag-and-drop handlers
-  const [isDragging, setIsDragging] = useState(false);
-
-  const handleDragOver = useCallback((e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setIsDragging(true);
-  }, []);
-
-  const handleDragLeave = useCallback((e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setIsDragging(false);
-  }, []);
-
-  const handleDrop = useCallback(
-    (e: DragEvent<HTMLDivElement>) => {
-      e.preventDefault();
-      e.stopPropagation();
-      setIsDragging(false);
-
-      const file = e.dataTransfer.files[0];
-      if (!file || !file.name.endsWith('.csv')) return;
-
-      // Reuse the same file-reading logic via a synthetic event
-      const dataTransfer = new DataTransfer();
-      dataTransfer.items.add(file);
-      if (fileInputRef.current) {
-        fileInputRef.current.files = dataTransfer.files;
-        fileInputRef.current.dispatchEvent(new Event('change', { bubbles: true }));
-      }
-    },
-    []
-  );
+  const previewData = useMemo(() => buildPreviewData(parsedRows, csvColumns), [parsedRows, csvColumns]);
 
   // Derive the current step for the step indicator
-  const currentStep = useMemo(() => {
-    if (importStats) return 3;
-    if (csvColumns.length > 0 && matchColumn && mappings.length > 0) return 2;
-    if (csvColumns.length > 0) return 1;
-    return 0;
-  }, [csvColumns.length, matchColumn, mappings.length, importStats]);
-
-  const steps = ['Upload CSV', 'Configure Mapping', 'Import'];
+  const currentStep = useMemo(
+    () => deriveConnectorStep(csvColumns.length, matchColumn, mappings.length, Boolean(importStats)),
+    [csvColumns.length, matchColumn, mappings.length, importStats],
+  );
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild>
+      {(props.open === undefined || trigger) && <DialogTrigger asChild>
         {trigger || (
           <Button variant="outline" size="sm">
             <Upload className="h-4 w-4 mr-2" />
-            Import Data
+            {t('dataConnector.triggerButton')}
           </Button>
         )}
-      </DialogTrigger>
-      <DialogContent className="sm:max-w-4xl max-h-[85vh] flex flex-col p-0 gap-0">
-        {/* Fixed Header */}
-        <DialogHeader className="px-6 pt-6 pb-4 shrink-0 border-b">
-          <DialogTitle className="flex items-center gap-2">
-            <FileSpreadsheet className="h-5 w-5" />
-            Import External Data
-          </DialogTitle>
-          <DialogDescription>
-            Map CSV data to IFC entity properties
-          </DialogDescription>
-
-          {/* Step Indicator */}
-          <div className="flex items-center gap-1 pt-3">
-            {steps.map((step, idx) => (
-              <div key={step} className="flex items-center gap-1">
-                <div
-                  className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium transition-colors ${
-                    idx < currentStep
-                      ? 'bg-primary/10 text-primary'
-                      : idx === currentStep
-                        ? 'bg-primary text-primary-foreground'
-                        : 'bg-muted text-muted-foreground'
-                  }`}
-                >
-                  {idx < currentStep ? (
-                    <Check className="h-3 w-3" />
-                  ) : (
-                    <span className="w-4 text-center">{idx + 1}</span>
-                  )}
-                  {step}
-                </div>
-                {idx < steps.length - 1 && (
-                  <ChevronRight className="h-3 w-3 text-muted-foreground shrink-0" />
-                )}
-              </div>
-            ))}
-          </div>
-        </DialogHeader>
+      </DialogTrigger>}
+      <DialogContent onCloseAutoFocus={props.onCloseAutoFocus} className="sm:max-w-4xl max-h-[85vh] flex flex-col p-0 gap-0">
+        <DataConnectorHeader currentStep={currentStep} />
 
         {/* Scrollable Body */}
         <div ref={scrollAreaRef} className="flex-1 overflow-y-auto px-6 py-4">
           <div className="space-y-6">
-            {/* Model selector */}
-            <div className="space-y-2">
-              <Label className="text-sm font-medium">Target Model</Label>
-              <Select value={selectedModelId} onValueChange={handleModelChange}>
-                <SelectTrigger>
-                  <SelectValue placeholder="Select a model" />
-                </SelectTrigger>
-                <SelectContent>
-                  {modelList.map((m) => (
-                    <SelectItem key={m.id} value={m.id}>
-                      {m.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              {selectedModelId && !csvConnector && (
-                <p className="text-xs text-amber-600">
-                  Note: MutationView not available for this model. Some features may be limited.
-                </p>
-              )}
-            </div>
-
-            {/* File Upload - Drag and Drop Zone */}
-            <div className="space-y-2">
-              <Label className="text-sm font-medium">CSV File</Label>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".csv"
-                onChange={handleFileSelect}
-                className="hidden"
-              />
-              {!fileName ? (
-                <div
-                  onDragOver={handleDragOver}
-                  onDragLeave={handleDragLeave}
-                  onDrop={handleDrop}
-                  onClick={() => fileInputRef.current?.click()}
-                  className={`flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed p-8 cursor-pointer transition-colors ${
-                    isDragging
-                      ? 'border-primary bg-primary/5'
-                      : 'border-muted-foreground/25 hover:border-muted-foreground/50 hover:bg-muted/50'
-                  }`}
-                >
-                  <Upload className={`h-8 w-8 ${isDragging ? 'text-primary' : 'text-muted-foreground'}`} />
-                  <div className="text-center">
-                    <p className="text-sm font-medium">
-                      {isDragging ? 'Drop CSV file here' : 'Drag & drop a CSV file'}
-                    </p>
-                    <p className="text-xs text-muted-foreground mt-1">
-                      or click to browse
-                    </p>
-                  </div>
-                </div>
-              ) : (
-                <div className="flex items-center gap-2">
-                  <Badge variant="secondary" className="gap-1.5">
-                    <FileSpreadsheet className="h-3 w-3" />
-                    {fileName}
-                  </Badge>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-7 text-xs"
-                    onClick={() => fileInputRef.current?.click()}
-                  >
-                    Change
-                  </Button>
-                </div>
-              )}
-            </div>
-
+            <DataConnectorUploadSection
+              modelList={modelList}
+              selectedModelId={selectedModelId}
+              hasConnector={!!csvConnector}
+              fileName={fileName}
+              error={error}
+              onModelChange={handleModelChange}
+              onFileSelect={handleFileSelect}
+            />
             {csvColumns.length > 0 && (
               <>
-                <Separator />
-
-                {/* CSV Preview */}
-                <div className="space-y-2">
-                  <Label className="text-sm font-medium">Data Preview</Label>
-                  <ScrollArea className="h-32 border rounded-md">
-                    <Table>
-                      <TableHeader>
-                        <TableRow>
-                          {csvColumns.map((col) => (
-                            <TableHead key={col.name} className="text-xs whitespace-nowrap">
-                              {col.name}
-                            </TableHead>
-                          ))}
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {previewData.map((row, rowIdx) => (
-                          <TableRow key={rowIdx}>
-                            {row.map((cell, cellIdx) => (
-                              <TableCell key={cellIdx} className="text-xs py-1">
-                                {cell || '\u2014'}
-                              </TableCell>
-                            ))}
-                          </TableRow>
-                        ))}
-                      </TableBody>
-                    </Table>
-                  </ScrollArea>
-                  <p className="text-xs text-muted-foreground">
-                    {parsedRows.length > 0
-                      ? `${parsedRows.length} rows parsed`
-                      : `${csvColumns[0]?.sampleValues.length || 0} sample rows`}
-                  </p>
-                </div>
-
-                <Separator />
-
-                {/* Matching Configuration */}
-                <div className="space-y-4">
-                  <Label className="text-sm font-medium flex items-center gap-2">
-                    <Link2 className="h-4 w-4" />
-                    Entity Matching
-                  </Label>
-
-                  <div className="grid grid-cols-2 gap-4">
-                    <div className="space-y-2">
-                      <Label className="text-xs text-muted-foreground">Match By</Label>
-                      <Select value={matchType} onValueChange={(v) => setMatchType(v as MatchType)}>
-                        <SelectTrigger>
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="globalId">GlobalId</SelectItem>
-                          <SelectItem value="expressId">EXPRESS ID</SelectItem>
-                          <SelectItem value="name">Entity Name</SelectItem>
-                          <SelectItem value="property">Property Value</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    <div className="space-y-2">
-                      <Label className="text-xs text-muted-foreground">CSV Column</Label>
-                      <Select value={matchColumn} onValueChange={setMatchColumn}>
-                        <SelectTrigger>
-                          <SelectValue placeholder="Select column" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {csvColumns.map((col) => (
-                            <SelectItem key={col.name} value={col.name}>
-                              {col.name}
-                              {col.sampleValues[0] && (
-                                <span className="ml-2 text-muted-foreground">
-                                  (e.g., {col.sampleValues[0].slice(0, 20)})
-                                </span>
-                              )}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  </div>
-
-                  {matchType === 'property' && (
-                    <div className="grid grid-cols-2 gap-4">
-                      <div className="space-y-2">
-                        <Label className="text-xs text-muted-foreground">Property Set</Label>
-                        <Input
-                          value={matchPset}
-                          onChange={(e) => setMatchPset(e.target.value)}
-                          placeholder="e.g., Pset_WallCommon"
-                        />
-                      </div>
-                      <div className="space-y-2">
-                        <Label className="text-xs text-muted-foreground">Property Name</Label>
-                        <Input
-                          value={matchProp}
-                          onChange={(e) => setMatchProp(e.target.value)}
-                          placeholder="e.g., Reference"
-                        />
-                      </div>
-                    </div>
-                  )}
-                </div>
+                <DataConnectorPreviewAndMatch
+                  csvColumns={csvColumns}
+                  previewData={previewData}
+                  parsedRowCount={parsedRows.length}
+                  matchType={matchType}
+                  matchColumn={matchColumn}
+                  matchPset={matchPset}
+                  matchProp={matchProp}
+                  onMatchTypeChange={setMatchType}
+                  onMatchColumnChange={setMatchColumn}
+                  onMatchPsetChange={setMatchPset}
+                  onMatchPropChange={setMatchProp}
+                />
 
                 <Separator />
 
                 {/* Property Mappings */}
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <Label className="text-sm font-medium">Property Mappings</Label>
-                    <div className="flex items-center gap-2">
-                      {csvConnector && (
-                        <Button variant="ghost" size="sm" onClick={handleAutoDetect}>
-                          <Wand2 className="h-3 w-3 mr-1" />
-                          Auto-detect
-                        </Button>
-                      )}
-                      <Button variant="ghost" size="sm" onClick={addMapping}>
-                        <Plus className="h-3 w-3 mr-1" />
-                        Add
-                      </Button>
-                    </div>
-                  </div>
+                <DataConnectorMappings csvColumns={csvColumns} mappings={mappings} canAutoDetect={!!csvConnector}
+                  onAutoDetect={handleAutoDetect} onAdd={addMapping} onRemove={removeMapping} updateMapping={updateMapping}
+                  onSuggest={csvConnector ? () => void handleSuggest() : undefined} suggesting={suggesting} />
 
-                  {mappings.length === 0 ? (
-                    <div className="text-center py-6 border rounded-lg border-dashed">
-                      <p className="text-sm text-muted-foreground">
-                        No property mappings configured
-                      </p>
-                      <p className="text-xs text-muted-foreground mt-1">
-                        Click &quot;Auto-detect&quot; or &quot;Add&quot; to map CSV columns to IFC properties
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="space-y-2">
-                      {/* Column headers for mapping rows */}
-                      <div className="grid grid-cols-[1fr_auto_1fr_1fr_auto_auto] gap-2 px-2 text-xs text-muted-foreground">
-                        <span>Source Column</span>
-                        <span />
-                        <span>Target Pset</span>
-                        <span>Target Property</span>
-                        <span>Type</span>
-                        <span />
-                      </div>
-                      {mappings.map((mapping) => (
-                        <div
-                          key={mapping.id}
-                          className="grid grid-cols-[1fr_auto_1fr_1fr_auto_auto] gap-2 items-center p-2 border rounded-md bg-muted/30"
-                        >
-                          <Select
-                            value={mapping.sourceColumn}
-                            onValueChange={(v) => updateMapping(mapping.id, 'sourceColumn', v)}
-                          >
-                            <SelectTrigger className="h-8">
-                              <SelectValue placeholder="Column" />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {csvColumns.map((col) => (
-                                <SelectItem key={col.name} value={col.name}>
-                                  {col.name}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
+                {aiMapping && <TableMappingCard modelId={selectedModelId} headers={headers} rows={tableRows}
+                  mapping={aiMapping} onChange={setAiMapping} onReview={setReview} onDiscard={() => setAiMapping(null)} />}
+                {!reviewKey && <p className="text-xs text-muted-foreground">{t('tableChanges.reviewUnsupportedKey')}</p>}
 
-                          <ArrowRight className="h-4 w-4 text-muted-foreground shrink-0" />
-
-                          <Input
-                            placeholder="Pset name"
-                            value={mapping.targetPset}
-                            onChange={(e) =>
-                              updateMapping(mapping.id, 'targetPset', e.target.value)
-                            }
-                            className="h-8 text-xs"
-                          />
-
-                          <Input
-                            placeholder="Property"
-                            value={mapping.targetProperty}
-                            onChange={(e) =>
-                              updateMapping(mapping.id, 'targetProperty', e.target.value)
-                            }
-                            className="h-8 text-xs"
-                          />
-
-                          <Select
-                            value={mapping.valueType.toString()}
-                            onValueChange={(v) =>
-                              updateMapping(mapping.id, 'valueType', parseInt(v))
-                            }
-                          >
-                            <SelectTrigger className="h-8 w-24">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value={PropertyValueType.String.toString()}>
-                                String
-                              </SelectItem>
-                              <SelectItem value={PropertyValueType.Real.toString()}>
-                                Real
-                              </SelectItem>
-                              <SelectItem value={PropertyValueType.Integer.toString()}>
-                                Integer
-                              </SelectItem>
-                              <SelectItem value={PropertyValueType.Boolean.toString()}>
-                                Boolean
-                              </SelectItem>
-                            </SelectContent>
-                          </Select>
-
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-8 w-8"
-                            onClick={() => removeMapping(mapping.id)}
-                          >
-                            <Trash2 className="h-3 w-3 text-destructive" />
-                          </Button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Match Results */}
-                {matchStats && (
-                  <Alert>
-                    <Eye className="h-4 w-4" />
-                    <AlertTitle>Match Results</AlertTitle>
-                    <AlertDescription className="flex flex-wrap items-center gap-2">
-                      <Badge variant="default">{matchStats.matched} matched</Badge>
-                      <Badge variant="secondary">{matchStats.unmatched} unmatched</Badge>
-                      <Badge variant="outline">
-                        {matchStats.highConfidence} high confidence
-                      </Badge>
-                      {matchStats.multiMatch > 0 && (
-                        <Badge variant="destructive">
-                          {matchStats.multiMatch} multi-match
-                        </Badge>
-                      )}
-                    </AlertDescription>
-                  </Alert>
-                )}
-
-                {/* Live Import Progress */}
-                {importProgress && (
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between text-sm text-muted-foreground">
-                      <span className="flex items-center gap-2">
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                        {importProgress.phase === 'parsing' && 'Parsing CSV...'}
-                        {importProgress.phase === 'matching' && 'Matching entities...'}
-                        {importProgress.phase === 'applying' && 'Applying properties...'}
-                      </span>
-                      <span className="tabular-nums">
-                        {importProgress.matchedRows.toLocaleString()} matched
-                        {importProgress.mutationsCreated > 0 &&
-                          ` \u00b7 ${importProgress.mutationsCreated.toLocaleString()} written`}
-                      </span>
-                    </div>
-                    <Progress value={importProgress.percent * 100} />
-                  </div>
-                )}
-
-                {/* Import Stats */}
-                {importStats && (
-                  <Alert
-                    variant={importStats.errors.length === 0 ? 'default' : 'destructive'}
-                  >
-                    <Check className="h-4 w-4" />
-                    <AlertTitle>Import Complete</AlertTitle>
-                    <AlertDescription>
-                      <div className="flex flex-wrap items-center gap-2 mt-1">
-                        <Badge variant="default">
-                          {importStats.mutationsCreated} properties updated
-                        </Badge>
-                        <Badge variant="secondary">
-                          {importStats.matchedRows} rows matched
-                        </Badge>
-                        <Badge variant="outline">
-                          {importStats.unmatchedRows} rows unmatched
-                        </Badge>
-                      </div>
-                      {importStats.warnings.length > 0 && (
-                        <div className="mt-2 text-xs text-amber-600">
-                          {importStats.warnings.length} warning(s)
-                        </div>
-                      )}
-                    </AlertDescription>
-                  </Alert>
-                )}
-
-                {/* Error Display */}
-                {error && (
-                  <Alert variant="destructive">
-                    <AlertCircle className="h-4 w-4" />
-                    <AlertTitle>Error</AlertTitle>
-                    <AlertDescription className="whitespace-pre-wrap">
-                      {error}
-                    </AlertDescription>
-                  </Alert>
-                )}
+                <DataConnectorStatusAlerts
+                  matchStats={matchStats}
+                  importProgress={importProgress}
+                  importStats={importStats}
+                />
               </>
             )}
           </div>
         </div>
 
-        {/* Fixed Footer */}
-        <DialogFooter className="px-6 py-4 border-t shrink-0 gap-2">
-          <Button
-            variant="secondary"
-            onClick={handlePreview}
-            disabled={!csvConnector || !csvContent || !matchColumn || isProcessing}
-          >
-            {isProcessing ? (
-              <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-            ) : (
-              <Eye className="h-4 w-4 mr-2" />
-            )}
-            Preview Matches
-          </Button>
-          <Button
-            onClick={handleImport}
-            disabled={
-              !csvConnector ||
-              !csvContent ||
-              !matchColumn ||
-              mappings.length === 0 ||
-              isProcessing ||
-              !importDirty
-            }
-          >
-            {isProcessing && importProgress ? (
-              <>
-                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                {Math.round(importProgress.percent * 100)}%
-              </>
-            ) : (
-              <>
-                <Play className="h-4 w-4 mr-2" />
-                {matchStats ? `Import ${matchStats.matched} rows` : 'Import'}
-              </>
-            )}
-          </Button>
-        </DialogFooter>
+        <DataConnectorFooter
+          canPreview={Boolean(csvConnector && csvContent && matchColumn && !isProcessing)}
+          canReview={Boolean(csvConnector && csvContent && matchColumn && reviewKey && mappings.length > 0 && !isProcessing)}
+          canImport={Boolean(canEditInSession && csvConnector && csvContent && matchColumn && mappings.length > 0 && !isProcessing && importDirty)}
+          isProcessing={isProcessing}
+          editDenial={editDenial}
+          importProgress={importProgress}
+          matchStats={matchStats}
+          onPreview={handlePreview}
+          onReview={handleReview}
+          onImport={handleImport}
+        />
+        <ChangeReviewDialog conversion={review} origin={`csv:${fileName}`} onClose={() => setReview(null)} />
       </DialogContent>
     </Dialog>
   );

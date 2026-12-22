@@ -13,6 +13,7 @@
  */
 
 import type { MeshData, CoordinateInfo } from './types.js';
+import type { GeometryDiagnostics } from './diagnostics.js';
 
 /**
  * Progress information during streaming geometry processing
@@ -86,6 +87,14 @@ export interface GeometryStats {
   firstChunkPackTimeMs?: number;
   firstChunkEmittedTimeMs?: number;
   firstChunkEmitTimeMs?: number;
+  /**
+   * Full CSG / opening diagnostics aggregated by the native geometry pass
+   * (`ProcessingStats.geometry_diagnostics`) - the same `GeometryDiagnostics`
+   * contract the WASM batch path surfaces. Present only when the native helper
+   * reports it (and only when non-empty); the streaming loader forwards it onto
+   * the `complete` event so the native-only viewer surfaces the same diagnostics.
+   */
+  diagnostics?: GeometryDiagnostics;
 }
 
 /**
@@ -104,7 +113,17 @@ export interface GeometryProcessingResult {
 export interface StreamingOptions {
   /** Callback for each batch of meshes */
   onBatch?: (batch: GeometryBatch) => void;
-  /** Callback for early metadata bootstrap when available */
+  /**
+   * Declared but never read. This is the only occurrence of the name in the
+   * repository — no bridge implementation ever invokes it, so a callback
+   * passed here is never called and no "early metadata bootstrap" is
+   * delivered. Unlike its siblings ({@link onBatch}, {@link onColorUpdate},
+   * {@link onComplete}, {@link onError}), which are all dispatched, this one
+   * is an unfinished stub. There is no substitute callback; metadata must be
+   * read from the completed result. Slated for removal; see issue #2731.
+   *
+   * @deprecated Never invoked — see above.
+   */
   onMetadataBootstrap?: (bootstrap: MetadataBootstrapPayload) => void;
   /** Callback for deferred color updates */
   onColorUpdate?: (updates: Map<number, [number, number, number, number]>) => void;
@@ -118,6 +137,9 @@ export interface StreamingOptions {
  * Platform bridge interface - abstracts WASM vs native processing
  */
 export interface IPlatformBridge {
+  /** Optional canonical coordinate compatibility export capability. */
+  planMapConversionNormalization?(content: Uint8Array): string;
+
   /**
    * Initialize the bridge (WASM loading for web, no-op for native)
    */
@@ -158,6 +180,12 @@ export interface IPlatformBridge {
   processGeometryStreamingCache?(cacheKey: string, options: StreamingOptions): Promise<GeometryStats>;
 
   /**
+   * Release what the bridge holds. Called by `GeometryProcessor.dispose()`;
+   * `init()` may be called again afterwards.
+   */
+  dispose?(): void;
+
+  /**
    * Get the underlying API object (for advanced usage)
    * Returns the WASM IfcAPI in web, or null in Tauri
    */
@@ -172,17 +200,20 @@ export function isTauri(): boolean {
 }
 
 /**
- * Create the appropriate platform bridge based on runtime environment
+ * Create the appropriate platform bridge based on runtime environment.
  *
- * In Tauri: Returns NativeBridge (native Rust processing)
- * In Browser: Returns WasmBridge (WASM processing)
+ * Only used on the native (Tauri) path — `GeometryProcessor` calls this
+ * exclusively when `isNative` (which requires `isTauri()`), so the browser
+ * never reaches here. In the browser, geometry runs through the WASM
+ * `GeometryProcessor.bridge` (`IfcLiteBridge`) + pre-pass/job-batch path
+ * directly, not through a platform bridge.
  */
 export async function createPlatformBridge(): Promise<IPlatformBridge> {
   if (isTauri()) {
     const { NativeBridge } = await import('./native-bridge.js');
     return new NativeBridge();
-  } else {
-    const { WasmBridge } = await import('./wasm-bridge.js');
-    return new WasmBridge();
   }
+  throw new Error(
+    'createPlatformBridge() is native-only; the browser uses the WASM GeometryProcessor path directly.',
+  );
 }

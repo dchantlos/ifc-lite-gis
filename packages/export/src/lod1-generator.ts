@@ -2,16 +2,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import type { GeometryQuality, GeometryResult, MeshData } from '@ifc-lite/geometry';
+import type { GeometryResult, MeshData } from '@ifc-lite/geometry';
 import { GeometryProcessor } from '@ifc-lite/geometry';
-import { GLTFExporter } from './gltf-exporter.js';
+import { renderFrameWorldMatrix } from '@ifc-lite/geometry/world-frame';
 import { extractGlbMapping } from './glb.js';
 import { generateLod0 } from './lod0-generator.js';
 import type { GenerateLod1Result, Lod1MetaJson, Lod0Json, LodInput, Vec3 } from './lod-geometry-types.js';
 import { toIfcArrayBuffer } from './lod-geometry-utils.js';
 
 export type GenerateLod1Options = {
-  quality?: GeometryQuality;
   /**
    * Test-only hook to simulate meshing failure and force fallback.
    * Not intended for production use.
@@ -78,10 +77,50 @@ function buildFallbackGeometryFromLod0(lod0: Lod0Json): { meshes: MeshData[]; fa
     try {
       meshes.push(buildBoxMeshFromAabb(el.bbox.min, el.bbox.max, el.expressID));
     } catch {
+      // Legitimately silent: `buildBoxMeshFromAabb` is pure arithmetic over
+      // `el.bbox`, which `generateLod0` always populates, so this is
+      // defence-in-depth against a malformed LOD0 rather than a runtime path.
+      // The caller's `meta.failedElements` already lists every element on the
+      // fallback path, so a dropped box is not additionally hidden.
       failed.push(el.expressID);
     }
   }
   return { meshes, failed };
+}
+
+function emptyCoordinateInfo(): GeometryResult['coordinateInfo'] {
+  const zero = { x: 0, y: 0, z: 0 };
+  return {
+    originShift: zero,
+    originalBounds: { min: { ...zero }, max: { ...zero } },
+    shiftedBounds: { min: { ...zero }, max: { ...zero } },
+    hasLargeCoordinates: false,
+  };
+}
+
+async function processGeometryAdaptive(gp: GeometryProcessor, buffer: ArrayBuffer): Promise<GeometryResult> {
+  const meshes: MeshData[] = [];
+  let coordinateInfo: GeometryResult['coordinateInfo'] | null = null;
+
+  for await (const event of gp.processAdaptive(new Uint8Array(buffer), {
+    // LOD export is not latency-sensitive UI work. Force the async streaming
+    // strategy so this path does not call the legacy sync parseMeshes API.
+    sizeThreshold: 0,
+  })) {
+    if (event.type === 'batch') {
+      meshes.push(...event.meshes);
+      coordinateInfo = event.coordinateInfo ?? coordinateInfo;
+    } else if (event.type === 'complete') {
+      coordinateInfo = event.coordinateInfo;
+    }
+  }
+
+  return {
+    meshes,
+    totalTriangles: meshes.reduce((sum, mesh) => sum + mesh.indices.length / 3, 0),
+    totalVertices: meshes.reduce((sum, mesh) => sum + mesh.positions.length / 3, 0),
+    coordinateInfo: coordinateInfo ?? emptyCoordinateInfo(),
+  };
 }
 
 export async function generateLod1(input: LodInput, options: GenerateLod1Options = {}): Promise<GenerateLod1Result> {
@@ -97,13 +136,31 @@ export async function generateLod1(input: LodInput, options: GenerateLod1Options
     }
 
     const buffer = toIfcArrayBuffer(input);
-    const gp = new GeometryProcessor({ quality: options.quality });
-    await gp.init();
-    const geom = await gp.process(new Uint8Array(buffer));
+    const gp = new GeometryProcessor();
+    let glb: Uint8Array;
+    let mapping: ReturnType<typeof extractGlbMapping>;
+    try {
+      await gp.init();
+      await gp.ensureExtras();
+      const geom = await processGeometryAdaptive(gp, buffer);
 
-    const exporter = new GLTFExporter(geom);
-    const glb = exporter.exportGLB({ includeMetadata: true });
-    const mapping = extractGlbMapping(glb);
+      // Assemble the GLB in Rust over the meshes (no re-meshing); extractGlbMapping
+      // reads node `extras.expressId`, which the from-meshes path emits.
+      // The meshes are in the shifted render frame; the GLB root restores the
+      // IFC world position from the frame they were meshed in (#7734).
+      const result = gp.exportGlbFromMeshes(
+        geom.meshes,
+        true,
+        true,
+        false,
+        renderFrameWorldMatrix(geom.coordinateInfo),
+      );
+      if (!result) throw new Error('GLB assembly returned no data');
+      glb = result;
+      mapping = extractGlbMapping(glb);
+    } finally {
+      gp.dispose();
+    }
 
     const mappedIds = new Set<number>(Object.keys(mapping).map((k) => Number(k)).filter((n) => Number.isFinite(n)));
     const failedElements: number[] = [];
@@ -113,7 +170,7 @@ export async function generateLod1(input: LodInput, options: GenerateLod1Options
 
     const status: Lod1MetaJson['status'] = failedElements.length > 0 ? 'degraded' : 'ok';
     if (status === 'degraded') {
-      notes.push('Some elements did not produce mesh output; GLB contains partial geometry.')
+      notes.push('Some elements did not produce mesh output; GLB contains partial geometry.');
     }
 
     const meta: Lod1MetaJson = {
@@ -126,27 +183,23 @@ export async function generateLod1(input: LodInput, options: GenerateLod1Options
     };
 
     return { glb, meta };
-  } catch (e: any) {
+  } catch (e: unknown) {
     // Full failure => mandatory fallback GLB from LOD0 bboxes
     const errMsg = e instanceof Error ? e.message : String(e);
     notes.push(`Meshing failed; using fallback boxes from LOD0. (${errMsg})`);
 
     const { meshes } = buildFallbackGeometryFromLod0(lod0);
-    const zero = { x: 0, y: 0, z: 0 };
-    const fallbackResult: GeometryResult = {
-      meshes,
-      totalTriangles: meshes.reduce((s, m) => s + m.indices.length / 3, 0),
-      totalVertices: meshes.reduce((s, m) => s + m.positions.length / 3, 0),
-      coordinateInfo: {
-        originShift: zero,
-        originalBounds: { min: { ...zero }, max: { ...zero } },
-        shiftedBounds: { min: { ...zero }, max: { ...zero } },
-        hasLargeCoordinates: false,
-      },
-    };
-    const exporter = new GLTFExporter(fallbackResult);
 
-    const glb = exporter.exportGLB({ includeMetadata: true });
+    const gp = new GeometryProcessor();
+    let glb: Uint8Array | null;
+    try {
+      await gp.init();
+      await gp.ensureExtras();
+      glb = gp.exportGlbFromMeshes(meshes, true);
+    } finally {
+      gp.dispose();
+    }
+    if (!glb) throw e;
     const mapping = extractGlbMapping(glb);
 
     const meta: Lod1MetaJson = {

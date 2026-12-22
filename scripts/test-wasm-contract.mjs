@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 /**
  * WASM API Contract Tests
  *
@@ -6,11 +9,16 @@
  * Focus on structural invariants, not exact values.
  */
 
-import { readFileSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
+import { readFileSync, existsSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { initSync, IfcAPI } from '../packages/wasm/pkg/ifc-lite.js';
+import {
+  MIN_FULL_CONTRACT_TESTS,
+  checkWasmRuntimePreflight,
+  createContractRunner,
+  fixtureAvailable,
+} from './wasm-contract/harness.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = join(__dirname, '..');
@@ -19,402 +27,198 @@ const FIXTURES_DIR = join(ROOT_DIR, 'tests/models');
 // Test fixtures - small IFC files for fast tests
 const COLUMN_IFC = join(FIXTURES_DIR, 'buildingsmart/column-straight-rectangle-tessellation.ifc');
 const GEOREF_IFC = join(FIXTURES_DIR, 'ifc5/Georeferencing_georeferenced-bridge-deck.ifc');
+// Carries IfcSpace volumes, so the energy-model exporters have something to emit.
+const SPACES_IFC = join(FIXTURES_DIR, 'buildingsmart/Building-Architecture.ifc');
+// Carries IfcMaterialLayerSetUsage on its walls, so the layer-slice branch of
+// `produce_element_geometry` actually runs and tags meshes GEOM_CLASS_LAYER_SLICE.
+// None of the fixtures above has a multi-layer wall: the two Building-* models
+// have no IFCMATERIALLAYERSET at all, and wall-with-opening-and-window.ifc has a
+// single-layer set, which Rust classifies NotSliceable on purpose.
+const LAYERED_IFC = join(FIXTURES_DIR, 'ara3d/duplex.ifc');
+/** Spelled once: every skip below points at the command that undoes it. */
+const FIXTURES_HINT = 'run `pnpm fixtures`';
 
 console.log('🧪 WASM API Contract Tests\n');
 
-// Initialize WASM
-console.log('📦 Loading WASM...');
-const wasmBuffer = readFileSync(join(ROOT_DIR, 'packages/wasm/pkg/ifc-lite_bg.wasm'));
-initSync(wasmBuffer);
-console.log('✅ WASM initialized\n');
-
-// Load fixture files
-const columnContent = readFileSync(COLUMN_IFC, 'utf-8');
-
-// Create API
-const api = new IfcAPI();
-
-let passed = 0;
-let failed = 0;
-
-function test(name, fn) {
-  try {
-    fn();
-    console.log(`  ✅ ${name}`);
-    passed++;
-  } catch (error) {
-    console.log(`  ❌ ${name}`);
-    console.log(`     ${error.message}`);
-    failed++;
-  }
+// Per AGENTS.md §Test fixtures: skip cleanly (exit 0) BEFORE importing the
+// wasm package or any suite module that depends on built dist/ outputs.
+const preflight = checkWasmRuntimePreflight(ROOT_DIR);
+if (!preflight.ready) {
+  console.log(preflight.message);
+  process.exit(0);
 }
 
-// ===== IfcAPI initialization =====
-console.log('📋 IfcAPI initialization');
+const [
+  wasmMod,
+  { runSkipVoidsContracts },
+  { runColdLoadContracts },
+  { runPrepassClassBoundaryTests },
+  { runShardRefusalBoundaryTests },
+  { runClassToggleShardContract },
+  { finishContractRun },
+  { runEarlyContracts },
+  { runScanOutlineContracts },
+  pipelineContracts,
+  { runCoreMeshContracts, runScanErrorAndResetContracts },
+  { runSourceBatchContracts, runGpuParametricContract },
+  { decodeGpuParametricBlob },
+  { runExportAndGltfContracts },
+  { runPrepassAndRtcContracts },
+  { runMetadataAndSourceContracts },
+  { runGeometryDiffContracts },
+  { run2dAndZoneContracts },
+] = await Promise.all([
+  import('../packages/wasm/pkg/ifc-lite.js'),
+  import('./lib/wasm-skip-voids-contracts.mjs'),
+  import('./lib/wasm-cold-load-contracts.mjs'),
+  import('./lib/prepass-class-boundary.mjs'),
+  import('./lib/shard-refusal-boundary.mjs'),
+  import('./lib/class-toggle-shard-contract.mjs'),
+  import('./lib/wasm-landxml-contracts.mjs'),
+  import('./lib/wasm-early-contracts.mjs'),
+  import('./lib/wasm-scan-outline-contracts.mjs'),
+  import('./lib/wasm-pipeline-diagnostics-contracts.mjs'),
+  import('./wasm-contract/core-mesh-contracts.mjs'),
+  import('./wasm-contract/source-batch-contracts.mjs'),
+  import('../packages/renderer/dist/gpu-tessellation/decode-ifgp.js'),
+  import('./wasm-contract/export-gltf-contracts.mjs'),
+  import('./wasm-contract/prepass-rtc-contracts.mjs'),
+  import('./wasm-contract/metadata-source-contracts.mjs'),
+  import('./wasm-contract/geometry-diff-contracts.mjs'),
+  import('./wasm-contract/2d-zone-contracts.mjs'),
+]);
 
-test('should be ready after construction', () => {
-  assert.equal(api.is_ready, true);
+const {
+  initSync,
+  IfcAPI,
+  ClashChunkWorker,
+  Contours2D,
+  union2d,
+  difference2d,
+  intersection2d,
+  resolve2d,
+  meshOutline2d,
+  splitMeshByZones,
+} = wasmMod;
+
+const COLUMN_AVAILABLE = existsSync(COLUMN_IFC);
+const GEOREF_AVAILABLE = fixtureAvailable(GEOREF_IFC, 'georef', 'Georef tests');
+const LAYERED_AVAILABLE = fixtureAvailable(LAYERED_IFC, 'layered-wall', 'geometryClass pin');
+const SPACES_AVAILABLE = fixtureAvailable(SPACES_IFC, 'spaces', 'Energy-model tests');
+
+console.log('📦 Loading WASM...');
+const wasmBuffer = readFileSync(preflight.wasmBin);
+const ownershipWasmExports = initSync(wasmBuffer);
+console.log('✅ WASM initialized\n');
+
+const columnContent = COLUMN_AVAILABLE ? readFileSync(COLUMN_IFC, 'utf-8') : '';
+const api = new IfcAPI();
+const { test, skip, drainAndFinish } = createContractRunner();
+
+runGpuParametricContract({ IfcAPI, test, decodeGpuParametricBlob });
+runSkipVoidsContracts({ test, skip, IfcAPI });
+assert.equal(typeof pipelineContracts.runBudgetRefusalContract, 'function', '#9268 budget WASM contract exists');
+pipelineContracts.runBudgetRefusalContract({ IfcAPI, test });
+runEarlyContracts({ IfcAPI, api, test, skip, root: ROOT_DIR });
+runScanOutlineContracts({ test }); // #6871, fixture-free
+(await import('./lib/wasm-clash-worker-contracts.mjs')).runClashWorkerContracts({ ClashChunkWorker, test }); // #13222, fixture-free
+(await import('./lib/wasm-step-page-contracts.mjs')).runStepPageContracts(api, test); // #7540, fixture-free: must precede unrelated fixture early-exit.
+(await import('./lib/wasm-stray-apostrophe-contracts.mjs')).runStrayApostropheContracts(api, test); // #7541, fixture-free
+await (await import('./lib/wasm-scan-refusal-contracts.mjs')).runScanRefusalContracts(api, test); // #7393, fixture-free
+await (await import('./lib/wasm-extrusion-bridge-contracts.mjs')).runExtrusionBridgeContracts(test, ROOT_DIR); // #6306
+await (await import('./lib/rhino-export-contract.mjs')).runRhinoExportContracts(api, test, skip, ROOT_DIR); // Rhino .3dm, hello-wall
+(await import('./lib/usd-export-contract.mjs')).runUsdExportContracts(api, test, skip, ROOT_DIR);
+if (!COLUMN_AVAILABLE) {
+  skip('IFC-backed WASM contracts', `column fixture missing — ${FIXTURES_HINT}`);
+  const summary = await drainAndFinish({ api, minExecuted: 1, finish: finishContractRun });
+  process.exit(summary.exitCode);
+}
+runCoreMeshContracts({ api, columnContent, test });
+
+runSourceBatchContracts({
+  api,
+  columnContent,
+  layeredAvailable: LAYERED_AVAILABLE,
+  layeredIfc: LAYERED_IFC,
+  fixturesHint: FIXTURES_HINT,
+  test,
+  skip,
 });
 
-test('should have a version string', () => {
-  assert.equal(typeof api.version, 'string');
-  assert.ok(api.version.length > 0);
+await runColdLoadContracts({
+  IfcAPI, ownershipWasmExports, columnContent, FIXTURES_DIR, FIXTURES_HINT, SPACES_AVAILABLE, SPACES_IFC, test, skip
 });
 
-// ===== parseMeshes =====
-console.log('\n📋 parseMeshes');
-
-test('should return a MeshCollection', () => {
-  const collection = api.parseMeshes(columnContent);
-  assert.ok(collection, 'Collection should exist');
-  assert.equal(typeof collection.length, 'number');
-  assert.ok(collection.length > 0, 'Should have at least one mesh');
-  collection.free();
+runPrepassAndRtcContracts({
+  api,
+  columnContent,
+  georefAvailable: GEOREF_AVAILABLE,
+  georefIfc: GEOREF_IFC,
+  fixturesHint: FIXTURES_HINT,
+  test,
+  skip,
 });
 
-test('should produce meshes with valid structure', () => {
-  const collection = api.parseMeshes(columnContent);
-
-  for (let i = 0; i < collection.length; i++) {
-    const mesh = collection.get(i);
-    assert.ok(mesh, `Mesh ${i} should exist`);
-
-    // Structural invariants
-    assert.equal(typeof mesh.expressId, 'number');
-    assert.ok(mesh.expressId > 0, 'Express ID should be positive');
-
-    assert.ok(mesh.positions instanceof Float32Array);
-    assert.ok(mesh.normals instanceof Float32Array);
-    assert.ok(mesh.indices instanceof Uint32Array);
-    assert.ok(mesh.color instanceof Float32Array);
-
-    // Positions must be triplets (x, y, z)
-    assert.equal(mesh.positions.length % 3, 0, 'Positions must be triplets');
-
-    // Normals must match position count
-    assert.equal(mesh.normals.length, mesh.positions.length, 'Normals must match positions');
-
-    // Indices must be valid (within vertex range)
-    const vertexCount = mesh.positions.length / 3;
-    for (let j = 0; j < mesh.indices.length; j++) {
-      assert.ok(mesh.indices[j] < vertexCount, `Index ${j} out of range`);
-    }
-
-    // Color must be RGBA
-    assert.equal(mesh.color.length, 4, 'Color must be RGBA');
-
-    // IFC type should be a non-empty string
-    assert.equal(typeof mesh.ifcType, 'string');
-    assert.ok(mesh.ifcType.length > 0, 'IFC type should not be empty');
-
-    mesh.free();
-  }
-
-  collection.free();
+await runExportAndGltfContracts({
+  api,
+  columnContent,
+  rootDir: ROOT_DIR,
+  spacesAvailable: SPACES_AVAILABLE,
+  spacesIfc: SPACES_IFC,
+  fixturesHint: FIXTURES_HINT,
+  test,
+  skip,
 });
 
-test('should have consistent vertex/triangle counts', () => {
-  const collection = api.parseMeshes(columnContent);
-
-  let totalVertices = 0;
-  let totalTriangles = 0;
-
-  for (let i = 0; i < collection.length; i++) {
-    const mesh = collection.get(i);
-    totalVertices += mesh.vertexCount;
-    totalTriangles += mesh.triangleCount;
-    mesh.free();
-  }
-
-  assert.equal(collection.totalVertices, totalVertices);
-  assert.equal(collection.totalTriangles, totalTriangles);
-
-  collection.free();
+runMetadataAndSourceContracts({
+  api,
+  columnContent,
+  layeredAvailable: LAYERED_AVAILABLE,
+  layeredIfc: LAYERED_IFC,
+  fixturesHint: FIXTURES_HINT,
+  test,
+  skip,
 });
 
-test('should handle empty/minimal IFC content gracefully', () => {
-  const minimalIfc = `ISO-10303-21;
-HEADER;
-FILE_DESCRIPTION((''),'2;1');
-FILE_NAME('','',(''),'','','','');
-FILE_SCHEMA(('IFC4'));
-ENDSEC;
-DATA;
-ENDSEC;
-END-ISO-10303-21;`;
+await pipelineContracts.runPipelineDiagnosticsContracts({ IfcAPI, test, root: ROOT_DIR, columnContent });
 
-  const collection = api.parseMeshes(minimalIfc);
-  assert.equal(collection.length, 0, 'Empty IFC should produce no meshes');
-  collection.free();
+runScanErrorAndResetContracts({ IfcAPI, api, columnContent, test });
+runGeometryDiffContracts({ IfcAPI, columnContent, test });
+
+run2dAndZoneContracts({
+  Contours2D,
+  union2d,
+  difference2d,
+  intersection2d,
+  resolve2d,
+  meshOutline2d,
+  splitMeshByZones,
+  test,
 });
 
-// ===== parseToGpuGeometry =====
-console.log('\n📋 parseToGpuGeometry');
+// ===== Prepass class column across the real WASM boundary (#2088) =====
+// Self-contained suite in its own module (this file is already several times
+// the size guideline); it owns its fixture and its own IfcAPI handles.
+await runPrepassClassBoundaryTests(api, test);
 
-test('should return GpuGeometry with valid structure', () => {
-  const gpuGeom = api.parseToGpuGeometry(columnContent);
+// ===== The #3395 refusal count across the real WASM boundary =====
+// A refused record is absent from the entity-index columns, so these two
+// wasm outputs are the only evidence of it that reaches the host — and the
+// host reads both through a `??` fallback, which turns a boundary regression
+// into "this file refused nothing". Same module split, same reason.
+await runShardRefusalBoundaryTests(api, test);
 
-  assert.ok(gpuGeom, 'GPU geometry should exist');
-  assert.equal(typeof gpuGeom.meshCount, 'number');
-  assert.ok(gpuGeom.meshCount > 0, 'Should have meshes');
-
-  // Pointer access properties
-  assert.equal(typeof gpuGeom.vertexDataPtr, 'number');
-  assert.equal(typeof gpuGeom.vertexDataLen, 'number');
-  assert.equal(typeof gpuGeom.indicesPtr, 'number');
-  assert.equal(typeof gpuGeom.indicesLen, 'number');
-
-  // Byte lengths for GPU buffer allocation
-  assert.equal(typeof gpuGeom.vertexDataByteLength, 'number');
-  assert.equal(typeof gpuGeom.indicesByteLength, 'number');
-
-  assert.ok(gpuGeom.vertexDataLen > 0);
-  assert.ok(gpuGeom.indicesLen > 0);
-
-  gpuGeom.free();
+// ===== Shard routing: class-toggled classes (#5409), multi-colour sources (EDGE-WASM-5, #7691) =====
+// #5409's fixture is built from the viewer's class-toggle table: a class added there and not to Rust fails.
+await runClassToggleShardContract(IfcAPI, test);
+(await import('./lib/indexed-colour-instancing-contract.mjs')).runIndexedColourInstancingContract(IfcAPI, test);
+(await import('./lib/global-instancing-contract.mjs')).runGlobalInstancingContract(IfcAPI, test, skip, ROOT_DIR);
+await (await import('./lib/wasm-remesh-contracts.mjs')).runRemeshContracts({ IfcAPI, FIXTURES_DIR, FIXTURES_HINT, test, skip }); // #6232
+const summary = await drainAndFinish({
+  api,
+  minExecuted: MIN_FULL_CONTRACT_TESTS,
+  finish: finishContractRun,
 });
-
-test('should provide mesh metadata', () => {
-  const gpuGeom = api.parseToGpuGeometry(columnContent);
-
-  for (let i = 0; i < gpuGeom.meshCount; i++) {
-    const metadata = gpuGeom.getMeshMetadata(i);
-    assert.ok(metadata, `Metadata for mesh ${i} should exist`);
-
-    assert.equal(typeof metadata.expressId, 'number');
-    assert.equal(typeof metadata.indexCount, 'number');
-    assert.equal(typeof metadata.indexOffset, 'number');
-    assert.equal(typeof metadata.vertexCount, 'number');
-    assert.equal(typeof metadata.vertexOffset, 'number');
-
-    assert.ok(metadata.color instanceof Float32Array);
-    assert.equal(metadata.color.length, 4);
-
-    metadata.free();
-  }
-
-  gpuGeom.free();
-});
-
-test('should report isEmpty correctly', () => {
-  const gpuGeom = api.parseToGpuGeometry(columnContent);
-  assert.equal(gpuGeom.isEmpty, false);
-  gpuGeom.free();
-
-  const minimalIfc = `ISO-10303-21;
-HEADER;
-FILE_DESCRIPTION((''),'2;1');
-FILE_NAME('','',(''),'','','','');
-FILE_SCHEMA(('IFC4'));
-ENDSEC;
-DATA;
-ENDSEC;
-END-ISO-10303-21;`;
-
-  const emptyGeom = api.parseToGpuGeometry(minimalIfc);
-  assert.equal(emptyGeom.isEmpty, true);
-  emptyGeom.free();
-});
-
-// ===== parseMeshesInstanced =====
-console.log('\n📋 parseMeshesInstanced');
-
-test('should return InstancedMeshCollection', () => {
-  const collection = api.parseMeshesInstanced(columnContent);
-
-  assert.ok(collection, 'Collection should exist');
-  assert.equal(typeof collection.length, 'number');
-  assert.equal(typeof collection.totalInstances, 'number');
-  assert.equal(typeof collection.totalGeometries, 'number');
-
-  // Total instances should be >= total geometries
-  assert.ok(collection.totalInstances >= collection.totalGeometries);
-
-  collection.free();
-});
-
-test('should produce valid instanced geometry', () => {
-  const collection = api.parseMeshesInstanced(columnContent);
-
-  for (let i = 0; i < collection.length; i++) {
-    const geom = collection.get(i);
-    assert.ok(geom, `Geometry ${i} should exist`);
-
-    assert.equal(typeof geom.geometryId, 'bigint');
-    assert.equal(typeof geom.instance_count, 'number');
-    assert.ok(geom.instance_count > 0);
-
-    assert.ok(geom.positions instanceof Float32Array);
-    assert.ok(geom.normals instanceof Float32Array);
-    assert.ok(geom.indices instanceof Uint32Array);
-
-    // Each instance should have valid data
-    for (let j = 0; j < geom.instance_count; j++) {
-      const inst = geom.get_instance(j);
-      assert.ok(inst, `Instance ${j} should exist`);
-
-      assert.equal(typeof inst.expressId, 'number');
-      assert.ok(inst.color instanceof Float32Array);
-      assert.ok(inst.transform instanceof Float32Array);
-      assert.equal(inst.transform.length, 16, 'Transform should be 4x4 matrix');
-
-      inst.free();
-    }
-
-    geom.free();
-  }
-
-  collection.free();
-});
-
-// ===== getGeoReference =====
-console.log('\n📋 getGeoReference');
-
-test('should return undefined for non-georeferenced files', () => {
-  const georef = api.getGeoReference(columnContent);
-  assert.equal(georef, undefined);
-});
-
-test('should return GeoReferenceJs for georeferenced files', () => {
-  let georefContent;
-  try {
-    georefContent = readFileSync(GEOREF_IFC, 'utf-8');
-  } catch {
-    console.log('     (skipped - fixture not found)');
-    return; // Test harness will count as passed
-  }
-
-  const georef = api.getGeoReference(georefContent);
-
-  if (georef) {
-    assert.equal(typeof georef.eastings, 'number');
-    assert.equal(typeof georef.northings, 'number');
-    assert.equal(typeof georef.orthogonal_height, 'number');
-    assert.equal(typeof georef.scale, 'number');
-    assert.equal(typeof georef.rotation, 'number');
-
-    // Transform methods should work
-    const worldCoords = georef.localToMap(0, 0, 0);
-    assert.ok(worldCoords instanceof Float64Array);
-    assert.equal(worldCoords.length, 3);
-
-    // Matrix should be 4x4
-    const matrix = georef.toMatrix();
-    assert.ok(matrix instanceof Float64Array);
-    assert.equal(matrix.length, 16);
-
-    georef.free();
-  }
-});
-
-// ===== scanEntitiesFast =====
-console.log('\n📋 scanEntitiesFast');
-
-test('should return entity scan results', () => {
-  const result = api.scanEntitiesFast(columnContent);
-  assert.ok(result, 'Scan result should exist');
-  assert.ok(Array.isArray(result) || typeof result === 'object');
-});
-
-// ===== parseZeroCopy =====
-console.log('\n📋 parseZeroCopy');
-
-test('should return ZeroCopyMesh with valid structure', () => {
-  const mesh = api.parseZeroCopy(columnContent);
-
-  assert.ok(mesh, 'Zero-copy mesh should exist');
-
-  // Length properties
-  assert.equal(typeof mesh.positions_len, 'number');
-  assert.equal(typeof mesh.normals_len, 'number');
-  assert.equal(typeof mesh.indices_len, 'number');
-
-  // Pointer properties
-  assert.equal(typeof mesh.positions_ptr, 'number');
-  assert.equal(typeof mesh.normals_ptr, 'number');
-  assert.equal(typeof mesh.indices_ptr, 'number');
-
-  // Counts
-  assert.equal(typeof mesh.vertex_count, 'number');
-  assert.equal(typeof mesh.triangle_count, 'number');
-
-  // Positions/normals lengths should match
-  assert.equal(mesh.positions_len, mesh.normals_len);
-
-  // Bounds
-  const boundsMin = mesh.bounds_min();
-  const boundsMax = mesh.bounds_max();
-  assert.ok(boundsMin instanceof Float32Array);
-  assert.ok(boundsMax instanceof Float32Array);
-  assert.equal(boundsMin.length, 3);
-  assert.equal(boundsMax.length, 3);
-
-  // Max bounds should be >= min bounds
-  for (let i = 0; i < 3; i++) {
-    assert.ok(boundsMax[i] >= boundsMin[i], `Bounds max[${i}] should >= min[${i}]`);
-  }
-
-  mesh.free();
-});
-
-// ===== parseMeshesWithRtc =====
-console.log('\n📋 parseMeshesWithRtc');
-
-test('should return collection with RTC offset', () => {
-  const result = api.parseMeshesWithRtc(columnContent);
-
-  assert.ok(result, 'Result should exist');
-  assert.ok(result.meshes, 'Meshes should exist');
-  assert.ok(result.rtcOffset, 'RTC offset should exist');
-
-  const offset = result.rtcOffset;
-  assert.equal(typeof offset.x, 'number');
-  assert.equal(typeof offset.y, 'number');
-  assert.equal(typeof offset.z, 'number');
-
-  // isSignificant should be a boolean
-  assert.equal(typeof offset.isSignificant(), 'boolean');
-
-  // toWorld should transform coordinates
-  const worldCoords = offset.toWorld(0, 0, 0);
-  assert.ok(worldCoords instanceof Float64Array);
-  assert.equal(worldCoords.length, 3);
-
-  result.free();
-});
-
-// ===== Error handling =====
-console.log('\n📋 Error handling');
-
-test('should handle completely invalid content gracefully', () => {
-  // Parser is graceful - returns empty collection rather than throwing
-  try {
-    const collection = api.parseMeshes('not valid ifc content at all');
-    assert.equal(collection.length, 0, 'Invalid content should produce empty collection');
-    collection.free();
-  } catch {
-    // Throwing is also acceptable
-  }
-});
-
-test('should handle truncated IFC content gracefully', () => {
-  const truncated = columnContent.substring(0, 100);
-
-  // Should either throw or return empty/partial result
-  try {
-    const collection = api.parseMeshes(truncated);
-    assert.equal(typeof collection.length, 'number');
-    collection.free();
-  } catch {
-    // Throwing is also acceptable
-  }
-});
-
-// Summary
-console.log('\n' + '═'.repeat(50));
-console.log(`📊 Results: ${passed} passed, ${failed} failed`);
-console.log('═'.repeat(50));
-
-if (failed > 0) {
-  process.exit(1);
+if (summary.exitCode !== 0) {
+  process.exit(summary.exitCode);
 }

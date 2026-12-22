@@ -26,19 +26,27 @@
 
     [:octicons-arrow-right-24: Server Guide](guide/server.md)
 
--   :material-monitor:{ .lg .middle } __Desktop App__
+-   :material-monitor:{ .lg .middle } __Build for Desktop__
 
     ---
 
-    Native Tauri app for offline use, large files, and multi-threaded performance.
+    Build your own native Tauri app on the packages for offline use, large files, and multi-threaded performance.
 
-    [:octicons-arrow-right-24: Desktop Guide](guide/desktop.md)
+    [:octicons-arrow-right-24: Building for Desktop](guide/desktop.md)
+
+-   :material-puzzle-outline:{ .lg .middle } __Extensions & Flavors__
+
+    ---
+
+    Install sandboxed extensions, bundle them into switchable flavors, or have the AI author one for you.
+
+    [:octicons-arrow-right-24: Extensions](guide/extensions.md) · [:octicons-arrow-right-24: Flavors](guide/flavors.md) · [:octicons-arrow-right-24: Privacy](guide/privacy.md)
 
 </div>
 
 ## What is IFClite?
 
-**IFClite** is an open-source toolkit for working with IFC (Industry Foundation Classes) files. It runs in the browser, on a server, or as a native desktop app.
+**IFClite** is an open-source toolkit for working with IFC (Industry Foundation Classes) files. It runs in the browser or on a server, and the packages let you build your own native desktop app.
 
 **What you can do with it:**
 
@@ -47,11 +55,12 @@
 - **Extract data** like properties, quantities, relationships, and spatial structure
 - **Validate models** against IDS (Information Delivery Specification) rules
 - **Generate 2D drawings** like floor plans, sections, and elevations from 3D models
-- **Collaborate** with BCF support for issues, viewpoints, and comments
-- **Export** to glTF, IFC, or Parquet
+- **Collaborate** with BCF support for topics, viewpoints, and comments
+- **Export** to IFC (STEP and IFCX), glTF/GLB, OBJ, CSV, JSON, JSON-LD, Parquet, Rhino 3DM, USD, CityJSON, and HBJSON/DFJSON
 - **Work with multiple models** at once with federated selection and visibility
+- **Automate from the terminal** with the [ifc-lite CLI](guide/cli.md), including an MCP server for AI assistants
 
-Supports **IFC4 / IFC4X3** (876 entities) and **IFC5 (IFCX)** JSON format. ~260 KB gzipped.
+Supports **IFC2X3, IFC4, and IFC4X3** (STEP) plus **IFC5 (IFCX)** JSON. Open source under MPL-2.0.
 
 ## Choose Your Setup
 
@@ -65,7 +74,7 @@ flowchart TD
     Q2 -->|Yes, Three.js or Babylon.js| Integration[Use @ifc-lite/geometry + your engine]
     Q2 -->|No, start fresh| Q3{Where will it run?}
     Q3 -->|Browser| WebGPU["Use the built-in WebGPU viewer"]
-    Q3 -->|Desktop| Tauri["Use the Tauri desktop app"]
+    Q3 -->|Desktop| Tauri["Build your own Tauri desktop app"]
     Q3 -->|Server for my team| Server["Set up the Rust server"]
 ```
 
@@ -75,7 +84,7 @@ flowchart TD
 | **Three.js** | Adding IFC to an existing Three.js app (WebGL) | [Three.js Tutorial](tutorials/threejs-integration.md) |
 | **Babylon.js** | Adding IFC to an existing Babylon.js app (WebGL) | [Babylon.js Tutorial](tutorials/babylonjs-integration.md) |
 | **Server** | Teams, large files (100 MB+), caching for repeat access | [Server Guide](guide/server.md) |
-| **Desktop (Tauri)** | Offline use, very large files (500 MB+), multi-threading | [Desktop Guide](guide/desktop.md) |
+| **Build for Desktop** | Your own offline native app, very large files (500 MB+), multi-threading | [Building for Desktop](guide/desktop.md) |
 
 ## Quick Examples
 
@@ -83,7 +92,7 @@ flowchart TD
 
     ```bash
     npx create-ifc-lite my-app
-    cd my-app && npm install && npm run parse
+    cd my-app && npm ci && npm run parse ./model.ifc
     ```
 
     Or in your own code:
@@ -92,15 +101,15 @@ flowchart TD
     import { IfcParser } from '@ifc-lite/parser';
 
     const parser = new IfcParser();
-    const result = await parser.parse(buffer);
-    console.log(`Found ${result.entityCount} entities`);
+    const store = await parser.parseColumnar(buffer);
+    console.log(`Found ${store.entityCount} entities`);
     ```
 
 === "3D viewer (WebGPU)"
 
     ```bash
     npx create-ifc-lite my-viewer --template react
-    cd my-viewer && npm install && npm run dev
+    cd my-viewer && npm ci && npm run dev
     ```
 
     Or set it up manually:
@@ -117,9 +126,12 @@ flowchart TD
 
     const parser = new IfcParser();
     const store = await parser.parseColumnar(buffer);
-    const geometryResult = await geometry.process(new Uint8Array(buffer));
+    const meshes = [];
+    for await (const event of geometry.processAdaptive(new Uint8Array(buffer))) {
+      if (event.type === 'batch') meshes.push(...event.meshes);
+    }
 
-    renderer.loadGeometry(geometryResult);
+    renderer.loadGeometry(meshes);
     renderer.fitToView();
     renderer.render();
     ```
@@ -140,21 +152,39 @@ flowchart TD
 
     ```bash
     npx create-ifc-lite my-backend --template server
-    cd my-backend && npm run server:start
+    cd my-backend && npm ci && npm run server:start
     ```
 
     ```typescript
-    import { IfcServerClient } from '@ifc-lite/server-client';
+    import { IfcServerClient, type MeshData as ServerMeshData } from '@ifc-lite/server-client';
 
     const client = new IfcServerClient({ baseUrl: 'https://your-server.com' });
 
     // Caches automatically, skips upload if the file was processed before
     const result = await client.parseParquet(file);
 
+    // Server meshes use snake_case fields; map them to the renderer's MeshData.
+    // Keep `origin`: positions are relative to it (world = origin + position).
+    const toRendererMesh = (m: ServerMeshData) => ({
+      expressId: m.express_id,
+      ifcType: m.ifc_type,
+      positions: m.positions,
+      normals: m.normals,
+      indices: m.indices,
+      color: m.color,
+      origin: m.origin,
+      geometryClass: m.geometry_class,
+      geometryItemId: m.geometry_item_id,
+      materialId: m.material_id,
+      material: { metallic: m.metallic, roughness: m.roughness },
+    });
+
     // Or stream geometry for large files
     for await (const event of client.parseStream(file)) {
       if (event.type === 'batch') {
-        renderer.addMeshes(event.meshes);
+        // Class 2 is an instanced type template, not drawn in the model view
+        const meshes = event.meshes.filter((m) => (m.geometry_class ?? 0) !== 2);
+        renderer.addMeshes(meshes.map(toRendererMesh));
       }
     }
     ```
@@ -174,11 +204,11 @@ You don't need all packages. Here's what to grab for common tasks:
 | Export to glTF / IFC / Parquet | + `@ifc-lite/export` |
 | Connect to a server backend | + `@ifc-lite/server-client` |
 
-> Full list: [TypeScript API Reference](api/typescript.md) (25 packages) · [Rust API Reference](api/rust.md) (4 crates)
+> More: [TypeScript API Reference](api/typescript.md) · [Rust API Reference](api/rust.md) · [CLI Toolkit](guide/cli.md)
 
 ## Browser Support
 
-Chrome 113+ · Edge 113+ · Firefox 127+ · Safari 18+ (all with WebGPU)
+The built-in WebGPU renderer needs a browser with WebGPU: Chrome 113+, Edge 113+, Firefox 141+ (Windows; other platforms in later releases), Safari 26+.
 
 Three.js and Babylon.js integrations work with WebGL and don't require WebGPU. See [Browser Requirements](guide/browser-requirements.md) for details.
 
@@ -202,9 +232,9 @@ Three.js and Babylon.js integrations work with WebGL and don't require WebGPU. S
 
     Set up server-based processing
 
--   [:material-monitor: __Desktop App__](guide/desktop.md)
+-   [:material-monitor: __Building for Desktop__](guide/desktop.md)
 
-    Native app for large files
+    Build your own native app for large files
 
 -   [:material-school: __Build a Viewer__](tutorials/building-viewer.md)
 

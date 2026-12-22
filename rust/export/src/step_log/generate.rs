@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The generation phase (`step-property-set-generators.ts`,
+//! `step-property-sets.ts`): the regenerated property and quantity sets, and
+//! the type-object lines whose `HasPropertySets` is repointed at them.
+//!
+//! GlobalIds of the generated roots are the one place the two writers differ
+//! by design: the TypeScript side draws them from a random source unless the
+//! caller seeds one, and a native host has no such source to share. They are
+//! minted here from the host and the new record's id with
+//! [`crate::deterministic_global_id`], so a re-export is byte-reproducible.
+//! A set or relation that wholly replaces one from the file keeps that
+//! record's GlobalId in both writers instead (#12616).
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+
+use ifc_lite_core::slot;
+
+use crate::deterministic_global_id;
+use crate::step_text::quoted;
+
+use super::base::{qty, PSet, QSet};
+use super::collect::Collected;
+use super::cow::{next_occurrence, ReuseByName, SourceSets};
+use super::enumerated::enumerated_tokens;
+use super::jsval::{to_step_real, JsVal};
+use super::ledger::Kind;
+use super::live_members::current_set_name;
+use super::nominal::serialize_nominal_value_with_override;
+use super::pass::Pass;
+use super::units::{find_length_unit_reference, normalize_map_unit_name};
+use super::values::Unwritable;
+
+/// A generated record: its id (for the converter) and its line.
+type Line = (u32, String);
+
+fn append_reference(refs: &mut String, id: u32) {
+    if !refs.is_empty() {
+        refs.push(',');
+    }
+    write!(refs, "#{id}").expect("writing to a String cannot fail");
+}
+
+#[inline(never)]
+fn defines_by_properties(rel: u32, guid: &str, owner: &str, host: u32, set: u32) -> Line {
+    (rel, format!("#{rel}=IFCRELDEFINESBYPROPERTIES('{guid}',{owner},$,$,(#{host}),#{set});"))
+}
+
+#[inline(never)]
+fn set_record(id: u32, guid: &str, owner: &str, name: &str, refs: &str, quantity: bool) -> Line {
+    let (class, separator) = if quantity {
+        ("IFCELEMENTQUANTITY", "$,$,")
+    } else {
+        ("IFCPROPERTYSET", "$,")
+    };
+    (id, format!("#{id}={class}('{guid}',{owner},{},{separator}({refs}));", quoted(name)))
+}
+
+/// The generated property-set lines, and the ids of the sets written for a
+/// type object's own names.
+type PsetLines = (Vec<Line>, Vec<(String, u32)>);
+
+/// `HAS_PROPERTY_SETS_SLOT`.
+const HAS_PROPERTY_SETS_SLOT: usize = slot::IfcTypeObject::HAS_PROPERTY_SETS.index();
+
+fn pset_token(ids: &[u32]) -> String {
+    if ids.is_empty() {
+        "$".to_string()
+    } else {
+        format!("({})", ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(","))
+    }
+}
+
+fn quantity_entity(ty: u8) -> &'static str {
+    match ty {
+        qty::LENGTH => "IFCQUANTITYLENGTH",
+        qty::AREA => "IFCQUANTITYAREA",
+        qty::VOLUME => "IFCQUANTITYVOLUME",
+        qty::WEIGHT => "IFCQUANTITYWEIGHT",
+        qty::TIME => "IFCQUANTITYTIME",
+        qty::NUMBER => "IFCQUANTITYNUMBER",
+        _ => "IFCQUANTITYCOUNT",
+    }
+}
+
+/// A GlobalId for a record this export generates for `host`.
+fn global_id(pass: &Pass<'_, '_>, host: u32, id: u32) -> String {
+    let host_guid = source_global_id(pass, host).unwrap_or_else(|| format!("#{host}"));
+    deterministic_global_id(&format!("ifc-lite/step-log/{host_guid}/{id}"))
+}
+
+/// `keptSourceGlobalIds`: the well-formed GlobalId of the first source record of `ids`
+/// this export withholds and no earlier copy kept, so a set that wholly
+/// replaces one from the file keeps its identity and none is written twice;
+/// the element edited first keeps it (#12616).
+#[inline(never)] // The set and relationship share the same candidate scan.
+fn kept_global_id(pass: &Pass<'_, '_>, claimed: &mut HashSet<u32>, ids: &[u32]) -> Option<String> {
+    if pass.fresh_set_global_ids {
+        return None;
+    }
+    // A malformed GlobalId gives way to the next candidate.
+    for &id in ids {
+        if !pass.skip.contains(&id) || claimed.contains(&id) {
+            continue;
+        }
+        if let Some(guid) = source_global_id(pass, id) {
+            if ifc_lite_core::guid::is_global_id_shaped(&guid) {
+                claimed.insert(id);
+                return Some(guid);
+            }
+        }
+    }
+    None
+}
+
+/// Which record of a regenerated set [`set_global_id`] names.
+#[derive(Clone, Copy)]
+enum Part {
+    Set,
+    Rel,
+}
+
+/// The GlobalId of regenerated record `id`, the set or its relation: kept from
+/// the source set it replaces when it can, new otherwise. An element this
+/// session created, such as a copied wall, is a new object, so it keeps none (#9296).
+fn set_global_id(
+    pass: &Pass<'_, '_>,
+    claimed: &mut HashSet<u32>,
+    replaces: Option<(u32, &[u32])>,
+    part: Part,
+    host: u32,
+    id: u32,
+) -> String {
+    let replaces = replaces.filter(|_| !pass.is_overlay_created(host));
+    let set = replaces.map(|(set, _)| set);
+    let rels = replaces.map(|(_, rels)| rels).unwrap_or(&[]);
+    let candidates = match part {
+        Part::Set => set.as_slice(),
+        Part::Rel => rels,
+    };
+    kept_global_id(pass, claimed, candidates).unwrap_or_else(|| global_id(pass, host, id))
+}
+
+/// The first attribute of source record `id`, as text.
+fn source_global_id(pass: &Pass<'_, '_>, id: u32) -> Option<String> {
+    let (_, attrs) = pass.src.entity(id)?;
+    match attrs.into_iter().next()? {
+        JsVal::Str(guid) => Some(guid),
+        _ => None,
+    }
+}
+
+/// `findUnitId`.
+fn unit_token(pass: &Pass<'_, '_>, unit: Option<&str>) -> String {
+    let Some(unit) = unit.filter(|u| !u.is_empty()) else { return "$".to_string() };
+    let preferred = normalize_map_unit_name(unit);
+    find_length_unit_reference(&preferred, pass)
+        .map_or_else(|| "$".to_string(), |id| format!("#{id}"))
+}
+
+/// `generatePropertySetEntities`: the lines, and the ids of the sets written
+/// for a type object's own (`HasPropertySets`) names.
+fn pset_lines(
+    pass: &mut Pass<'_, '_>,
+    host: u32,
+    psets: &[PSet],
+    type_owned: &[String],
+    reuse: &ReuseByName,
+    claimed: &mut HashSet<u32>,
+) -> Result<PsetLines, Unwritable> {
+    let mut lines = Vec::new();
+    let mut owned_ids: Vec<(String, u32)> = Vec::new();
+    let owner = pass.owner_history_token(host);
+    for pset in psets {
+        if pset.properties.is_empty() {
+            continue;
+        }
+        let mut refs = String::new();
+        let source = reuse.get(&pset.name);
+        let mut occurrences = HashMap::new();
+        for prop in &pset.properties {
+            // An unedited property keeps its source atom, and with it its IFC
+            // class, when that atom is written (#5794).
+            let reused = next_occurrence(source.map(|entry| &entry.members.atoms), &mut occurrences, &prop.name);
+            if let Some(atom) = reused.filter(|&a| pass.will_be_emitted(a) && !pass.skip.contains(&a)) {
+                append_reference(&mut refs, atom);
+                continue;
+            }
+            // An edited enumerated value stays one when the new value is one of its enumeration's; else single.
+            let enum_source = source.and_then(|entry| entry.members.enums.get(&prop.name));
+            if let Some((reference, tokens)) = enumerated_tokens(pass, enum_source, prop) {
+                let id = pass.allocate()?;
+                lines.push((
+                    id,
+                    format!("#{id}=IFCPROPERTYENUMERATEDVALUE({},$,({}),#{reference});", quoted(&prop.name), tokens.join(",")),
+                ));
+                append_reference(&mut refs, id);
+                continue;
+            }
+            let id = pass.allocate()?;
+            let explicit_dt = enum_source.and_then(|s| s.declared_data_type.as_ref()).map_or_else(|| pass.overlay.prop_data_type(host, &pset.name, &prop.name), Option::as_deref);
+            let value = serialize_nominal_value_with_override(&prop.value, prop.ty, prop.data_type.as_deref(), explicit_dt);
+            // A unit the edit did not name stays the source member's own
+            // `Unit` reference; `unit_token` resolves length units only. The
+            // collector only records such members, whatever symbol the overlay carries.
+            // An edited name has no reusable members, so it shares `occurrences` with them.
+            let source_unit = next_occurrence(source.map(|entry| &entry.members.units), &mut occurrences, &prop.name)
+                .flatten()
+                .filter(|&u| pass.will_be_emitted(u) && !pass.skip.contains(&u));
+            let unit = match source_unit {
+                Some(u) => format!("#{u}"),
+                None => unit_token(pass, prop.unit.as_deref()),
+            };
+            // A list value is an `IfcPropertyListValue`; `()` is `$` (#5794).
+            let (entity, value) = match value.as_str() {
+                "()" => ("IFCPROPERTYLISTVALUE", "$".to_string()),
+                v if v.starts_with('(') => ("IFCPROPERTYLISTVALUE", value),
+                _ => ("IFCPROPERTYSINGLEVALUE", value),
+            };
+            lines.push((id, format!("#{id}={entity}({},$,{value},{unit});", quoted(&prop.name))));
+            append_reference(&mut refs, id);
+        }
+        let set_id = pass.allocate()?;
+        let kept = source.map(|source| (source.set, source.rels.as_slice()));
+        let guid = set_global_id(pass, claimed, kept, Part::Set, host, set_id);
+        lines.push(set_record(set_id, &guid, &owner, &pset.name, &refs, false));
+        if type_owned.contains(&pset.name) {
+            match owned_ids.iter_mut().find(|(n, _)| *n == pset.name) {
+                Some(entry) => entry.1 = set_id,
+                None => owned_ids.push((pset.name.clone(), set_id)),
+            }
+        } else {
+            let rel_id = pass.allocate()?;
+            let guid = set_global_id(pass, claimed, kept, Part::Rel, host, rel_id);
+            lines.push(defines_by_properties(rel_id, &guid, &owner, host, set_id));
+        }
+    }
+    Ok((lines, owned_ids))
+}
+
+/// `generateQuantitySetEntities`. Written in the SOURCE schema's layout
+/// (`Formula` only where the source schema declares it); the writer converts
+/// them to the target with every other record (#7378, #7682).
+fn qset_lines(
+    pass: &mut Pass<'_, '_>,
+    host: u32,
+    qsets: &[QSet],
+    replaces: &SourceSets<()>,
+    claimed: &mut HashSet<u32>,
+) -> Result<Vec<Line>, Unwritable> {
+    let mut lines = Vec::new();
+    let owner = pass.owner_history_token(host);
+    for qset in qsets {
+        if qset.quantities.is_empty() {
+            continue;
+        }
+        let mut refs = String::new();
+        for q in &qset.quantities {
+            let id = pass.allocate()?;
+            let entity = quantity_entity(q.ty);
+            // Formula was added in IFC4; the canonical schema registry also
+            // drives the TypeScript writer (#7378).
+            let formula = if ifc_lite_core::attribute_names_for_schema(pass.schema, entity)
+                .unwrap_or_else(|| ifc_lite_core::IfcType::from_str(entity).attribute_names())
+                .contains(&"Formula")
+            {
+                ",$"
+            } else {
+                ""
+            };
+            lines.push((id, format!("#{id}={entity}({},$,$,{}{formula});", quoted(&q.name), to_step_real(q.value)?)));
+            append_reference(&mut refs, id);
+        }
+        let set_id = pass.allocate()?;
+        let source = replaces.get(&qset.name);
+        let kept = source.map(|source| (source.set, source.rels.as_slice()));
+        let guid = set_global_id(pass, claimed, kept, Part::Set, host, set_id);
+        lines.push(set_record(set_id, &guid, &owner, &qset.name, &refs, true));
+        let rel_id = pass.allocate()?;
+        let guid = set_global_id(pass, claimed, kept, Part::Rel, host, rel_id);
+        lines.push(defines_by_properties(rel_id, &guid, &owner, host, set_id));
+    }
+    Ok(lines)
+}
+
+/// `resolveTypeOwnedPsetIds`.
+fn resolve_owned(pass: &Pass<'_, '_>, original: &[u32], affected: &[String], replacements: &[(String, u32)]) -> Vec<u32> {
+    let mut resolved = Vec::new();
+    let mut used: HashSet<&str> = HashSet::new();
+    for &set in original {
+        let name = current_set_name(pass, set).filter(|n| !n.is_empty());
+        if let Some(name) = name.filter(|n| affected.contains(n)) {
+            if let Some((n, id)) = replacements.iter().find(|(n, _)| *n == name) {
+                resolved.push(*id);
+                used.insert(n.as_str());
+            }
+            continue;
+        }
+        resolved.push(set);
+    }
+    for (name, id) in replacements {
+        if !used.contains(name.as_str()) {
+            resolved.push(*id);
+        }
+    }
+    resolved
+}
+
+pub(crate) fn generate(pass: &mut Pass<'_, '_>, collected: Collected) -> Result<(), Unwritable> {
+    let mut owned_by_host: Vec<(u32, Vec<(String, u32)>)> = Vec::new();
+    // Source sets and relations whose GlobalId a copy has already kept (#12616).
+    let mut claimed: HashSet<u32> = HashSet::new();
+    for (host, psets, reuse) in &collected.new_psets {
+        if !pass.will_be_emitted(*host) {
+            continue;
+        }
+        let owned_names =
+            pass.type_owned_names.iter().find(|(e, _)| e == host).map(|(_, n)| n.clone()).unwrap_or_default();
+        let (lines, owned) = pset_lines(pass, *host, psets, &owned_names, reuse, &mut claimed)?;
+        if !lines.is_empty() {
+            pass.ledger.record_emitted(*host, Kind::PropertySet);
+        }
+        pass.new_entity_count += lines.len();
+        pass.generated.extend(lines);
+        owned_by_host.push((*host, owned));
+    }
+
+    for (host, names) in pass.type_owned_names.clone() {
+        if !pass.will_be_emitted(host) {
+            continue;
+        }
+        let replacements = owned_by_host.iter().rev().find(|(h, _)| *h == host).map(|(_, r)| r.clone()).unwrap_or_default();
+        let original = pass.type_owned_ids.get(&host).cloned().unwrap_or_default();
+        let resolved = resolve_owned(pass, &original, &names, &replacements);
+        let emitted: Vec<u32> = resolved.iter().copied().filter(|&id| !pass.is_omitted(id)).collect();
+        if pass.is_overlay_created(host) {
+            let value = if emitted.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::Array(emitted.iter().map(|id| serde_json::Value::String(format!("#{id}"))).collect())
+            };
+            match pass.overlay_type_owned.iter_mut().find(|(e, _)| *e == host) {
+                Some(entry) => entry.1 = value,
+                None => pass.overlay_type_owned.push((host, value)),
+            }
+            continue;
+        }
+        let Some(source_line) = pass.src.line(host).map(|l| l.into_owned()) else {
+            pass.warnings.push(format!(
+                "Type object #{host}: no source bytes were available to rewrite, so its property-set change was not applied and no line was written for it."
+            ));
+            continue;
+        };
+        let (mutated, delivery) = pass.mutate_line(host, &source_line)?;
+        let pre_narrow = super::lines::replace_argument(&mutated, HAS_PROPERTY_SETS_SLOT, &pset_token(&resolved));
+        let (line, repointed, changed) = match pre_narrow {
+            Some(unfiltered) => {
+                let changed = unfiltered != source_line;
+                let line = if emitted.len() == resolved.len() { unfiltered }
+                    else { super::lines::replace_argument(&mutated, HAS_PROPERTY_SETS_SLOT, &pset_token(&emitted)).unwrap_or(mutated) };
+                (line, true, changed)
+            }
+            None => { let changed = mutated != source_line; (mutated, false, changed) }
+        };
+        if !repointed {
+            pass.warnings.push(format!(
+                "Type object #{host}: its source line does not parse as a STEP record with a HasPropertySets slot (slot {HAS_PROPERTY_SETS_SLOT}), so its property-set change was not applied. The line was kept as it stands, carrying the session's other edits, rather than dropped — but any replacement property set this export generated for it is unreferenced. Repair the record in the source file and export again."
+            ));
+        }
+        pass.rewritten_lines.push((host, line));
+        if changed {
+            if repointed {
+                pass.ledger.record_emitted(host, Kind::PropertySet);
+            }
+            pass.ledger.record_line(host, &delivery);
+            pass.nominees.nominate_delivered(&mut pass.ledger, host, &delivery);
+        }
+    }
+
+    for (host, qsets, replaces) in &collected.new_qsets {
+        if !pass.will_be_emitted(*host) {
+            continue;
+        }
+        let lines = qset_lines(pass, *host, qsets, replaces, &mut claimed)?;
+        if !lines.is_empty() {
+            pass.ledger.record_emitted(*host, Kind::QuantitySet);
+        }
+        pass.new_entity_count += lines.len();
+        pass.generated.extend(lines);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "generate_tests.rs"]
+mod tests;

@@ -21,44 +21,45 @@
  *      Matches the convention emitted by `addWallToStore` /
  *      `IfcCreator.addIfcWall`: placement origin = wall Start,
  *      RefDirection = wall axis, profile XDim = wall length. Used for
- *      walls authored by the Add Element tool or anything else that
+ *      walls authored in the Model workspace or anything else that
  *      mirrors that shape.
  *
  * Walls that match neither shape are skipped with a recorded reason —
  * `WallExtractionResult.skipped[]` carries `{ wallId, reason }` so
- * callers (and the viewer's Auto Spaces UI) can surface why a wall
+ * callers (and the viewer's Room tool) can surface why a wall
  * didn't contribute to the planar graph.
  */
 
 import {
   EntityExtractor,
-  extractLengthUnitScale,
+  extractMaterialsOnDemand,
   type IfcDataStore,
-  type IfcAttributeValue,
 } from '@ifc-lite/parser';
-import type { Segment, Vec2 } from './auto-space-detect.js';
+import type { Segment } from './auto-space-detect.js';
+import { safeLengthUnitScale } from './length-unit-scale.js';
+import {
+  storeyPlacementChain,
+  type OverlayWallReader,
+} from './placement-frame.js';
+import {
+  buildRelatingChildrenIndex,
+  createOverlayLookup,
+  effectiveMemberType,
+  type OverlayLookup,
+} from './spatial-children.js';
+import {
+  computeWallBodyThickness,
+  extractWallAxisFromSource,
+  gatherExtrudedFootprint,
+  type WallExtractLogger,
+  type WallSkipReason,
+} from './extract-walls-footprint.js';
+import { resolveEntityTypeName } from './extract-walls-representations.js';
 
-/**
- * Optional overlay reader. If supplied, overlay walls (entities
- * created via `editor.addEntity('IfcWall', ...)` since the model was
- * parsed) are included alongside the source walls.
- */
-export interface OverlayWallReader {
-  /** Iterate every overlay-created entity. */
-  getNewEntities(): Iterable<{ expressId: number; type: string; attributes: IfcAttributeValue[] }>;
-  /** Resolve a positional attribute (with mutations applied). */
-  getAttribute?(expressId: number, index: number): IfcAttributeValue | undefined;
-}
-
-export type WallSkipReason =
-  | 'no-source-bytes'
-  | 'wall-not-parsed'
-  | 'no-placement'
-  | 'no-representation'
-  | 'placement-not-resolvable'
-  | 'no-axis-or-rect-profile'
-  | 'zero-length-axis'
-  | 'sloped-axis';
+export type { OverlayWallReader };
+export { gatherExtrudedFootprint, resolveEntityTypeName };
+// Moved to `space-footprints.ts` (rings, #6232 A4b); kept here for its callers.
+export { existingSpaceFootprintsByStorey } from './space-footprints.js';
 
 export interface WallSkip {
   wallId: number;
@@ -69,6 +70,13 @@ export interface WallExtractionResult {
   segments: Segment[];
   /** Wall expressIds that contributed an axis segment. */
   contributingWallIds: number[];
+  /**
+   * Per-segment wall thickness in metres (parallel to `segments` /
+   * `contributingWallIds`), from the wall's material layer set; `undefined`
+   * when the wall carries no resolvable layer thickness. Used to inset the
+   * centreline footprint to a net (inner-face) area.
+   */
+  wallThicknesses: (number | undefined)[];
   /** Walls dropped by the extractor, with the reason. */
   skipped: WallSkip[];
   /** Best-effort total wall count visible on the storey (existing + overlay). */
@@ -85,7 +93,7 @@ export interface ExtractWallSegmentsOptions {
   /**
    * When true, the extractor emits `console.debug` messages for the
    * containment scan + per-wall extraction step. Useful for diagnosing
-   * "no enclosed regions detected" in the Auto Spaces flow.
+   * "no enclosed regions detected" in the Room tool's Auto.
    */
   debug?: boolean;
   /**
@@ -115,8 +123,6 @@ const DEFAULT_DIVIDER_TYPES = new Set([
   'ifcrailing',
 ]);
 
-const AXIS_EPS = 1e-6;
-
 export function extractWallSegmentsForStorey(
   store: IfcDataStore,
   storeyExpressId: number,
@@ -125,6 +131,7 @@ export function extractWallSegmentsForStorey(
 ): WallExtractionResult {
   const segments: Segment[] = [];
   const contributing: number[] = [];
+  const wallThicknesses: (number | undefined)[] = [];
   const skipped: WallSkip[] = [];
   const debug = !!options.debug;
   const log = debug ? (...args: unknown[]) => console.debug('[extract-walls]', ...args) : () => {};
@@ -133,20 +140,23 @@ export function extractWallSegmentsForStorey(
   // detector are always in METRES — without this a millimetre model
   // would produce coords like (31614, 23345) and the panel's
   // metre-based snap tolerance would be effectively zero.
-  let lengthUnitScale = 1.0;
-  if (store.source) {
-    try {
-      lengthUnitScale = extractLengthUnitScale(store.source, store.entityIndex);
-      if (!Number.isFinite(lengthUnitScale) || lengthUnitScale <= 0) lengthUnitScale = 1.0;
-    } catch {
-      lengthUnitScale = 1.0;
-    }
-  }
+  // Deliberately NOT claiming the case is covered: extractLengthUnitScale
+  // returns 1.0 in band rather than throwing, so a missing IFCPROJECT or
+  // UnitsInContext, or a malformed unit declaration, never reaches
+  // `safeLengthUnitScale`'s catch — it sees only a THROWN failure or a
+  // non-finite/non-positive return. Those paths are no longer silent
+  // (#2104: `warnUnknownUnit` in parser/src/unit-extractor.ts warns once
+  // per model). Still NOT supported: telling "unknown" from "genuinely
+  // metres" here — both arrive as 1.0, and a warning is not branchable.
+  // That needs null from a function with 7+ callers; not done, anywhere.
+  const lengthUnitScale = store.source
+    ? safeLengthUnitScale(store.source, store.entityIndex, 'extractWallSegmentsForStorey') ?? 1.0
+    : 1.0;
   log(`length unit scale = ${lengthUnitScale} (raw → metres)`);
 
   if (!store.source) {
     log('no source bytes on data store — extraction cannot run');
-    return { segments, contributingWallIds: contributing, skipped, considered: 0, lengthUnitScale };
+    return { segments, contributingWallIds: contributing, wallThicknesses, skipped, considered: 0, lengthUnitScale };
   }
 
   const dividerTypes = new Set(DEFAULT_DIVIDER_TYPES);
@@ -155,14 +165,26 @@ export function extractWallSegmentsForStorey(
   }
 
   const extractor = new EntityExtractor(store.source);
-  const dividerIds = collectDividerIdsOnStorey(store, extractor, storeyExpressId, dividerTypes, log);
+  const lookup = createOverlayLookup(overlay);
+  const dividerIds = collectDividerIdsOnStorey(store, extractor, lookup, storeyExpressId, dividerTypes, log);
   log(`storey #${storeyExpressId}: ${dividerIds.length} contained divider element(s)`);
 
+  // Segments are emitted in the STOREY frame, so composition of each
+  // element's PlacementRelTo chain stops as soon as it reaches the storey's
+  // own placement chain. See `frameInStoreyFrame`.
+  const storeyChain = storeyPlacementChain(store, extractor, overlay, storeyExpressId);
+
   for (const id of dividerIds) {
-    const result = extractWallAxisFromSource(store, extractor, id, log);
+    // Created dividers have no source bytes; the overlay loop below reads them.
+    if (lookup.createdType(id) !== undefined) continue;
+    const result = extractWallAxisFromSource(store, extractor, overlay, id, storeyChain, log);
     if (result.segment) {
       segments.push(scaleSegment(result.segment, lengthUnitScale));
       contributing.push(id);
+      wallThicknesses.push(
+        computeWallBodyThickness(store, extractor, overlay, id, result.segment, storeyChain, lengthUnitScale)
+          ?? wallThicknessFromMaterial(store, id),
+      );
     } else {
       skipped.push({ wallId: id, reason: result.reason ?? 'no-axis-or-rect-profile' });
     }
@@ -170,15 +192,25 @@ export function extractWallSegmentsForStorey(
 
   let overlayCount = 0;
   if (overlay) {
-    for (const ent of overlay.getNewEntities()) {
-      if (!dividerTypes.has(ent.type.toLowerCase())) continue;
+    // Only the created dividers the spatial walk found on THIS storey: it
+    // indexes overlay-created IfcRelContainedInSpatialStructure too, and every
+    // authoring path writes one. Taking all of getNewEntities() made a wall
+    // authored on one storey a room boundary on every storey (#5642).
+    const onStorey = new Set(dividerIds);
+    for (const ent of overlay.readNewEntities?.() ?? overlay.getNewEntities()) {
+      if (!onStorey.has(ent.expressId)) continue;
+      // Effective class: a created wall retyped away is not a divider (#5249).
+      if (!dividerTypes.has((lookup.retypeOf(ent.expressId) ?? ent.type).toLowerCase())) continue;
       overlayCount++;
-      const result = extractWallAxisFromOverlay(store, extractor, overlay, ent, log);
+      const result = extractWallAxisFromSource(store, extractor, overlay, ent.expressId, storeyChain, log);
       if (result.segment) {
-        // Overlay walls are authored via addWallToStore which emits
-        // metre coords — don't double-scale.
-        segments.push(result.segment);
+        // Overlay walls are authored via addWallToStore, which writes the
+        // file's native length unit like the source (#6232): scale them too.
+        segments.push(scaleSegment(result.segment, lengthUnitScale));
         contributing.push(ent.expressId);
+        wallThicknesses.push(
+          computeWallBodyThickness(store, extractor, overlay, ent.expressId, result.segment, storeyChain, lengthUnitScale),
+        );
       } else {
         skipped.push({ wallId: ent.expressId, reason: result.reason ?? 'no-axis-or-rect-profile' });
       }
@@ -201,10 +233,26 @@ export function extractWallSegmentsForStorey(
   return {
     segments,
     contributingWallIds: contributing,
+    wallThicknesses,
     skipped,
-    considered: dividerIds.length + overlayCount,
+    // dividerIds already holds the created dividers on this storey (#5642).
+    considered: dividerIds.length,
     lengthUnitScale,
   };
+}
+
+/**
+ * Total thickness (metres) of a wall's material layer set, or `undefined` when
+ * the wall has no resolvable layers. The material resolver already scales layer
+ * thicknesses to metres, so no further unit conversion is applied.
+ */
+function wallThicknessFromMaterial(store: IfcDataStore, wallId: number): number | undefined {
+  const info = extractMaterialsOnDemand(store, wallId);
+  const layers = info?.layers;
+  if (!layers || layers.length === 0) return undefined;
+  let total = 0;
+  for (const layer of layers) total += layer.thickness ?? 0;
+  return total > 0 ? total : undefined;
 }
 
 function scaleSegment(seg: Segment, scale: number): Segment {
@@ -219,14 +267,13 @@ function isDividerType(type: string, dividerTypes: Set<string>): boolean {
   return dividerTypes.has(type.toLowerCase());
 }
 
-type Logger = (...args: unknown[]) => void;
-
 function collectDividerIdsOnStorey(
   store: IfcDataStore,
   extractor: EntityExtractor,
+  lookup: OverlayLookup,
   storeyId: number,
   dividerTypes: Set<string>,
-  log: Logger,
+  log: WallExtractLogger,
 ): number[] {
   const ids: number[] = [];
   const seen = new Set<number>();
@@ -238,15 +285,15 @@ function collectDividerIdsOnStorey(
   // entity in the file looking for one with the right relating id —
   // O(R·N) total in the number of rels and parents visited.
   const aggregateChildren = buildRelatingChildrenIndex(
-    store, extractor, 'IFCRELAGGREGATES', 4, 5,
+    store, extractor, lookup, 'IFCRELAGGREGATES', 4, 5,
   );
   const containmentChildren = buildRelatingChildrenIndex(
-    store, extractor, 'IFCRELCONTAINEDINSPATIALSTRUCTURE', 5, 4,
+    store, extractor, lookup, 'IFCRELCONTAINEDINSPATIALSTRUCTURE', 5, 4,
   );
 
   const visitMember = (memberId: number) => {
     if (seen.has(memberId)) return;
-    const memberType = store.entities.getTypeName(memberId);
+    const memberType = effectiveMemberType(store, lookup, memberId);
     if (memberType && isDividerType(memberType, dividerTypes)) {
       seen.add(memberId);
       ids.push(memberId);
@@ -285,360 +332,4 @@ function collectDividerIdsOnStorey(
 
   log(`collected ${ids.length} divider candidate(s) — types: ${[...dividerTypes].join(', ')}`);
   return ids;
-}
-
-/**
- * Index every relationship of `relType` by its "relating" attribute, so a
- * lookup of "what's anchored to id X" becomes O(1) instead of an O(R)
- * scan of every relationship.
- */
-function buildRelatingChildrenIndex(
-  store: IfcDataStore,
-  extractor: EntityExtractor,
-  relType: string,
-  relatingIdx: number,
-  relatedIdx: number,
-): Map<number, number[]> {
-  const out = new Map<number, number[]>();
-  const relIds = store.entityIndex.byType.get(relType);
-  if (!relIds) return out;
-  for (const relId of relIds) {
-    const ref = store.entityIndex.byId.get(relId);
-    if (!ref) continue;
-    const rel = extractor.extractEntity(ref);
-    if (!rel) continue;
-    const relating = rel.attributes[relatingIdx];
-    if (typeof relating !== 'number') continue;
-    const related = rel.attributes[relatedIdx];
-    if (!Array.isArray(related)) continue;
-    let bucket = out.get(relating);
-    if (!bucket) {
-      bucket = [];
-      out.set(relating, bucket);
-    }
-    for (const child of related) {
-      if (typeof child === 'number') bucket.push(child);
-    }
-  }
-  return out;
-}
-
-interface ExtractAttempt {
-  segment: Segment | null;
-  reason?: WallSkipReason;
-}
-
-function extractWallAxisFromSource(
-  store: IfcDataStore,
-  extractor: EntityExtractor,
-  wallId: number,
-  log: Logger,
-): ExtractAttempt {
-  const ref = store.entityIndex.byId.get(wallId);
-  if (!ref) {
-    log(`wall #${wallId}: missing entity ref`);
-    return { segment: null, reason: 'no-source-bytes' };
-  }
-  const wall = extractor.extractEntity(ref);
-  if (!wall) {
-    log(`wall #${wallId}: extractor returned null`);
-    return { segment: null, reason: 'wall-not-parsed' };
-  }
-  const placementId = numericAttr(wall.attributes[5]);
-  const representationId = numericAttr(wall.attributes[6]);
-  if (placementId === null) return { segment: null, reason: 'no-placement' };
-  if (representationId === null) return { segment: null, reason: 'no-representation' };
-  return computeWallSegment(store, extractor, placementId, representationId, undefined, wallId, log);
-}
-
-function extractWallAxisFromOverlay(
-  store: IfcDataStore,
-  extractor: EntityExtractor,
-  overlay: OverlayWallReader,
-  wall: { expressId: number; attributes: IfcAttributeValue[] },
-  log: Logger,
-): ExtractAttempt {
-  const placementId = numericAttr(wall.attributes[5]);
-  const representationId = numericAttr(wall.attributes[6]);
-  if (placementId === null) return { segment: null, reason: 'no-placement' };
-  if (representationId === null) return { segment: null, reason: 'no-representation' };
-  return computeWallSegment(store, extractor, placementId, representationId, overlay, wall.expressId, log);
-}
-
-interface PlacementFrame {
-  /** Placement origin in storey-local 2D (X, Y). */
-  origin: Vec2;
-  /** Local X axis (RefDirection) projected onto the ground plane. */
-  axisX: Vec2;
-}
-
-function computeWallSegment(
-  store: IfcDataStore,
-  extractor: EntityExtractor,
-  placementId: number,
-  representationId: number,
-  overlay: OverlayWallReader | undefined,
-  wallId: number,
-  log: Logger,
-): ExtractAttempt {
-  const frame = readPlacementFrame(store, extractor, overlay, placementId);
-  if (!frame) {
-    log(`wall #${wallId}: placement chain not resolvable (placement=#${placementId})`);
-    return { segment: null, reason: 'placement-not-resolvable' };
-  }
-
-  // Strategy 1 — Axis representation (start, end of polyline). Walks
-  // the wall's `Axis` representation and reads its first item if it's
-  // a 2-vertex IfcPolyline. This matches the standard authoring-tool
-  // convention so most imported IFC files succeed here.
-  const axisEndpoints = readAxisRepresentationEndpoints(store, extractor, overlay, representationId);
-  if (axisEndpoints) {
-    const start = applyFrame(frame, axisEndpoints[0]);
-    const end = applyFrame(frame, axisEndpoints[1]);
-    return finaliseSegment(start, end, wallId, log, 'axis-rep');
-  }
-
-  // Strategy 2 — addWallToStore convention. Origin = Start, length =
-  // IfcRectangleProfileDef.XDim, end = origin + axisX * length.
-  const length = readWallLength(store, extractor, overlay, representationId);
-  if (length !== null && length > AXIS_EPS) {
-    const start: Vec2 = frame.origin;
-    const end: Vec2 = [
-      frame.origin[0] + frame.axisX[0] * length,
-      frame.origin[1] + frame.axisX[1] * length,
-    ];
-    return finaliseSegment(start, end, wallId, log, 'rect-profile');
-  }
-
-  log(`wall #${wallId}: no Axis representation and no IfcRectangleProfileDef body — skipping`);
-  return { segment: null, reason: 'no-axis-or-rect-profile' };
-}
-
-function finaliseSegment(start: Vec2, end: Vec2, wallId: number, log: Logger, source: string): ExtractAttempt {
-  const dx = end[0] - start[0];
-  const dy = end[1] - start[1];
-  const len = Math.hypot(dx, dy);
-  if (len < AXIS_EPS) {
-    log(`wall #${wallId}: degenerate axis length=${len.toExponential(2)} (source=${source})`);
-    return { segment: null, reason: 'zero-length-axis' };
-  }
-  log(`wall #${wallId}: axis (${start[0].toFixed(3)},${start[1].toFixed(3)})→(${end[0].toFixed(3)},${end[1].toFixed(3)}) len=${len.toFixed(3)} source=${source}`);
-  return { segment: { a: start, b: end } };
-}
-
-/**
- * Walk IfcLocalPlacement → IfcAxis2Placement3D → CartesianPoint and
- * read the ground-plane origin + RefDirection. Returns null when any
- * link is missing.
- */
-function readPlacementFrame(
-  store: IfcDataStore,
-  extractor: EntityExtractor,
-  overlay: OverlayWallReader | undefined,
-  placementId: number,
-): PlacementFrame | null {
-  const placement = readEntity(store, extractor, overlay, placementId);
-  if (!placement) return null;
-  const axisPlacementId = numericAttr(placement.attributes[1]);
-  if (axisPlacementId === null) return null;
-  const axisPlacement = readEntity(store, extractor, overlay, axisPlacementId);
-  if (!axisPlacement) return null;
-  const locationId = numericAttr(axisPlacement.attributes[0]);
-  const refDirId = numericAttr(axisPlacement.attributes[2]);
-  if (locationId === null) return null;
-  const locationEnt = readEntity(store, extractor, overlay, locationId);
-  if (!locationEnt) return null;
-  const origin = readVec3(locationEnt.attributes[0]);
-  if (!origin) return null;
-
-  let axisX: Vec2 = [1, 0];
-  if (refDirId !== null) {
-    const refDir = readEntity(store, extractor, overlay, refDirId);
-    if (refDir) {
-      const dir = readVec3(refDir.attributes[0]);
-      if (dir) {
-        const len = Math.hypot(dir[0], dir[1]);
-        if (len > AXIS_EPS) axisX = [dir[0] / len, dir[1] / len];
-      }
-    }
-  }
-  return { origin: [origin[0], origin[1]], axisX };
-}
-
-/**
- * Apply a placement frame to a storey-local 2D point. The point's X is
- * along the wall's local axis; Y is perpendicular (perpendicular to
- * the wall direction in the ground plane).
- */
-function applyFrame(frame: PlacementFrame, local: Vec2): Vec2 {
-  const ax = frame.axisX[0];
-  const ay = frame.axisX[1];
-  // Perpendicular = rotate axisX 90° CCW around +Z.
-  const px = -ay;
-  const py = ax;
-  return [
-    frame.origin[0] + ax * local[0] + px * local[1],
-    frame.origin[1] + ay * local[0] + py * local[1],
-  ];
-}
-
-/**
- * Walk the wall's representations, looking for the standard `Axis`
- * representation. Returns the first two vertices of the first
- * `IfcPolyline` item found, in storey-local 2D. Most authoring tools
- * emit this as a 2-point polyline along the wall centreline.
- */
-function readAxisRepresentationEndpoints(
-  store: IfcDataStore,
-  extractor: EntityExtractor,
-  overlay: OverlayWallReader | undefined,
-  representationId: number,
-): [Vec2, Vec2] | null {
-  const productShape = readEntity(store, extractor, overlay, representationId);
-  if (!productShape) return null;
-  const reps = productShape.attributes[2];
-  if (!Array.isArray(reps)) return null;
-  for (const repRef of reps) {
-    const repId = numericAttr(repRef);
-    if (repId === null) continue;
-    const rep = readEntity(store, extractor, overlay, repId);
-    if (!rep) continue;
-    // IfcShapeRepresentation: [ContextOfItems, RepresentationIdentifier, RepresentationType, Items]
-    const identifier = stringAttr(rep.attributes[1]);
-    if (!identifier || identifier.toLowerCase() !== 'axis') continue;
-    const items = rep.attributes[3];
-    if (!Array.isArray(items)) continue;
-    for (const itemRef of items) {
-      const itemId = numericAttr(itemRef);
-      if (itemId === null) continue;
-      const item = readEntity(store, extractor, overlay, itemId);
-      if (!item) continue;
-      const itemType = (store.entities.getTypeName(itemId) || item.type || '').toLowerCase();
-      if (itemType !== 'ifcpolyline') continue;
-      // IfcPolyline.Points = list of IfcCartesianPoint refs (attribute 0).
-      const pointsRefs = item.attributes[0];
-      if (!Array.isArray(pointsRefs) || pointsRefs.length < 2) continue;
-      const a = readCartesianPoint2D(store, extractor, overlay, pointsRefs[0]);
-      const b = readCartesianPoint2D(store, extractor, overlay, pointsRefs[pointsRefs.length - 1]);
-      if (a && b) return [a, b];
-    }
-  }
-  return null;
-}
-
-function readCartesianPoint2D(
-  store: IfcDataStore,
-  extractor: EntityExtractor,
-  overlay: OverlayWallReader | undefined,
-  ref: unknown,
-): Vec2 | null {
-  const id = numericAttr(ref as IfcAttributeValue);
-  if (id === null) return null;
-  const ent = readEntity(store, extractor, overlay, id);
-  if (!ent) return null;
-  const coords = readVec3(ent.attributes[0]);
-  if (!coords) return null;
-  return [coords[0], coords[1]];
-}
-
-function readWallLength(
-  store: IfcDataStore,
-  extractor: EntityExtractor,
-  overlay: OverlayWallReader | undefined,
-  representationId: number,
-): number | null {
-  // IfcWall.Representation → IfcProductDefinitionShape.Representations[]
-  // → IfcShapeRepresentation.Items[] → IfcExtrudedAreaSolid → SweptArea
-  // → IfcRectangleProfileDef.XDim
-  const productShape = readEntity(store, extractor, overlay, representationId);
-  if (!productShape) return null;
-  const reps = productShape.attributes[2];
-  if (!Array.isArray(reps)) return null;
-  for (const repRef of reps) {
-    const repId = numericAttr(repRef);
-    if (repId === null) continue;
-    const rep = readEntity(store, extractor, overlay, repId);
-    if (!rep) continue;
-    const items = rep.attributes[3];
-    if (!Array.isArray(items)) continue;
-    for (const itemRef of items) {
-      const itemId = numericAttr(itemRef);
-      if (itemId === null) continue;
-      const item = readEntity(store, extractor, overlay, itemId);
-      if (!item) continue;
-      // IfcExtrudedAreaSolid: attribute 0 = SweptArea (profile)
-      const profileId = numericAttr(item.attributes[0]);
-      if (profileId === null) continue;
-      const profile = readEntity(store, extractor, overlay, profileId);
-      if (!profile) continue;
-      const profileType = profileTypeName(store, profile, profileId);
-      if (profileType !== 'ifcrectangleprofiledef') continue;
-      // IfcRectangleProfileDef.XDim = attribute index 3.
-      const xdim = numericAttr(profile.attributes[3]);
-      if (xdim !== null && xdim > 0) return xdim;
-    }
-  }
-  return null;
-}
-
-function profileTypeName(
-  store: IfcDataStore,
-  profile: { type?: string },
-  profileId: number,
-): string {
-  const fromTable = store.entities.getTypeName(profileId);
-  const name = (fromTable && fromTable !== 'Unknown' ? fromTable : profile.type) ?? '';
-  return name.toLowerCase();
-}
-
-function readEntity(
-  store: IfcDataStore,
-  extractor: EntityExtractor,
-  overlay: OverlayWallReader | undefined,
-  expressId: number,
-): { type?: string; attributes: IfcAttributeValue[] } | null {
-  const ref = store.entityIndex.byId.get(expressId);
-  if (ref && ref.byteLength > 0 && ref.byteOffset >= 0) {
-    return extractor.extractEntity(ref);
-  }
-  // Overlay-only entity: fall back to the overlay reader.
-  if (overlay) {
-    for (const ent of overlay.getNewEntities()) {
-      if (ent.expressId === expressId) {
-        return { type: ent.type, attributes: ent.attributes };
-      }
-    }
-  }
-  return null;
-}
-
-function numericAttr(v: IfcAttributeValue | undefined): number | null {
-  if (typeof v === 'number') return v;
-  if (typeof v === 'string') {
-    if (v.startsWith('#')) {
-      const n = Number(v.slice(1));
-      return Number.isFinite(n) ? n : null;
-    }
-    const n = Number(v);
-    return Number.isFinite(n) ? n : null;
-  }
-  return null;
-}
-
-function stringAttr(v: IfcAttributeValue | undefined): string | null {
-  if (typeof v === 'string') {
-    // Strip STEP single quotes if present (parser sometimes returns them, sometimes not).
-    if (v.startsWith("'") && v.endsWith("'")) return v.slice(1, -1);
-    return v;
-  }
-  return null;
-}
-
-function readVec3(v: IfcAttributeValue | undefined): [number, number, number] | null {
-  if (!Array.isArray(v) || v.length < 2) return null;
-  const x = numericAttr(v[0]);
-  const y = numericAttr(v[1]);
-  const z = v.length >= 3 ? numericAttr(v[2]) : 0;
-  if (x === null || y === null || z === null) return null;
-  return [x, y, z];
 }

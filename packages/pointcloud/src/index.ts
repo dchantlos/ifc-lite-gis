@@ -11,10 +11,12 @@
  * Phase 2: streaming `.laz` (laz-perf in the worker).
  */
 
-export type { DecodedPointChunk, PointCloudBBox } from './types.js';
+export type { IfcxPointSource } from './point-source.js';
+export type { DecodedPointChunk, PointCloudBBox, PointNormalState } from './types.js';
 
 // Inline / IFCx decoders (Phase 0)
 export { decodePcd } from './formats/pcd.js';
+export { parseHeader as parsePcdHeader } from './formats/pcd-header.js';
 export {
   decodePointsArray,
   decodePointsBase64,
@@ -26,6 +28,7 @@ export {
   POINTCLOUD_ATTR,
   POINTCLOUD_ATTR_KEYS,
   decodeIfcxPointAttribute,
+  decodeIfcxPointSource,
 } from './from-ifcx-attributes.js';
 
 // LAS reader primitives
@@ -40,14 +43,35 @@ export {
 export type {
   StreamingPointSource,
   PointSourceInfo,
+  PointSourceReopenOptions,
+  PointSourceSpatialMetadata,
   DownsampleHint,
 } from './streaming/types.js';
 export { LasStreamingSource } from './streaming/las-source.js';
 export { LazStreamingSource } from './streaming/laz-source.js';
+export { probeLazPerfWasmLoad } from './streaming/laz-perf-loader.js';
 export { PlyStreamingSource } from './streaming/ply-source.js';
 export { PcdStreamingSource } from './streaming/pcd-source.js';
-export { E57StreamingSource } from './streaming/e57-source.js';
-export { parsePlyHeader } from './formats/ply.js';
+export { E57StreamingSource, inspectE57SpatialMetadata } from './streaming/e57-source.js';
+export {
+  extractWktBoundingBox,
+  extractWktCrsIdentifiers,
+  extractWktHorizontalCrs,
+  extractWktSpatialMetadata,
+  type WktAxisDirection,
+  type WktBoundingBox,
+  type WktCrsIdentifiers,
+  type WktSpatialMetadata,
+} from '@ifc-lite/geo/wkt';
+export { AsciiPointsStreamingSource } from './streaming/ascii-points-source.js';
+export {
+  decodeAsciiPoints,
+  decodeAsciiPointsFromText,
+  probeAsciiPointsLayout,
+  type AsciiPointsFormat,
+  type AsciiPointsLayout,
+} from './formats/ascii-points.js';
+export { parsePlyHeader, decodePly } from './formats/ply.js';
 export {
   parseE57FileHeader,
   parseE57Xml,
@@ -69,3 +93,62 @@ export {
   type StreamPointCloudOptions,
   type StreamHandle,
 } from './streaming/host.js';
+
+// LAS classification helpers (#1783)
+export {
+  LAS_CLASS_COUNT,
+  lasClassificationName,
+  createClassificationCounts,
+  accumulateClassificationCounts,
+  classificationCountEntries,
+  type ClassificationCountEntry,
+} from './classification.js';
+
+// COPC: range-read octree LAZ, decoded node by node in the worker (#6869)
+export type { RangeByteSource } from './streaming/types.js';
+export type { CopcSourceDescriptor } from './streaming/protocol.js';
+export { HttpRangeSource, type HttpRangeSourceOptions } from './streaming/http-range-source.js';
+export {
+  COPC_PROBE_BYTES,
+  isCopcHeader,
+  copcNodeBounds,
+  voxelKeyId,
+  type CopcInfo,
+  type CopcFileInfo,
+  type VoxelKey,
+} from './copc/copc-info.js';
+export {
+  CopcHierarchy,
+  copcChildKeys,
+  type CopcChildState,
+  type CopcHierarchyLimits,
+  type CopcHierarchyPage,
+  type CopcNodeEntry,
+  type CopcPageRef,
+} from './copc/copc-hierarchy.js';
+export {
+  openCopcWorkerReader,
+  type CopcWorkerReader,
+  type OpenCopcOptions,
+} from './copc/copc-worker-client.js';
+
+// View-dependent LOD selection + progressive pacing, renderer-agnostic (#6869)
+export {
+  selectLod,
+  type LodNode,
+  type LodCamera,
+  type LodOptions,
+  type LodSelection,
+  type LodSelectedNode,
+} from './lod/select.js';
+export {
+  LodPacer,
+  shouldReplacePass,
+  type LodPacerOptions,
+  type LodPassQuality,
+} from './lod/pacer.js';
+export {
+  createCopcLodTree,
+  type CopcLodNode,
+  type CopcLodTree,
+} from './lod/copc-lod-tree.js';

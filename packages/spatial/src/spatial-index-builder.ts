@@ -9,19 +9,16 @@
 import { BVH, type MeshWithBounds } from './bvh.js';
 import type { AABB } from './aabb.js';
 import type { MeshData } from '@ifc-lite/geometry';
+import { compactMeshBounds } from '@ifc-lite/geometry/compact';
+import { yieldToEventLoop, yieldToTimer } from '@ifc-lite/data/yield';
 
-function yieldToEventLoop(): Promise<void> {
-  const maybeScheduler = (globalThis as typeof globalThis & {
-    scheduler?: { yield?: () => Promise<void> };
-  }).scheduler;
-  if (typeof maybeScheduler?.yield === 'function') {
-    return maybeScheduler.yield();
-  }
-  return new Promise<void>((resolve) => {
-    const channel = new MessageChannel();
-    channel.port1.onmessage = () => resolve();
-    channel.port2.postMessage(null);
-  });
+// A timer task gives input, timers and the browser's paint step a chance to
+// run; with scheduler.yield no animation frame ran until the BVH was complete
+// (real Holter probe). Hidden tabs throttle timers and need no paint, so use
+// scheduler.yield there.
+function yieldBetweenSlices(): Promise<void> {
+  const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  return hidden ? yieldToEventLoop() : yieldToTimer();
 }
 
 /**
@@ -45,13 +42,19 @@ export function buildSpatialIndex(meshes: MeshData[]): BVH {
  * so orbit/pan stays responsive during index construction.
  *
  * @param meshes  All mesh data
- * @param budgetMs  Max ms per chunk (default 4 — quarter of a 60fps frame)
+ * @param budgetMs  Max ms per chunk (finite and non-negative; default 4 — quarter of a 60fps frame)
+ * @param boxes  Entries already reduced to a world box, added to the index as they are
  * @returns Promise that resolves to the BVH
  */
 export async function buildSpatialIndexAsync(
   meshes: MeshData[],
   budgetMs: number = 4,
+  /** Entries whose world box is already known (no geometry to read), indexed beside `meshes`. */
+  boxes: readonly MeshWithBounds[] = [],
 ): Promise<BVH> {
+  if (!Number.isFinite(budgetMs) || budgetMs < 0) {
+    throw new RangeError('budgetMs must be a finite, non-negative number');
+  }
   const meshesWithBounds: MeshWithBounds[] = new Array(meshes.length);
 
   // Phase 1: compute bounds in time-sliced chunks
@@ -65,26 +68,44 @@ export async function buildSpatialIndexAsync(
       };
       i++;
       if (i % 500 === 0 && performance.now() - chunkStart >= budgetMs) {
-        await yieldToEventLoop();
+        await yieldBetweenSlices();
         break;
       }
     }
   }
 
-  // Phase 2: BVH build (O(N log N) on pre-computed bounds — fast enough synchronously)
-  return BVH.build(meshesWithBounds);
+  for (const box of boxes) meshesWithBounds.push(box);
+
+  // Phase 2 also yields: its index partition and tree construction scale with
+  // the number of meshes, even after the bounds pass is complete.
+  return BVH.buildAsync(meshesWithBounds, budgetMs, yieldBetweenSlices);
 }
 
 /**
- * Compute AABB bounds for a mesh from its positions
+ * Compute AABB bounds for a mesh from its positions. A compact mesh
+ * (`MeshData.compact`) reads its row's box instead (moved with its origin): the
+ * f64 `origin + position` box of its source vertices, the one a scan gives, where reading `positions`
+ * would decode it and keep the decode alive for the life of the mesh.
  */
 function computeMeshBounds(mesh: MeshData): AABB {
+  const b = compactMeshBounds(mesh);
+  if (b) return { min: [b[0], b[1], b[2]], max: [b[3], b[4], b[5]] };
   const positions = mesh.positions;
-  
+
+  // Positions are in the element's local frame (world = origin + position). The
+  // spatial index is queried in world space, so lift the AABB by the per-mesh
+  // origin. Origin is constant per mesh, so a single add to the final extents is
+  // exact and cheapest. No-op when origin is absent/[0,0,0]. Extracted once, above
+  // every return, so the empty-mesh path can't diverge from the general path.
+  const o = mesh.origin;
+  const ox = o ? o[0] : 0;
+  const oy = o ? o[1] : 0;
+  const oz = o ? o[2] : 0;
+
   if (positions.length === 0) {
     return {
-      min: [0, 0, 0],
-      max: [0, 0, 0],
+      min: [ox, oy, oz],
+      max: [ox, oy, oz],
     };
   }
 
@@ -110,7 +131,7 @@ function computeMeshBounds(mesh: MeshData): AABB {
   }
 
   return {
-    min: [minX, minY, minZ],
-    max: [maxX, maxY, maxZ],
+    min: [minX + ox, minY + oy, minZ + oz],
+    max: [maxX + ox, maxY + oy, maxZ + oz],
   };
 }

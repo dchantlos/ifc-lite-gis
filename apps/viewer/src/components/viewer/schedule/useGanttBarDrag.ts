@@ -28,9 +28,12 @@
  * state changes).
  */
 
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useViewerStore } from '@/store';
+import { taskStartEpoch, taskFinishEpoch } from '@/store/slices/schedule-task-dates';
+import { msToIsoDuration, toIsoUtc } from '@/store/slices/schedule-edit-helpers';
 import type { GanttTimeScale, ScheduleTimeRange } from '@/store';
+import { KEYBOARD_PRIORITY, registerKeyboardCommand } from '@/lib/commands/dispatcher';
 
 export type BarDragMode = 'shift' | 'resize-start' | 'resize-finish';
 
@@ -59,42 +62,6 @@ export function pxPerMs(pixelWidth: number, range: ScheduleTimeRange): number {
   const span = range.end - range.start;
   if (span <= 0 || pixelWidth <= 0) return 0;
   return pixelWidth / span;
-}
-
-/** Convert epoch ms → ISO-8601 UTC with seconds (no ms), matching the parser. */
-function epochToIso(ms: number): string {
-  const d = new Date(ms);
-  const pad = (n: number) => n.toString().padStart(2, '0');
-  return (
-    `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T` +
-    `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
-  );
-}
-
-function parseIso(iso?: string): number | undefined {
-  if (!iso) return undefined;
-  const hasTz = /Z$|[+-]\d{2}:?\d{2}$/.test(iso);
-  const t = Date.parse(hasTz ? iso : `${iso}Z`);
-  return Number.isNaN(t) ? undefined : t;
-}
-
-/** Milliseconds → ISO-8601 duration (same shape the animator / exporter emit). */
-function msToIsoDuration(ms: number): string {
-  const clamped = Math.max(0, Math.round(ms));
-  if (clamped === 0) return 'PT0S';
-  const days = Math.floor(clamped / 86_400_000);
-  const remAfterDays = clamped - days * 86_400_000;
-  const hours = Math.floor(remAfterDays / 3_600_000);
-  const remAfterHours = remAfterDays - hours * 3_600_000;
-  const mins = Math.floor(remAfterHours / 60_000);
-  let out = 'P';
-  if (days > 0) out += `${days}D`;
-  if (hours > 0 || mins > 0) {
-    out += 'T';
-    if (hours > 0) out += `${hours}H`;
-    if (mins > 0) out += `${mins}M`;
-  }
-  return out === 'P' ? 'P0D' : out;
 }
 
 interface DragSession {
@@ -145,6 +112,15 @@ export interface UseGanttBarDragResult {
 export function useGanttBarDrag(opts: UseGanttBarDragOptions): UseGanttBarDragResult {
   const { range, pixelWidth, scale } = opts;
   const sessionRef = useRef<DragSession | null>(null);
+  const detachListenersRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => {
+    detachListenersRef.current?.();
+    detachListenersRef.current = null;
+    if (sessionRef.current) {
+      useViewerStore.getState().abortScheduleTransaction();
+      sessionRef.current = null;
+    }
+  }, []);
   const [live, setLive] = useState<BarDragLive>({
     taskGlobalId: null, mode: null, liveStartMs: 0, liveFinishMs: 0,
   });
@@ -200,6 +176,11 @@ export function useGanttBarDrag(opts: UseGanttBarDragOptions): UseGanttBarDragRe
         break;
     }
 
+    // A bar dragged outside years 0000-9999 stays where it last fit (#13128).
+    const startIso = toIsoUtc(liveStart);
+    const finishIso = toIsoUtc(liveFinish);
+    if (startIso === undefined || finishIso === undefined) return;
+
     sess.liveStartMs = liveStart;
     sess.liveFinishMs = liveFinish;
 
@@ -207,8 +188,8 @@ export function useGanttBarDrag(opts: UseGanttBarDragOptions): UseGanttBarDragRe
     // fires 60 times a second but lands as ONE undo entry.
     const store = useViewerStore.getState();
     store.updateTaskTime(sess.taskGlobalId, {
-      scheduleStart: epochToIso(liveStart),
-      scheduleFinish: epochToIso(liveFinish),
+      scheduleStart: startIso,
+      scheduleFinish: finishIso,
       scheduleDuration: msToIsoDuration(liveFinish - liveStart),
     });
 
@@ -219,31 +200,6 @@ export function useGanttBarDrag(opts: UseGanttBarDragOptions): UseGanttBarDragRe
       liveFinishMs: liveFinish,
     });
   }, [scale]);
-
-  const onPointerUp = useCallback(() => {
-    detach();
-    endDrag(true);
-  }, [endDrag]);
-
-  const onPointerCancel = useCallback(() => {
-    detach();
-    endDrag(false);
-  }, [endDrag]);
-
-  const onKeyDown = useCallback((e: KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      detach();
-      endDrag(false);
-    }
-  }, [endDrag]);
-
-  function detach() {
-    window.removeEventListener('pointermove', onPointerMove);
-    window.removeEventListener('pointerup', onPointerUp);
-    window.removeEventListener('pointercancel', onPointerCancel);
-    window.removeEventListener('keydown', onKeyDown);
-  }
 
   const onPointerDown = useCallback((
     e: React.PointerEvent<SVGElement>,
@@ -256,8 +212,10 @@ export function useGanttBarDrag(opts: UseGanttBarDragOptions): UseGanttBarDragRe
     const store = useViewerStore.getState();
     const task = store.scheduleData?.tasks.find(t => t.globalId === taskGlobalId);
     if (!task) return;
-    const origStart = parseIso(task.taskTime?.scheduleStart);
-    const origFinish = parseIso(task.taskTime?.scheduleFinish);
+    // The bar's drawn window (#6803), so early-only or actual-only tasks drag too;
+    // the drop writes ScheduleStart/ScheduleFinish, making the window planned.
+    const origStart = taskStartEpoch(task);
+    const origFinish = taskFinishEpoch(task);
     if (origStart === undefined || origFinish === undefined) return;
     // Don't try to resize a zero-width bar: shift-only instead. Also
     // milestones should never hit this path (caller gates them out) but
@@ -290,16 +248,41 @@ export function useGanttBarDrag(opts: UseGanttBarDragOptions): UseGanttBarDragRe
       liveFinishMs: origFinish,
     };
 
+    detachListenersRef.current?.();
+    let removeCancel: (() => void) | null = null;
+    const detach = () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerCancel);
+      removeCancel?.();
+      removeCancel = null;
+      if (detachListenersRef.current === detach) {
+        detachListenersRef.current = null;
+      }
+    };
+    const handlePointerUp = () => {
+      detach();
+      endDrag(true);
+    };
+    const handlePointerCancel = () => {
+      detach();
+      endDrag(false);
+    };
+
     window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', onPointerUp);
-    window.addEventListener('pointercancel', onPointerCancel);
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerCancel);
+    removeCancel = registerKeyboardCommand('schedule.cancelDrag', () => {
+      detach();
+      endDrag(false);
+    }, { allowInTextEntry: true, ignoreModifiers: true, priority: KEYBOARD_PRIORITY.pointerDrag });
+    detachListenersRef.current = detach;
 
     setLive({
       taskGlobalId, mode,
       liveStartMs: origStart, liveFinishMs: origFinish,
     });
-  }, [range, pixelWidth, onPointerMove, onPointerUp, onPointerCancel, onKeyDown]);
+  }, [range, pixelWidth, onPointerMove, endDrag]);
 
   return { onPointerDown, live };
 }

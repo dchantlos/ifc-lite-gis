@@ -9,7 +9,11 @@
 
 import type { ComposedNode, IfcClass } from './types.js';
 import { ATTR, SPATIAL_TYPES } from './types.js';
-import { IfcTypeEnum, IfcTypeEnumFromString } from '@ifc-lite/data';
+import { nodeName } from './names.js';
+import { collectIncomingEdgeNames, collectSiblingEdgeNames } from './traversal.js';
+import { localZ } from './placement.js';
+import { typeDefinitions } from './definitions.js';
+import { IfcTypeEnum, IfcTypeEnumFromString, findStoreyByElevation } from '@ifc-lite/data';
 import type { SpatialHierarchy, SpatialNode } from '@ifc-lite/data';
 
 /**
@@ -22,7 +26,8 @@ import type { SpatialHierarchy, SpatialNode } from '@ifc-lite/data';
  */
 export function buildHierarchy(
   composed: Map<string, ComposedNode>,
-  pathToId: Map<string, number>
+  pathToId: Map<string, number>,
+  types: ReadonlyMap<string, string> = typeDefinitions(composed),
 ): SpatialHierarchy {
   // Find project root
   const projectNode = findProjectRoot(composed);
@@ -31,7 +36,10 @@ export function buildHierarchy(
   }
 
   // Build spatial tree
-  const projectSpatial = buildSpatialNode(projectNode, pathToId);
+  const incomingEdgeNames = collectIncomingEdgeNames(composed);
+  const siblingEdgeNames = collectSiblingEdgeNames(composed);
+  // A type sits in no spatial container, even when the file lists its node under one.
+  const projectSpatial = buildSpatialNode(projectNode, pathToId, incomingEdgeNames, siblingEdgeNames, types);
 
   // Build lookup maps
   const byStorey = new Map<number, number[]>();
@@ -73,18 +81,10 @@ export function buildHierarchy(
       return byStorey.get(storeyId) || [];
     },
     getStoreyByElevation(z: number): number | null {
-      let closestStorey: number | null = null;
-      let closestDist = Infinity;
-
-      for (const [storeyId, elevation] of storeyElevations) {
-        const dist = Math.abs(z - elevation);
-        if (dist < closestDist) {
-          closestDist = dist;
-          closestStorey = storeyId;
-        }
-      }
-
-      return closestStorey;
+      // Canonical resolver (#1841). This used to always snap to the nearest
+      // storey while the STEP parser path returned null beyond 1m, so an IFCX
+      // model answered differently from the same building loaded as IFC4.
+      return findStoreyByElevation(storeyElevations, z);
     },
     getContainingSpace(elementId: number): number | null {
       // Check if element is directly in a space
@@ -143,17 +143,36 @@ function findProjectRoot(composed: Map<string, ComposedNode>): ComposedNode | nu
  */
 function buildSpatialNode(
   node: ComposedNode,
-  pathToId: Map<string, number>
+  pathToId: Map<string, number>,
+  incomingEdgeNames: ReadonlyMap<string, string[]>,
+  siblingEdgeNames: ReadonlyMap<string, ReadonlySet<string>>,
+  types: ReadonlyMap<string, string>,
 ): SpatialNode {
   const ifcClass = node.attributes.get(ATTR.CLASS) as IfcClass | undefined;
   const expressId = pathToId.get(node.path) ?? 0;
   const typeEnum = IfcTypeEnumFromString(ifcClass?.code ?? '');
   const elementIds = new Set<number>();
 
+  // No source attribute means the spatial node genuinely has no Name —
+  // stay '' rather than fabricating one from a slice of the internal IFCX
+  // path (a plausible-looking short name no source data backs, which also
+  // pre-empts treeDataBuilder.ts's own "Name absent" fallback to the type,
+  // e.g. "IfcBuildingStorey", since that only fires on a falsy name).
+  const name = nodeName(node, incomingEdgeNames.get(node.path) ?? [], siblingEdgeNames.get(node.path)) ?? '';
+  // Keep LongName as a distinct descriptor (Name "01" / LongName "Main
+  // Residence") so the hierarchy panel can show both (issue #1634); drop it when
+  // it just duplicates the primary label.
+  const rawLongName = node.attributes.get('bsi::ifc::prop::LongName');
+  const longName =
+    typeof rawLongName === 'string' && rawLongName.trim() && rawLongName.trim() !== name
+      ? rawLongName.trim()
+      : undefined;
+
   const spatialNode: SpatialNode = {
     expressId,
     type: typeEnum,
-    name: extractName(node) ?? node.path.slice(0, 8),
+    name,
+    longName,
     children: [],
     elements: [],
   };
@@ -161,25 +180,27 @@ function buildSpatialNode(
   // Extract elevation for storeys
   if (ifcClass?.code === 'IfcBuildingStorey') {
     const elevation = node.attributes.get('bsi::ifc::prop::Elevation');
-    if (typeof elevation === 'number') {
-      spatialNode.elevation = elevation;
-    }
+    // Elevation is optional; without it the Z of the storey's own placement stands in, as the STEP builder's
+    // `extractPlacementElevation` does, so the storey orders and levels the same whether the file says an
+    // Elevation or not, and the same as the STEP export of the same model.
+    spatialNode.elevation = typeof elevation === 'number' ? elevation : localZ(node);
   }
 
   // Process children
   for (const [, child] of node.children) {
+    if (types.has(child.path)) continue;
     const childClass = child.attributes.get(ATTR.CLASS) as IfcClass | undefined;
 
     if (childClass && SPATIAL_TYPES.has(childClass.code)) {
       // Spatial child - recurse
-      spatialNode.children.push(buildSpatialNode(child, pathToId));
+      spatialNode.children.push(buildSpatialNode(child, pathToId, incomingEdgeNames, siblingEdgeNames, types));
     } else {
       if (ifcClass?.code === 'IfcSpace' && isSpaceBoundaryRelationshipClass(childClass?.code)) {
         collectSpaceBoundaryElementIds(child, pathToId, elementIds);
         continue;
       }
 
-      collectElementIds(child, pathToId, elementIds, new Set());
+      collectElementIds(child, pathToId, elementIds, new Set(), types);
       if (ifcClass?.code === 'IfcSpace') {
         collectSpaceBoundaryElementIds(child, pathToId, elementIds);
       }
@@ -214,6 +235,12 @@ function populateMaps(
       storeyElevations.set(node.expressId, node.elevation);
     }
     byStorey.set(node.expressId, []);
+    // The storey's spaces are child nodes, not elements it contains, so they would sit on no storey. The STEP
+    // builder maps them to it all the same (a selected space must resolve its storey, and a room list
+    // reads a room's level through it); IFCX does too.
+    for (const child of node.children) {
+      if (child.type === IfcTypeEnum.IfcSpace || child.type === IfcTypeEnum.IfcSpatialZone) elementToStorey.set(child.expressId, node.expressId);
+    }
   } else if (node.type === IfcTypeEnum.IfcBuilding) {
     currentBuilding = node.expressId;
     byBuilding.set(node.expressId, []);
@@ -291,9 +318,10 @@ function collectElementIds(
   node: ComposedNode,
   pathToId: Map<string, number>,
   elementIds: Set<number>,
-  visited: Set<string>
+  visited: Set<string>,
+  types: ReadonlyMap<string, string>,
 ): void {
-  if (visited.has(node.path)) return;
+  if (visited.has(node.path) || types.has(node.path)) return;
   visited.add(node.path);
 
   const ifcClass = node.attributes.get(ATTR.CLASS) as IfcClass | undefined;
@@ -306,7 +334,7 @@ function collectElementIds(
   }
 
   for (const child of node.children.values()) {
-    collectElementIds(child, pathToId, elementIds, visited);
+    collectElementIds(child, pathToId, elementIds, visited, types);
   }
 }
 
@@ -340,24 +368,4 @@ function pushUnique(map: Map<number, number[]>, key: number, value: number): voi
   if (!list.includes(value)) {
     list.push(value);
   }
-}
-
-/**
- * Extract name from node attributes.
- */
-function extractName(node: ComposedNode): string | null {
-  // Try direct IFC name attribute (written by IFCX exporter/writer)
-  const ifcName = node.attributes.get('bsi::ifc::name');
-  if (typeof ifcName === 'string') return ifcName;
-
-  const name = node.attributes.get('bsi::ifc::prop::Name');
-  if (typeof name === 'string') return name;
-
-  const typeName = node.attributes.get('bsi::ifc::prop::TypeName');
-  if (typeof typeName === 'string') return typeName;
-
-  const longName = node.attributes.get('bsi::ifc::prop::LongName');
-  if (typeof longName === 'string') return longName;
-
-  return null;
 }

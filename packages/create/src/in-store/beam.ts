@@ -12,7 +12,8 @@
  *   - local X = a stable perpendicular to the beam axis (chosen via
  *     cross product against world up, falling back to world X for
  *     near-vertical beams to avoid degenerate placements)
- *   - cross-section = rectangle(Width × Height) centred on the axis
+ *   - cross-section = rectangle(Width × Height) centred on the axis, or a
+ *     parameterised `Profile` (I, L, T, U, C, circle, hollow; see profile.ts)
  *   - extruded along local Z by the beam length
  *
  * Pure: no I/O, no parser access — operates entirely through the editor.
@@ -20,9 +21,11 @@
 
 import { generateIfcGuid } from '@ifc-lite/encoding';
 import type { StoreEditor } from '@ifc-lite/mutations';
-import { vecCross, vecNorm } from '../ifc-creator-math.js';
-import type { Point3D } from '../types.js';
-import type { SpatialAnchor } from './anchor.js';
+import { assertFinitePoint3 } from '../ifc-creator-math.js';
+import { linearProfileFrame } from './linear-profile-frame.js';
+import { toNativeLength, toNativePoint3, type SpatialAnchor } from './anchor.js';
+import { emitRectangleProfile, ownerHistoryRef, productGuid } from './_emit-helpers.js';
+import { emitProfileSection, linearSection, type ProfileSection } from './profile.js';
 
 export interface BeamInStoreParams {
   Start: [number, number, number];
@@ -35,6 +38,17 @@ export interface BeamInStoreParams {
   Description?: string;
   ObjectType?: string;
   Tag?: string;
+  /** Explicit GlobalId (22-char IFC GUID); generated when omitted. */
+  GlobalId?: string;
+}
+
+/**
+ * A beam with a parameterised cross-section (I, L, T, U, C, circle, hollow;
+ * see `ProfileSection`) in place of the `Width` x `Height` rectangle. The
+ * profile is centred on the axis; its Y is the beam's local Y.
+ */
+export interface ProfiledBeamInStoreParams extends Omit<BeamInStoreParams, 'Width' | 'Height'> {
+  Profile: ProfileSection;
 }
 
 export interface BeamBuildResult {
@@ -47,36 +61,33 @@ export interface BeamBuildResult {
   relContainedId: number;
 }
 
-/**
- * Stable perpendicular to a beam axis. Mirrors IfcCreator.computeRefDirection.
- */
-function computeRefDirection(axis: Point3D): Point3D {
-  const up: Point3D = Math.abs(axis[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
-  return vecNorm(vecCross(up, axis));
-}
 
 export function addBeamToStore(
   editor: StoreEditor,
   anchor: SpatialAnchor,
-  params: BeamInStoreParams,
+  params: BeamInStoreParams | ProfiledBeamInStoreParams,
 ): BeamBuildResult {
   const { ownerHistoryId, bodyContextId, storeyId, storeyPlacementId } = anchor;
 
-  const dx = params.End[0] - params.Start[0];
-  const dy = params.End[1] - params.Start[1];
-  const dz = params.End[2] - params.Start[2];
+  // A non-finite Start/End coordinate makes the derived beamLen NaN, and
+  // `NaN <= 0` is false, so the distinct-points check below never fires.
+  // Validate the source coordinates instead of trusting the derived value.
+  assertFinitePoint3({ Start: params.Start, End: params.End }, 'addBeamToStore');
+
+  const start = toNativePoint3(anchor, params.Start);
+  const end = toNativePoint3(anchor, params.End);
+  const dx = end[0] - start[0];
+  const dy = end[1] - start[1];
+  const dz = end[2] - start[2];
   const beamLen = Math.sqrt(dx * dx + dy * dy + dz * dz);
   if (beamLen <= 0) {
     throw new Error('addBeamToStore: Start and End must be distinct points');
   }
-  if (params.Width <= 0 || params.Height <= 0) {
-    throw new Error('addBeamToStore: Width and Height must be positive');
-  }
-  const dir: Point3D = vecNorm([dx, dy, dz]);
-  const refDir = computeRefDirection(dir);
+  const section = linearSection(anchor, params, 'addBeamToStore');
+  const { along: dir, u: refDir } = linearProfileFrame(start, end);
 
   // Placement at Start with local Z along the beam axis.
-  const beamOriginPt = editor.addEntity('IfcCartesianPoint', [params.Start]).expressId;
+  const beamOriginPt = editor.addEntity('IfcCartesianPoint', [start]).expressId;
   const axisVec = editor.addEntity('IfcDirection', [dir]).expressId;
   const refDirVec = editor.addEntity('IfcDirection', [refDir]).expressId;
   const beamAxis = editor.addEntity('IfcAxis2Placement3D', [
@@ -90,15 +101,9 @@ export function addBeamToStore(
   ]).expressId;
 
   // Cross-section centred on the axis.
-  const profileOriginPt = editor.addEntity('IfcCartesianPoint', [[0, 0]]).expressId;
-  const profilePos = editor.addEntity('IfcAxis2Placement2D', [`#${profileOriginPt}`, null]).expressId;
-  const profileId = editor.addEntity('IfcRectangleProfileDef', [
-    '.AREA.',
-    null,
-    `#${profilePos}`,
-    params.Width,
-    params.Height,
-  ]).expressId;
+  const profileId = section.Profile
+    ? emitProfileSection(editor, anchor, section.Profile, 'addBeamToStore')
+    : emitRectangleProfile(editor, toNativeLength(anchor, section.Width), toNativeLength(anchor, section.Height));
 
   // Extrude along local Z (= beam direction) for the beam length.
   const solidOriginPt = editor.addEntity('IfcCartesianPoint', [[0, 0, 0]]).expressId;
@@ -125,8 +130,8 @@ export function addBeamToStore(
 
   // `IfcBeam.PredefinedType` only exists from IFC4 onward.
   const beamAttrs: Array<unknown> = [
-    generateIfcGuid(),
-    `#${ownerHistoryId}`,
+    productGuid(params, anchor.guidRandom),
+    ownerHistoryRef(ownerHistoryId),
     params.Name ?? 'Beam',
     params.Description ?? null,
     params.ObjectType ?? null,
@@ -140,8 +145,8 @@ export function addBeamToStore(
   const beamId = editor.addEntity('IfcBeam', beamAttrs as Parameters<StoreEditor['addEntity']>[1]).expressId;
 
   const relContainedId = editor.addEntity('IfcRelContainedInSpatialStructure', [
-    generateIfcGuid(),
-    `#${ownerHistoryId}`,
+    generateIfcGuid(anchor.guidRandom),
+    ownerHistoryRef(ownerHistoryId),
     null,
     null,
     [`#${beamId}`],

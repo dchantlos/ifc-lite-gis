@@ -6,21 +6,22 @@
  * Binary download, caching, and execution.
  */
 
-import { createWriteStream, existsSync, mkdirSync, chmodSync, statSync, unlinkSync, createReadStream } from 'fs';
+import { existsSync, mkdirSync, chmodSync, unlinkSync } from 'fs';
 import { readFile, writeFile } from 'fs/promises';
 import { join, dirname } from 'path';
-import { pipeline } from 'stream/promises';
-import { createGunzip, createInflateRaw } from 'zlib';
 import { spawn, type SpawnOptions } from 'child_process';
 import { fileURLToPath } from 'url';
 import { extract } from 'tar';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { getPlatformInfo, getPlatformDescription, type PlatformInfo } from './platform.js';
+import { verifyArchiveChecksum } from './checksum.js';
+import { fallbackInUseWarning, findFallbackRelease, HttpStatusError, noBinaryMessage, parseVersionSidecar,
+  serverReleaseTag, versionSidecar, type FallbackLookup } from './release-fallback.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 // GitHub release URL pattern
-const GITHUB_REPO = 'louistrue/ifc-lite';
+const GITHUB_REPO = 'LTplus-AG/ifc-lite';
 const RELEASE_BASE_URL = `https://github.com/${GITHUB_REPO}/releases/download`;
 
 // Cache directory (inside the package for portability)
@@ -35,8 +36,10 @@ async function getPackageVersion(): Promise<string> {
     const pkgPath = join(__dirname, '..', 'package.json');
     const pkg = JSON.parse(await readFile(pkgPath, 'utf-8'));
     return pkg.version;
-  } catch {
-    return 'unknown';
+  } catch (error) {
+    throw new Error(
+      `Cannot determine @ifc-lite/server-bin package version (corrupt or unreadable package.json): ${error instanceof Error ? error.message : String(error)}`
+    );
   }
 }
 
@@ -64,10 +67,15 @@ export async function isBinaryCached(): Promise<boolean> {
   }
 
   try {
-    const cachedVersion = (await readFile(VERSION_FILE, 'utf-8')).trim();
+    const cached = parseVersionSidecar(await readFile(VERSION_FILE, 'utf-8'));
     const currentVersion = await getPackageVersion();
-    return cachedVersion === currentVersion;
+    if (cached.version !== currentVersion) return false;
+    if (cached.fallback) console.warn(fallbackInUseWarning(currentVersion, cached.fallback));
+    return true;
   } catch {
+    // Legitimately silent: an unreadable version sidecar means "not cached",
+    // which triggers a fresh download — the same, safe outcome as a genuine
+    // cache miss. The download path reports its own failures.
     return false;
   }
 }
@@ -93,7 +101,7 @@ async function downloadFile(
   });
 
   if (!response.ok) {
-    throw new Error(`Download failed: ${response.status} ${response.statusText}`);
+    throw new HttpStatusError(response.status, response.statusText);
   }
 
   const contentLength = response.headers.get('content-length');
@@ -147,14 +155,20 @@ async function extractZip(archivePath: string, destDir: string): Promise<void> {
   mkdirSync(destDir, { recursive: true });
 
   if (process.platform === 'win32') {
-    // Use PowerShell on Windows
-    execSync(
-      `powershell -Command "Expand-Archive -Path '${archivePath}' -DestinationPath '${destDir}' -Force"`,
-      { stdio: 'pipe' }
-    );
+    // Use PowerShell on Windows. Pass paths via environment variables and
+    // reference them with $env: + -LiteralPath so quoting/wildcard handling in
+    // the path cannot break out of the command.
+    const psScript =
+      `$ErrorActionPreference='Stop'; ` +
+      `Expand-Archive -LiteralPath $env:IL_ARCHIVE -DestinationPath $env:IL_DEST -Force`;
+    execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+      stdio: 'pipe',
+      env: { ...process.env, IL_ARCHIVE: archivePath, IL_DEST: destDir },
+    });
   } else {
-    // Use unzip on Unix (fallback, shouldn't normally be needed)
-    execSync(`unzip -o "${archivePath}" -d "${destDir}"`, { stdio: 'pipe' });
+    // Use unzip on Unix (fallback, shouldn't normally be needed). execFileSync
+    // passes argv directly with no shell, so path metacharacters are inert.
+    execFileSync('unzip', ['-o', archivePath, '-d', destDir], { stdio: 'pipe' });
   }
 }
 
@@ -183,55 +197,63 @@ export async function downloadBinary(onProgress?: ProgressCallback): Promise<str
   console.log(`Downloading IFC-Lite server for ${getPlatformDescription(platformInfo)}...`);
   console.log(`Version: ${version}`);
 
-  // Construct download URL
-  const downloadUrl = `${RELEASE_BASE_URL}/v${version}/${platformInfo.archiveName}`;
+  const tag = serverReleaseTag(version);
+  const downloadUrl = `${RELEASE_BASE_URL}/${tag}/${platformInfo.archiveName}`;
   const archivePath = join(CACHE_DIR, platformInfo.archiveName);
   const binaryPath = getBinaryPath(platformInfo);
 
-  // Clean up any existing files
-  if (existsSync(archivePath)) {
-    unlinkSync(archivePath);
-  }
+  if (existsSync(archivePath)) unlinkSync(archivePath); // stale partial download
 
-  // Download archive
   console.log(`Downloading from: ${downloadUrl}`);
+
+  // The asset URL that produced the archive: the checksum sidecar is fetched
+  // from the SAME release/asset, which is the fallback's on a fallback.
+  let resolvedAssetUrl = downloadUrl;
+  let fallbackVersion: string | undefined;
 
   try {
     await downloadFile(downloadUrl, archivePath, onProgress);
   } catch (error) {
-    // Try alternate URL patterns
-    const altUrls = [
-      `${RELEASE_BASE_URL}/server-v${version}/${platformInfo.archiveName}`,
-      `${RELEASE_BASE_URL}/${version}/${platformInfo.archiveName}`,
-    ];
+    // Only a clean "not found" means this version has no release; any other
+    // failure (network, 5xx) must not silently swap in a different server
+    // version.
+    const notFound = error instanceof HttpStatusError && error.status === 404;
+    const errorText = error instanceof Error ? error.message : String(error);
+    const lookup: FallbackLookup = notFound
+      ? await findFallbackRelease(platformInfo.archiveName, version)
+      : { found: null, reason: `the download failed for a reason other than a missing release (${errorText})` };
 
-    let downloaded = false;
-    for (const altUrl of altUrls) {
-      try {
-        console.log(`Trying alternate URL: ${altUrl}`);
-        await downloadFile(altUrl, archivePath, onProgress);
-        downloaded = true;
-        break;
-      } catch {
-        continue;
-      }
+    if (!lookup.found) {
+      throw new Error(noBinaryMessage({
+        version, downloadUrl, errorText, reason: lookup.reason, archiveName: platformInfo.archiveName,
+      }));
     }
 
-    if (!downloaded) {
+    const fallback = lookup.found;
+    console.warn(
+      `Warning: @ifc-lite/server-bin@${version} has no published binary for ${platformInfo.targetTriple} ` +
+      `(release ${tag} is missing or lacks this platform's archive).\n` +
+      `Warning: falling back to the server binary from release ${serverReleaseTag(fallback.version)}.`
+    );
+    console.log(`Downloading from: ${fallback.assetUrl}`);
+    try {
+      await downloadFile(fallback.assetUrl, archivePath, onProgress);
+    } catch (fallbackError) {
       throw new Error(
-        `Failed to download binary from GitHub releases.\n` +
-        `URL: ${downloadUrl}\n` +
-        `Error: ${error instanceof Error ? error.message : String(error)}\n\n` +
-        `This could mean:\n` +
-        `  1. The release doesn't exist yet for version ${version}\n` +
-        `  2. Pre-built binaries aren't available for ${platformInfo.targetTriple}\n` +
-        `  3. Network connectivity issues\n\n` +
-        `Alternatives:\n` +
-        `  - Use Docker: npx create-ifc-lite my-app --template server\n` +
-        `  - Build from source: cargo build --release -p ifc-lite-server`
+        `Release ${tag} has no binary, and downloading the fallback from ${serverReleaseTag(fallback.version)} failed: ` +
+        `${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}\n` +
+        `Fix: npm i @ifc-lite/server-bin@${fallback.version}`
       );
     }
+    resolvedAssetUrl = fallback.assetUrl;
+    fallbackVersion = fallback.version;
   }
+
+  // Verify archive integrity before we extract / chmod / execute it. Fails
+  // closed on a mismatch AND on a missing checksum: every release this
+  // package version can download publishes a .sha256 sidecar per archive
+  // (see checksum.ts for why that mapping holds).
+  await verifyArchiveChecksum(archivePath, resolvedAssetUrl, platformInfo.archiveName);
 
   console.log('Extracting archive...');
 
@@ -251,8 +273,9 @@ export async function downloadBinary(onProgress?: ProgressCallback): Promise<str
     );
   }
 
-  // Write version file
-  await writeFile(VERSION_FILE, version);
+  // Keyed on THIS package's version even for a fallback install (reused, not
+  // re-resolved every run); the sidecar names the fallback so each run warns.
+  await writeFile(VERSION_FILE, versionSidecar(version, fallbackVersion));
 
   // Clean up archive
   unlinkSync(archivePath);
@@ -271,10 +294,24 @@ export async function ensureBinary(onProgress?: ProgressCallback): Promise<strin
   return downloadBinary(onProgress);
 }
 
+/** Options for {@link runBinary}. */
+export interface RunBinaryOptions {
+  /**
+   * The server's environment, which is where all of its configuration comes
+   * from (`PORT`, `CACHE_DIR`, ...). Default: `process.env`.
+   */
+  env?: NodeJS.ProcessEnv;
+}
+
 /**
- * Run the binary with the given arguments.
+ * Run the server binary; resolves with its exit code.
+ *
+ * The server reads its configuration from the environment only, so pass
+ * settings through `options.env`. `args` go to the binary verbatim, and the
+ * binary parses no configuration flags (`--panic-strategy-selftest` is the
+ * one flag it reads).
  */
-export async function runBinary(args: string[] = []): Promise<number> {
+export async function runBinary(args: string[] = [], options: RunBinaryOptions = {}): Promise<number> {
   const binaryPath = await ensureBinary((downloaded, total) => {
     const percent = Math.round((downloaded / total) * 100);
     process.stdout.write(`\rDownloading: ${percent}%`);
@@ -284,18 +321,34 @@ export async function runBinary(args: string[] = []): Promise<number> {
   });
 
   return new Promise((resolve, reject) => {
-    const options: SpawnOptions = {
+    const spawnOptions: SpawnOptions = {
       stdio: 'inherit',
-      env: process.env,
+      env: options.env ?? process.env,
     };
 
-    const child = spawn(binaryPath, args, options);
+    const child = spawn(binaryPath, args, spawnOptions);
+
+    // Forward signals to child process. Track the handlers so they can be
+    // removed once the child exits or fails to start, preventing unbounded
+    // listener accumulation and stale child.kill calls on subsequent calls.
+    const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+    const handlers = new Map<NodeJS.Signals, () => void>();
+    let cleanedUp = false;
+    const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      for (const [sig, handler] of handlers) {
+        process.removeListener(sig, handler);
+      }
+    };
 
     child.on('error', (error) => {
+      cleanup();
       reject(new Error(`Failed to start server: ${error.message}`));
     });
 
     child.on('exit', (code, signal) => {
+      cleanup();
       if (signal) {
         // Process was killed by a signal
         resolve(128 + (signal === 'SIGINT' ? 2 : signal === 'SIGTERM' ? 15 : 1));
@@ -304,12 +357,12 @@ export async function runBinary(args: string[] = []): Promise<number> {
       }
     });
 
-    // Forward signals to child process
-    const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
     for (const sig of signals) {
-      process.on(sig, () => {
+      const handler = () => {
         child.kill(sig);
-      });
+      };
+      handlers.set(sig, handler);
+      process.on(sig, handler);
     }
   });
 }

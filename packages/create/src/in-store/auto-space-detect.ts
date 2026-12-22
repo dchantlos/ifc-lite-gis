@@ -25,19 +25,23 @@
  * the per-storey IfcSpace builder.
  */
 
-export type Vec2 = [number, number];
+import {
+  AUTO_SPACE_EPS,
+  closestPointOnSegment,
+  segmentIntersectionParam,
+  snapCornersToIntersections,
+  type Segment,
+  type Vec2,
+} from './auto-space-geometry.js';
+import {
+  extractEnclosedFaces,
+  type DetectedSpace,
+  type DetectStats,
+  type Vertex,
+} from './auto-space-faces.js';
 
-export interface Segment {
-  a: Vec2;
-  b: Vec2;
-}
-
-export interface DetectedSpace {
-  /** CCW outline (no implicit closing edge — first vertex isn't repeated). */
-  outline: Vec2[];
-  /** Absolute polygon area, m². */
-  area: number;
-}
+export type { Vec2, Segment } from './auto-space-geometry.js';
+export type { DetectedSpace, DetectStats } from './auto-space-faces.js';
 
 export interface DetectOptions {
   /** Distance below which two endpoints are merged. Default 0.05 m. */
@@ -53,45 +57,8 @@ export interface DetectOptions {
   debug?: boolean;
 }
 
-export interface DetectStats {
-  inputSegments: number;
-  vertices: number;
-  segmentsAfterSplit: number;
-  edges: number;
-  faces: number;
-  outerFacesDropped: number;
-  belowMinAreaDropped: number;
-  /** Largest detected interior face area (m²). 0 when no face passed. */
-  largestArea: number;
-}
-
 const DEFAULT_SNAP = 0.05;
 const DEFAULT_MIN_AREA = 0.5;
-const EPS = 1e-9;
-
-interface Vertex {
-  id: number;
-  pt: Vec2;
-}
-
-interface HalfEdge {
-  id: number;
-  /** Origin vertex id. */
-  origin: number;
-  /** Destination vertex id. */
-  dest: number;
-  /** Twin half-edge id (the same undirected edge in the opposite direction). */
-  twin: number;
-  /** Polar angle (atan2) of the direction vector at `origin`. */
-  angle: number;
-  /** Cycle id assigned during face-walking. -1 before. */
-  face: number;
-  /** Next half-edge around the same face. -1 before. */
-  next: number;
-  /** Pre-computed direction (unit-ish). */
-  dx: number;
-  dy: number;
-}
 
 export function detectEnclosedAreas(
   segments: Segment[],
@@ -103,7 +70,7 @@ export function detectEnclosedAreas(
 /**
  * Same pipeline as `detectEnclosedAreas`, but returns the per-stage
  * counts alongside the spaces so callers can surface diagnostic
- * information (used by the orchestrator + viewer Auto Spaces panel).
+ * information (used by the orchestrator + viewer Room tool).
  */
 export function detectEnclosedAreasWithStats(
   segments: Segment[],
@@ -129,13 +96,21 @@ export function detectEnclosedAreasWithStats(
     return { spaces: [], stats };
   }
 
+  // ── 0. Corner cleanup (mirrors the Rust SpacePlate arrangement) ──
+  // Real wall centrelines miss each corner by ~half a wall thickness (one
+  // overshoots, the neighbour undershoots), so a plain endpoint snap closes
+  // them at a skewed point → trapezoids. Pull each wall-end onto the true
+  // line-intersection with the nearest crossing wall so orthogonal walls form
+  // clean rectangles. T-junctions fall out for free.
+  segments = snapCornersToIntersections(segments, snap);
+
   // ── 1. Snap endpoints ──
   // Spatial hash keyed on a snap-sized grid so endpoint resolution stays
   // O(1) average instead of O(N) linear scans. We probe the cell + its 8
   // neighbours so a query point near a cell boundary still finds matches
   // on the other side.
   const vertices: Vertex[] = [];
-  const cellSize = Math.max(snap, EPS);
+  const cellSize = Math.max(snap, AUTO_SPACE_EPS);
   const grid = new Map<string, number[]>();
   const cellKey = (cx: number, cy: number): string => `${cx},${cy}`;
   const lookup = (pt: Vec2): number => {
@@ -312,175 +287,5 @@ export function detectEnclosedAreasWithStats(
     return { spaces: [], stats };
   }
 
-  // ── 3. Build half-edge graph ──
-  const edges: HalfEdge[] = [];
-  const vertexEdges: number[][] = vertices.map(() => []);
-  for (const [a, b] of finalSegs) {
-    const dxA = vertices[b].pt[0] - vertices[a].pt[0];
-    const dyA = vertices[b].pt[1] - vertices[a].pt[1];
-    const fwd = edges.length;
-    const bwd = edges.length + 1;
-    edges.push({
-      id: fwd,
-      origin: a,
-      dest: b,
-      twin: bwd,
-      angle: Math.atan2(dyA, dxA),
-      face: -1,
-      next: -1,
-      dx: dxA,
-      dy: dyA,
-    });
-    edges.push({
-      id: bwd,
-      origin: b,
-      dest: a,
-      twin: fwd,
-      angle: Math.atan2(-dyA, -dxA),
-      face: -1,
-      next: -1,
-      dx: -dxA,
-      dy: -dyA,
-    });
-    vertexEdges[a].push(fwd);
-    vertexEdges[b].push(bwd);
-  }
-
-  // Sort each vertex's outgoing edges by angle so we can compute
-  // "next around face" via the leftmost-turn rule in O(1).
-  for (const list of vertexEdges) {
-    list.sort((p, q) => edges[p].angle - edges[q].angle);
-  }
-
-  // ── 4. Walk faces ──
-  // Around a face (CCW interior), the next half-edge after entering
-  // a vertex along edge `e` is the half-edge whose origin is the
-  // entered vertex AND whose direction is the *clockwise* neighbour
-  // of e.twin's direction in the cyclic angle ordering.
-  //
-  //     prev = e
-  //     v = e.dest
-  //     fanIdx = position of e.twin in vertexEdges[v]
-  //     next = vertexEdges[v][(fanIdx - 1 + len) % len]
-  for (const e of edges) {
-    if (e.next !== -1) continue;
-    const v = e.dest;
-    const fan = vertexEdges[v];
-    const idx = fan.indexOf(e.twin);
-    if (idx < 0) continue; // structurally impossible, but defensive
-    const nextIdx = (idx - 1 + fan.length) % fan.length;
-    e.next = fan[nextIdx];
-  }
-
-  let faceCount = 0;
-  const faceCycles: number[][] = [];
-  for (const e of edges) {
-    if (e.face !== -1) continue;
-    const cycle: number[] = [];
-    let cur = e.id;
-    let safety = 0;
-    while (cur !== -1 && edges[cur].face === -1 && safety++ < edges.length + 4) {
-      edges[cur].face = faceCount;
-      cycle.push(cur);
-      cur = edges[cur].next;
-      if (cur === e.id) break;
-    }
-    faceCycles.push(cycle);
-    faceCount++;
-  }
-
-  // ── 5. Compute signed area for each cycle, drop outer ──
-  type FaceArea = { idx: number; area: number; signed: number };
-  const faceAreas: FaceArea[] = faceCycles.map((cycle, idx) => {
-    let signed = 0;
-    for (const eid of cycle) {
-      const eg = edges[eid];
-      const p = vertices[eg.origin].pt;
-      const q = vertices[eg.dest].pt;
-      signed += p[0] * q[1] - q[0] * p[1];
-    }
-    signed *= 0.5;
-    return { idx, signed, area: Math.abs(signed) };
-  });
-
-  stats.edges = edges.length;
-  stats.faces = faceCycles.length;
-  log(`half-edge graph: ${edges.length} half-edges, ${faceCycles.length} faces total`);
-
-  // ── 6. Drop outer faces + filter by min area + emit CCW outlines ──
-  // With the leftmost-turn walk every interior (enclosed) face winds
-  // CCW (signed area > 0); the unbounded face surrounding each
-  // connected component winds CW (signed area < 0). Drop the
-  // negatives — that handles the multi-component case naturally,
-  // since each component contributes its own outer face.
-  const out: DetectedSpace[] = [];
-  for (const f of faceAreas) {
-    if (f.signed <= 0) {
-      stats.outerFacesDropped++;
-      continue;
-    }
-    if (f.area < minArea) {
-      stats.belowMinAreaDropped++;
-      log(`face #${f.idx}: dropped (area=${f.area.toFixed(3)} < minArea=${minArea})`);
-      continue;
-    }
-    const cycle = faceCycles[f.idx];
-    const outline: Vec2[] = cycle.map((eid) => {
-      const v = vertices[edges[eid].origin].pt;
-      return [v[0], v[1]];
-    });
-    out.push({ outline, area: f.area });
-    if (f.area > stats.largestArea) stats.largestArea = f.area;
-  }
-
-  // Stable sort: largest area first so the UI shows "main rooms" up top.
-  out.sort((a, b) => b.area - a.area);
-  log(`detected ${out.length} interior region(s); dropped ${stats.outerFacesDropped} outer + ${stats.belowMinAreaDropped} below min-area`);
-  return { spaces: out, stats };
-}
-
-/**
- * Closest point on segment ab to a query point q, plus the
- * parametric distance `t ∈ [0, 1]` along ab. Returns null for
- * zero-length segments.
- */
-function closestPointOnSegment(
-  q: Vec2, a: Vec2, b: Vec2,
-): { point: Vec2; t: number } | null {
-  const dx = b[0] - a[0];
-  const dy = b[1] - a[1];
-  const len2 = dx * dx + dy * dy;
-  if (len2 < 1e-12) return null;
-  let t = ((q[0] - a[0]) * dx + (q[1] - a[1]) * dy) / len2;
-  if (t < 0) t = 0;
-  else if (t > 1) t = 1;
-  return { point: [a[0] + t * dx, a[1] + t * dy], t };
-}
-
-/**
- * Proper-segment intersection test in 2D. Returns the crossing point
- * plus the parametric positions on both segments when they cross
- * inside both (excluding shared endpoints at parameter 0 or 1, which
- * produce no new vertex). Uses a small parametric tolerance so two
- * near-coincident endpoints don't register as a fresh interior crossing.
- */
-function segmentIntersectionParam(
-  p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2,
-): { point: Vec2; t: number; u: number } | null {
-  const x1 = p1[0], y1 = p1[1];
-  const x2 = p2[0], y2 = p2[1];
-  const x3 = p3[0], y3 = p3[1];
-  const x4 = p4[0], y4 = p4[1];
-  const denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
-  if (Math.abs(denom) < EPS) return null; // parallel / coincident
-  const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / denom;
-  const u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / denom;
-  // Allow exact endpoints (t == 0 / 1) so a T-junction registers and
-  // splits the through-segment, but skip when both segments meet
-  // *only* at a shared endpoint (no new vertex needed).
-  const tol = 1e-7;
-  if (t < -tol || t > 1 + tol) return null;
-  if (u < -tol || u > 1 + tol) return null;
-  if ((t < tol || t > 1 - tol) && (u < tol || u > 1 - tol)) return null;
-  return { point: [x1 + t * (x2 - x1), y1 + t * (y2 - y1)], t, u };
+  return { spaces: extractEnclosedFaces(vertices, finalSegs, minArea, stats, log), stats };
 }

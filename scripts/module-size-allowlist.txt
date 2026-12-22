@@ -1,0 +1,58 @@
+# Module-size ratchet allowlist for TypeScript and Node scripts
+# (see scripts/check-module-size.mjs).
+# The non-Rust twin of rust/processing/tests/module_size_allowlist.txt.
+#
+# Non-generated, non-test .ts/.tsx/.mts/.cts/.mjs/.cjs files currently over the
+# ~400-line house rule (AGENTS.md). Each line is '<budget> <path>'; the budget is the line
+# count at the moment it was recorded. The gate fails if any of these grows
+# PAST its budget, or if a NEW file crosses 400 without an entry.
+#
+# The rule: SHRINK OR SPLIT. Budgets ratchet DOWN by default: `--update`
+# refuses to raise a budget or add a row, so the regeneration command cannot
+# quietly undo the ratchet. A raise or a new row IS sanctioned, deliberately —
+# `--update --allow-raise`, justified per file in the PR — the row's own diff
+# is the reviewable line. When a file drops to <= 400,
+# DELETE its row (the gate prints a note telling you to); a stale exemption is
+# permanent slack.
+#
+# `--update` re-records only the files your change touched — plus one
+# deliberate exception: a STALE row is dropped wherever it is. A row at or under
+# the 400-line limit, or one whose file no longer exists, grants no exemption to
+# anybody, so leaving it would mean the regeneration command could not clear a
+# failure it is supposed to clear. A row that still exempts a real file is never
+# touched unless your change touched that file.
+# `--update --all --allow-raise` re-records every row in the tree, annexing
+# slack your change never created: a deliberate sweep, and its own PR. The
+# `--allow-raise` is not optional there — re-recording a file that GREW is a
+# raise, so without it the sweep writes nothing and exits 1.
+#
+# There is no separate digest to re-pin (removed by #3745): a row edit here
+# is the whole change. The gate used to also require moving a per-scope hash
+# stored in scripts/check-module-size.mjs, which was a pure function of these
+# rows anyway — deriving a value from this file and then storing it back in a
+# DIFFERENT file bought no extra review signal (the row diff above already
+# says what changed) while making any two PRs touching the same scope collide
+# on that single pinned line, even when their row edits were disjoint. See
+# scripts/check-module-size.mjs for the two teeth this gate still has.
+#
+# AFTER A MERGE CONFLICT IN THIS FILE (#4388): never resolve by picking a side.
+# The two sides usually change DIFFERENT rows for DIFFERENT reasons, so "take
+# main's" and "take theirs" are both wrong at once. Diff BOTH sides against
+# the MERGE BASE and ask, per row, who changed it and why:
+#
+#   git diff $(git merge-base main BRANCH) main   -- scripts/module-size-allowlist.txt
+#   git diff $(git merge-base main BRANCH) BRANCH -- scripts/module-size-allowlist.txt
+#
+# Then DELETE every row for a file your change did not touch that the gate
+# names (a scoped `--update` leaves those alone), rebase or merge main so the
+# count CI measures is the count you measure, and re-run
+# `pnpm lint:module-size-baseline` for the rest and commit what it writes. The
+# gate diffs this file against the merge base on every run and FAILS a row
+# that differs from it when the file's measured count does not justify it: a
+# row added or raised above the file's size, a row edited for a file under
+# 400 (or gone), or a row kept for a file this change shrank under 400 or
+# removed. A hand-picked number fails; a shrink that landed in another PR
+# stays a note, and so does slack left on a row this change only lowered.
+  1157 apps/viewer/src/hooks/useIfcLoader.ts
+  2185 packages/renderer/src/renderer.ts
+  2138 packages/renderer/src/scene.ts

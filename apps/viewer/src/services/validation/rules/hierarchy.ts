@@ -137,12 +137,13 @@ const orphanElementsRule: ValidationRule = {
         if (!aggregatesParentOf.has(id) && !containedParentOf.has(id)) {
           orphans.push(id);
           if (sample.length < ORPHAN_REPORT_CAP) {
+            const entityType = ctx.getTypeName(id);
             sample.push({
               ruleId: 'hier.orphan-elements',
               severity: 'warning',
-              message: `${type} #${id} has no spatial parent.`,
+              message: `${entityType} #${id} has no spatial parent.`,
               entityId: id,
-              entityType: type,
+              entityType,
             });
           }
         }

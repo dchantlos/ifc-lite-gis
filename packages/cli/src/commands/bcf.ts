@@ -10,10 +10,13 @@
 
 import { readFile, writeFile } from 'node:fs/promises';
 import { BCFNamespace } from '@ifc-lite/sdk';
-import { printJson, getFlag, fatal } from '../output.js';
+import { printJson, getFlag, fatal, positionals } from '../output.js';
+
+/** Flags that take a value: the value is never the subcommand or file (`bcf --out x.bcf create`). */
+const BCF_VALUE_FLAGS = new Set(['--author', '--description', '--file', '--out', '--text', '--title', '--topic']);
 
 export async function bcfCommand(args: string[]): Promise<void> {
-  const subcommand = args.find(a => !a.startsWith('-'));
+  const [subcommand, listPath] = positionals(args, BCF_VALUE_FLAGS);
   if (!subcommand) fatal('Usage: ifc-lite bcf <list|create|add-comment> [options]');
 
   const bcf = new BCFNamespace();
@@ -24,7 +27,8 @@ export async function bcfCommand(args: string[]): Promise<void> {
       const description = getFlag(args, '--description');
       const author = getFlag(args, '--author') ?? 'cli@ifc-lite.com';
       const outPath = getFlag(args, '--out');
-      if (!title) fatal('Usage: ifc-lite bcf create --title "Issue" [--description "..."] [--author email] --out file.bcf');
+      if (!author.trim()) fatal('--author must name someone');
+      if (!title) fatal('Usage: ifc-lite bcf create --title "Missing door" [--description "..."] [--author email] --out file.bcf');
       if (!outPath) fatal('--out is required for BCF creation');
 
       const project = await bcf.createProject({ name: 'CLI Project' });
@@ -39,11 +43,14 @@ export async function bcfCommand(args: string[]): Promise<void> {
     }
 
     case 'list': {
-      const bcfPath = args.find(a => !a.startsWith('-') && a !== 'list');
+      const bcfPath = listPath;
       if (!bcfPath) fatal('Usage: ifc-lite bcf list <file.bcf>');
 
       const data = await readFile(bcfPath);
-      const project = await bcf.read(data.buffer as ArrayBuffer);
+      // Node Buffers can be views into a shared, pooled ArrayBuffer; slice to the
+      // exact file bytes so the ZIP central directory is read from the right end.
+      const ab = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
+      const project = await bcf.read(ab);
       printJson(project);
       break;
     }
@@ -54,18 +61,22 @@ export async function bcfCommand(args: string[]): Promise<void> {
       const text = getFlag(args, '--text');
       const author = getFlag(args, '--author') ?? 'cli@ifc-lite.com';
       const outPath = getFlag(args, '--out');
+      if (!author.trim()) fatal('--author must name someone');
       if (!bcfPath || !text) fatal('Usage: ifc-lite bcf add-comment --file <file.bcf> --text "..." [--topic id] --out <file.bcf>');
       if (!outPath) fatal('--out is required');
 
       const data = await readFile(bcfPath);
-      const project = await bcf.read(data.buffer as ArrayBuffer) as { topics?: Array<{ guid: string }> | Map<string, { guid: string }> };
+      // Slice to the exact file bytes (see `list`): a pooled Buffer.buffer would
+      // otherwise hand the ZIP parser trailing garbage and corrupt the re-serialize.
+      const ab = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
+      const project = await bcf.read(ab) as { topics?: Array<{ guid: string }> | Map<string, { guid: string }> };
       const comment = await bcf.createComment({ author, comment: text });
 
       // Add comment to first topic if no topic ID specified
       if (project.topics) {
         const topics = Array.isArray(project.topics) ? project.topics : [...project.topics.values()];
         const target = topicId
-          ? topics.find((t: any) => t.guid === topicId)
+          ? topics.find(t => t.guid === topicId)
           : topics[0];
         if (target) {
           await bcf.addComment(target, comment);

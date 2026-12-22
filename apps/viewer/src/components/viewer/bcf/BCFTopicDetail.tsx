@@ -15,11 +15,12 @@ import {
   Send,
   Trash2,
   User,
-  MousePointer2,
-  Focus,
-  EyeOff,
+  Crosshair,
+  Pencil,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { IconButton } from '@/components/ui/icon-button';
+import { BCFCaptureWillInclude, BCFViewpointCaptureButtons } from './BCFViewpointCaptureButtons';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import {
@@ -31,9 +32,10 @@ import {
 } from '@/components/ui/select';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Separator } from '@/components/ui/separator';
+import { PlainButton } from '@/components/ui/plain-button';
 import type { BCFTopic, BCFViewpoint } from '@ifc-lite/bcf';
+import { useTranslation } from '@/i18n';
 import { PriorityBadge, formatDate, formatDateTime, TOPIC_STATUSES } from './bcfHelpers';
-
 // ============================================================================
 // Types
 // ============================================================================
@@ -41,11 +43,19 @@ import { PriorityBadge, formatDate, formatDateTime, TOPIC_STATUSES } from './bcf
 export interface BCFTopicDetailProps {
   topic: BCFTopic;
   onBack: () => void;
+  /** Open the edit form for this topic (#1461). */
+  onEditTopic: () => void;
   onAddComment: (text: string, viewpointGuid?: string) => void;
   onAddViewpoint: () => void;
+  onAddSectionViewpoint: () => void;
+  /** True while a 3D or 2D viewpoint capture is appending to this topic. */
+  capturingViewpoint?: boolean;
+  sectionViewpointBlockReason: string | null;
   onActivateViewpoint: (viewpoint: BCFViewpoint) => void;
   onDeleteViewpoint: (viewpointGuid: string) => void;
   onUpdateStatus: (status: string) => void;
+  onZoomToTopic: () => void;
+  canZoomToTopic: boolean;
   onDeleteTopic: () => void;
   // Viewer state info for capture feedback
   selectionCount: number;
@@ -60,16 +70,23 @@ export interface BCFTopicDetailProps {
 export function BCFTopicDetail({
   topic,
   onBack,
+  onEditTopic,
   onAddComment,
   onAddViewpoint,
+  onAddSectionViewpoint,
+  capturingViewpoint = false,
+  sectionViewpointBlockReason,
   onActivateViewpoint,
   onDeleteViewpoint,
   onUpdateStatus,
+  onZoomToTopic,
+  canZoomToTopic,
   onDeleteTopic,
   selectionCount,
   hasIsolation,
   hasHiddenEntities,
 }: BCFTopicDetailProps) {
+  const { t } = useTranslation();
   const [commentText, setCommentText] = useState('');
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [selectedViewpointGuid, setSelectedViewpointGuid] = useState<string | null>(null);
@@ -99,19 +116,42 @@ export function BCFTopicDetail({
     [handleSubmitComment]
   );
 
+  const createdText = topic.creationAuthor && topic.creationDate
+    ? t('bcf.topicDetail.createdByOn', { author: topic.creationAuthor, date: formatDateTime(topic.creationDate) })
+    : topic.creationAuthor
+      ? t('bcf.topicDetail.createdBy', { author: topic.creationAuthor })
+      : t('bcf.topicDetail.createdOn', { date: formatDateTime(topic.creationDate) });
+
   return (
     <div className="flex flex-col h-full relative">
       {/* Header */}
       <div className="flex items-center gap-2 px-3 py-2 border-b border-border">
-        <Button variant="ghost" size="sm" onClick={onBack}>
+        <IconButton label={t('bcf.topicDetail.backToTopics')} variant="ghost" size="sm" onClick={onBack}>
           <ChevronLeft className="h-4 w-4" />
-        </Button>
+        </IconButton>
         <h3 className="font-medium text-sm flex-1 truncate">{topic.title}</h3>
+        <IconButton
+          label={t('bcf.topicDetail.zoomToTopicAria')}
+          tooltip={t('bcf.topicDetail.zoomTo')}
+          size="sm"
+          onClick={onZoomToTopic}
+          disabled={!canZoomToTopic}
+        >
+          <Crosshair className="h-4 w-4" aria-hidden />
+        </IconButton>
+        <IconButton
+          label={t('bcf.topicDetail.editTopic')}
+          size="sm"
+          onClick={onEditTopic}
+        >
+          <Pencil className="h-4 w-4" aria-hidden />
+        </IconButton>
         <Button
           variant="ghost"
           size="sm"
           onClick={() => setShowDeleteConfirm(true)}
           className="text-destructive hover:text-destructive"
+          aria-label={t('bcf.topicDetail.deleteTopicAria')}
         >
           <Trash2 className="h-4 w-4" />
         </Button>
@@ -147,12 +187,9 @@ export function BCFTopicDetail({
             )}
 
             <div className="text-xs text-muted-foreground space-y-1">
-              <p>
-                Created by {topic.creationAuthor} on{' '}
-                {formatDateTime(topic.creationDate)}
-              </p>
-              {topic.assignedTo && <p>Assigned to: {topic.assignedTo}</p>}
-              {topic.dueDate && <p>Due: {formatDate(topic.dueDate)}</p>}
+              {(topic.creationAuthor || topic.creationDate) && <p>{createdText}</p>}
+              {topic.assignedTo && <p>{t('bcf.topicDetail.assignedTo', { name: topic.assignedTo })}</p>}
+              {topic.dueDate && <p>{t('bcf.topicDetail.due', { date: formatDate(topic.dueDate) })}</p>}
             </div>
           </div>
 
@@ -160,46 +197,18 @@ export function BCFTopicDetail({
 
           {/* Viewpoints */}
           <div>
-            <div className="flex items-center justify-between mb-2">
-              <h4 className="text-sm font-medium">Viewpoints</h4>
-              <Button variant="outline" size="sm" onClick={onAddViewpoint}>
-                <Camera className="h-3 w-3 mr-1" />
-                Capture
-              </Button>
+            <div className="mb-2 space-y-1.5">
+              <h4 className="text-sm font-medium">{t('bcf.topicDetail.viewpointsHeading')}</h4>
+              <BCFViewpointCaptureButtons onCapture3D={onAddViewpoint} onCapture2D={onAddSectionViewpoint} capture2DBlockReason={sectionViewpointBlockReason} capturing={capturingViewpoint} />
             </div>
 
-            {/* Capture info - what will be included */}
-            {(selectionCount > 0 || hasIsolation || hasHiddenEntities) && (
-              <div className="mb-2 p-2 bg-muted/50 rounded-md text-xs text-muted-foreground">
-                <p className="font-medium mb-1">Capture will include:</p>
-                <ul className="space-y-0.5">
-                  {selectionCount > 0 && (
-                    <li className="flex items-center gap-1">
-                      <MousePointer2 className="h-3 w-3" />
-                      {selectionCount} selected {selectionCount === 1 ? 'object' : 'objects'}
-                    </li>
-                  )}
-                  {hasIsolation && (
-                    <li className="flex items-center gap-1">
-                      <Focus className="h-3 w-3" />
-                      Isolated objects (others hidden)
-                    </li>
-                  )}
-                  {hasHiddenEntities && !hasIsolation && (
-                    <li className="flex items-center gap-1">
-                      <EyeOff className="h-3 w-3" />
-                      Hidden objects
-                    </li>
-                  )}
-                </ul>
-              </div>
-            )}
+            <BCFCaptureWillInclude selectionCount={selectionCount} hasIsolation={hasIsolation} hasHiddenEntities={hasHiddenEntities} />
 
             {topic.viewpoints.length === 0 ? (
-              <p className="text-xs text-muted-foreground">No viewpoints captured</p>
+              <p className="text-xs text-muted-foreground">{t('bcf.topicDetail.noViewpoints')}</p>
             ) : (
               <div className="space-y-2">
-                {topic.viewpoints.map((vp) => {
+                {topic.viewpoints.map((vp, index) => {
                   const isSelected = selectedViewpointGuid === vp.guid;
                   const commentCount = topic.comments.filter(c => c.viewpointGuid === vp.guid).length;
                   return (
@@ -212,43 +221,40 @@ export function BCFTopicDetail({
                       {/* Snapshot */}
                       <div className="relative group">
                         {vp.snapshot ? (
-                          <img
-                            src={vp.snapshot}
-                            alt="Viewpoint"
-                            className="w-full object-contain cursor-pointer hover:opacity-90 transition-opacity"
-                            onClick={() => onActivateViewpoint(vp)}
-                          />
+                          <PlainButton aria-label={`${t('bcf.topicDetail.viewpointAlt')} ${index + 1}`} className="block w-full hover:opacity-90 transition-opacity focus-visible:outline-solid focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary focus-visible:ring-0" onClick={() => onActivateViewpoint(vp)}>
+                            <img src={vp.snapshot} alt={t('bcf.topicDetail.viewpointAlt')} className="w-full object-contain" />
+                          </PlainButton>
                         ) : (
-                          <div
-                            className="w-full aspect-video bg-muted flex items-center justify-center cursor-pointer hover:bg-muted/80 transition-colors min-h-[120px]"
+                          <PlainButton
+                            aria-label={`${t('bcf.topicDetail.viewpointAlt')} ${index + 1}`}
+                            className="w-full aspect-video bg-muted flex items-center justify-center hover:bg-muted/80 min-h-30 focus-visible:outline-solid focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary focus-visible:ring-0"
                             onClick={() => onActivateViewpoint(vp)}
                           >
                             <Camera className="h-6 w-6 text-muted-foreground" />
-                          </div>
+                          </PlainButton>
                         )}
-                        {/* Delete button - hover only */}
-                        <Button
+                        {/* Delete button - on hover or keyboard focus */}
+                        <IconButton
+                          label={t('bcf.topicDetail.deleteViewpointAria')}
                           variant="destructive"
-                          size="icon"
-                          className="absolute top-1 right-1 h-6 w-6 opacity-0 group-hover:opacity-100 transition-opacity"
+                          className="absolute top-1 right-1 h-6 w-6 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
                           onClick={(e) => {
                             e.stopPropagation();
                             onDeleteViewpoint(vp.guid);
                           }}
                         >
                           <Trash2 className="h-3 w-3" />
-                        </Button>
+                        </IconButton>
                       </div>
                       {/* Action bar - always visible */}
                       <div className="flex items-center justify-between px-2 py-1.5 bg-muted/30">
                         <Button
-                          variant={isSelected ? 'default' : 'ghost'}
-                          size="sm"
+                          variant="toggle" aria-pressed={isSelected} size="sm"
                           className="h-7 text-xs gap-1"
                           onClick={() => setSelectedViewpointGuid(isSelected ? null : vp.guid)}
                         >
                           <MessageSquare className="h-3 w-3" />
-                          {commentCount > 0 ? `${commentCount} comment${commentCount > 1 ? 's' : ''}` : 'Comment'}
+                          {commentCount > 0 ? t('bcf.topicDetail.commentCount', { count: commentCount }) : t('bcf.topicDetail.commentAction')}
                         </Button>
                         <Button
                           variant="ghost"
@@ -256,7 +262,7 @@ export function BCFTopicDetail({
                           className="h-7 text-xs"
                           onClick={() => onActivateViewpoint(vp)}
                         >
-                          Go to view
+                          {t('bcf.topicDetail.goToView')}
                         </Button>
                       </div>
                     </div>
@@ -270,9 +276,7 @@ export function BCFTopicDetail({
 
           {/* Comments */}
           <div>
-            <h4 className="text-sm font-medium mb-2">
-              Comments ({topic.comments.length})
-            </h4>
+            <h4 className="text-sm font-medium mb-2">{t('bcf.topicDetail.commentsHeading', { count: topic.comments.length })}</h4>
 
             <div className="space-y-3">
               {topic.comments.map((comment) => {
@@ -287,22 +291,21 @@ export function BCFTopicDetail({
                   >
                     {/* Show associated viewpoint thumbnail if present */}
                     {associatedViewpoint?.snapshot && (
-                      <div
-                        className="mb-2 rounded overflow-hidden border border-border cursor-pointer hover:opacity-80 transition-opacity"
+                      <PlainButton
+                        className="mb-2 block w-full rounded overflow-hidden border border-border hover:opacity-80 transition-opacity"
                         onClick={() => onActivateViewpoint(associatedViewpoint)}
                       >
                         <img
                           src={associatedViewpoint.snapshot}
-                          alt="Associated viewpoint"
+                          alt={t('bcf.topicDetail.associatedViewpointAlt')}
                           className="w-full max-h-24 object-contain bg-muted"
                         />
-                      </div>
+                      </PlainButton>
                     )}
                     <div className="flex items-center gap-2 mb-1 text-xs text-muted-foreground">
-                      <User className="h-3 w-3" />
-                      <span>{comment.author.split('@')[0]}</span>
-                      <span>-</span>
-                      <span>{formatDateTime(comment.date)}</span>
+                      {comment.author && <><User className="h-3 w-3" /><span>{comment.author.split('@')[0]}</span></>}
+                      {comment.author && comment.date && <span>-</span>}
+                      {comment.date && <span>{formatDateTime(comment.date)}</span>}
                       {comment.viewpointGuid && (
                         <span className="flex items-center gap-0.5">
                           <Camera className="h-3 w-3" />
@@ -326,34 +329,33 @@ export function BCFTopicDetail({
             {selectedViewpoint.snapshot && (
               <img
                 src={selectedViewpoint.snapshot}
-                alt="Selected viewpoint"
+                alt={t('bcf.topicDetail.selectedViewpointAlt')}
                 className="w-12 h-10 object-contain rounded bg-muted"
               />
             )}
             <div className="flex-1 min-w-0">
-              <p className="text-xs text-muted-foreground">Commenting on viewpoint</p>
+              <p className="text-xs text-muted-foreground">{t('bcf.topicDetail.commentingOnViewpoint')}</p>
             </div>
-            <Button
-              variant="ghost"
-              size="icon"
+            <IconButton
+              label={t('bcf.topicDetail.cancelViewpointCommentAria')}
               className="h-6 w-6 shrink-0"
               onClick={() => setSelectedViewpointGuid(null)}
             >
               <X className="h-3 w-3" />
-            </Button>
+            </IconButton>
           </div>
         )}
         <div className="flex gap-2">
-          <Input
-            placeholder={selectedViewpoint ? "Add comment on viewpoint..." : "Add a comment..."}
+          <Input aria-label={t('bcf.topicDetail.commentInputLabel')}
+            placeholder={selectedViewpoint ? t('bcf.topicDetail.addCommentOnViewpointPlaceholder') : t('bcf.topicDetail.addCommentPlaceholder')}
             value={commentText}
             onChange={(e) => setCommentText(e.target.value)}
             onKeyDown={handleKeyDown}
             className="flex-1"
           />
-          <Button size="icon" onClick={handleSubmitComment} disabled={!commentText.trim()}>
+          <IconButton label={t('bcf.topicDetail.sendCommentAria')} onClick={handleSubmitComment} disabled={!commentText.trim()}>
             <Send className="h-4 w-4" />
-          </Button>
+          </IconButton>
         </div>
       </div>
 
@@ -361,13 +363,11 @@ export function BCFTopicDetail({
       {showDeleteConfirm && (
         <div className="absolute inset-0 bg-background/90 flex items-center justify-center p-4">
           <div className="bg-card border rounded-lg p-4 max-w-xs">
-            <h4 className="font-medium mb-2">Delete Topic?</h4>
-            <p className="text-sm text-muted-foreground mb-4">
-              This will permanently delete this topic and all its comments and viewpoints.
-            </p>
+            <h4 className="font-medium mb-2">{t('bcf.topicDetail.deleteConfirmTitle')}</h4>
+            <p className="text-sm text-muted-foreground mb-4">{t('bcf.topicDetail.deleteConfirmBody')}</p>
             <div className="flex gap-2 justify-end">
               <Button variant="outline" size="sm" onClick={() => setShowDeleteConfirm(false)}>
-                Cancel
+                {t('common.cancel')}
               </Button>
               <Button
                 variant="destructive"
@@ -377,7 +377,7 @@ export function BCFTopicDetail({
                   setShowDeleteConfirm(false);
                 }}
               >
-                Delete
+                {t('common.delete')}
               </Button>
             </div>
           </div>

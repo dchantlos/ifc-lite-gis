@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 /**
- * LAS / LAZ ingest path for the viewer.
+ * LAS / LAZ (and COPC, via `copc/copcLodStream.ts`) ingest path for the viewer.
  *
  * Streams a Blob through `@ifc-lite/pointcloud`'s decode worker and
  * pushes chunks directly into the renderer via the streaming API. The
@@ -13,125 +13,36 @@
  */
 
 import type { Renderer } from '@ifc-lite/renderer';
-import {
-  streamPointCloud,
-  type DecodedPointChunk,
-  type StreamHandle,
+import type {
+  StreamPointCloudOptions,
+  StreamHandle,
+  PointSourceSpatialMetadata,
 } from '@ifc-lite/pointcloud';
-import type { CoordinateInfo, GeometryResult, PointCloudAsset } from '@ifc-lite/geometry';
+import type { GeometryResult, ModelSpatialReference } from '@ifc-lite/geometry';
 import type { IfcDataStore } from '@ifc-lite/parser';
 import type { SchemaVersion } from '../../store/types.js';
-import { createCoordinateInfo } from '../../utils/localParsingUtils.js';
+import {
+  registerPointCloudAlignment, retargetPointCloudDecodeOrigin,
+  type PointCloudAlignmentTransform,
+} from './pointCloudAlignment.js';
+import {
+  addPointsToScanCache,
+  registerPointCloudScanCache,
+  setPointCloudScanCacheOrigin,
+} from './pointCloudScanCache.js';
+import { swapZupChunkToYup } from './pointCloudFrame.js';
+import { syncPointCloudRenderFrame, watchPointCloudRenderFrame } from './pointCloudFrameSync.js';
+import { streamPointCloudOrCopc } from './copc/copcLodStream.js';
+import {
+  cleanupPointCloudIngest,
+  createPointCloudClassCountsTracker,
+  createPointCloudDataStore,
+  createPointCloudGeometryResult,
+  maybeLogChunkClassHistogram,
+} from './pointCloudIngestHelpers.js';
 
-export type PointCloudFormat = 'las' | 'laz' | 'ply' | 'pcd' | 'e57';
-
-/**
- * IfcTypeEnum.IfcGeographicElement — the closest IFC4 entity for a scan
- * is `IfcGeographicElement`. We hard-code the enum value (58) here so
- * we don't pull `@ifc-lite/data` into the viewer ingest path.
- */
-const IFC_GEOGRAPHIC_ELEMENT_ENUM = 58;
-
-/**
- * Synthetic IfcDataStore for a point-cloud-only model. Picking a point
- * sets the synthetic expressId as the selected entity, which then runs
- * through the regular property/hover/properties-panel pipeline. That
- * pipeline calls `entities.getTypeName / getName / getGlobalId` and
- * `properties.getForEntity` — without those methods, picking crashes
- * with "getTypeName is not a function". We give it just enough shape
- * to round-trip the single synthetic entity.
- */
-function emptyDataStore(
-  buffer: ArrayBuffer,
-  expressId: number,
-  fileName: string,
-): IfcDataStore {
-  const expressIds = new Uint32Array([expressId]);
-  const empty32 = new Uint32Array(0);
-  const empty8 = new Uint8Array(0);
-  const emptyI32 = new Int32Array(0);
-  const indexOf = (id: number) => (id === expressId ? 0 : -1);
-  const entities = {
-    count: 1,
-    expressId: expressIds,
-    typeEnum: new Uint16Array([IFC_GEOGRAPHIC_ELEMENT_ENUM]),
-    globalId: empty32,
-    name: empty32,
-    description: empty32,
-    objectType: empty32,
-    flags: new Uint8Array([0]),
-    containedInStorey: new Int32Array([-1]),
-    definedByType: new Int32Array([-1]),
-    geometryIndex: new Int32Array([-1]),
-    typeRanges: new Map(),
-    getGlobalId: (id: number) => (indexOf(id) >= 0 ? `pointcloud-${expressId}` : ''),
-    getName: (id: number) => (indexOf(id) >= 0 ? fileName : ''),
-    getDescription: () => '',
-    getObjectType: () => '',
-    getTypeName: (id: number) => (indexOf(id) >= 0 ? 'IfcGeographicElement' : 'Unknown'),
-    hasGeometry: (id: number) => indexOf(id) >= 0,
-    getByType: () => [expressId],
-    getTypeEnum: (id: number) =>
-      indexOf(id) >= 0 ? IFC_GEOGRAPHIC_ELEMENT_ENUM : 9999, // 9999 = Unknown
-    getExpressIdByGlobalId: (gid: string) =>
-      gid === `pointcloud-${expressId}` ? expressId : -1,
-    getGlobalIdMap: () => new Map([[`pointcloud-${expressId}`, expressId]]),
-  };
-  const properties = {
-    count: 0,
-    entityId: empty32, psetName: empty32, psetGlobalId: empty32,
-    propName: empty32, propType: empty8,
-    valueString: empty32, valueReal: new Float64Array(0),
-    valueInt: emptyI32, valueBool: empty8, unitId: emptyI32,
-    entityIndex: new Map<number, number[]>(),
-    psetIndex: new Map<number, number[]>(),
-    propIndex: new Map<number, number[]>(),
-    getForEntity: () => [],
-    getPropertyValue: () => null,
-    findByProperty: () => [],
-  };
-  const quantities = {
-    count: 0,
-    entityId: empty32, qsetName: empty32, qsetGlobalId: empty32,
-    quantityName: empty32, quantityType: empty8,
-    valueReal: new Float64Array(0), unitId: emptyI32,
-    entityIndex: new Map<number, number[]>(),
-    qsetIndex: new Map<number, number[]>(),
-    getForEntity: () => [],
-  };
-  const relationships = {
-    count: 0,
-    relType: empty8, relatingId: empty32, relatedId: empty32,
-    byRelating: new Map<number, number[]>(),
-    byRelated: new Map<number, number[]>(),
-    getOutgoing: () => [],
-    getIncoming: () => [],
-    getRelated: () => [],
-    getRelating: () => [],
-  };
-  const byId = new Map<number, unknown>([[expressId, { expressId }]]);
-  return {
-    fileSize: buffer.byteLength,
-    schemaVersion: 'IFC4' as const,
-    entityCount: 1,
-    parseTime: 0,
-    source: new Uint8Array(0),
-    entityIndex: {
-      byId: byId as unknown as IfcDataStore['entityIndex']['byId'],
-      byType: new Map([['IFCGEOGRAPHICELEMENT', [expressId]]]),
-    },
-    strings: {
-      get: () => '',
-      getId: () => 0,
-      count: 0,
-    } as unknown as IfcDataStore['strings'],
-    entities: entities as unknown as IfcDataStore['entities'],
-    properties: properties as unknown as IfcDataStore['properties'],
-    quantities: quantities as unknown as IfcDataStore['quantities'],
-    relationships: relationships as unknown as IfcDataStore['relationships'],
-    spatialHierarchy: undefined,
-  } as unknown as IfcDataStore;
-}
+import type { PointCloudFormat } from './pointCloudFormat.js';
+export type { PointCloudFormat } from './pointCloudFormat.js';
 
 export interface PointCloudIngestResult {
   dataStore: IfcDataStore;
@@ -149,90 +60,72 @@ export interface PointCloudIngestOptions {
   format: PointCloudFormat;
   blob: Blob;
   fileName: string;
-  buffer: ArrayBuffer;
+  /** Source file size in bytes — used only for the synthetic data store.
+   *  Point clouds stream from `blob`; the whole file is never read into
+   *  memory here, so we take the size rather than an ArrayBuffer. */
+  fileSize: number;
   /** Renderer to push chunks into. Streaming starts immediately. */
   renderer: Renderer;
-  /** Express ID assigned to this asset (for picking + federation). */
+  /** Express ID assigned to this asset (for picking + federation). The
+   *  global id and model index are bound after registration (#6887,
+   *  `pointCloudIdentity.ts`), since neither exists while streaming starts. */
   expressId?: number;
-  /** Federation index (set when the model registry is multi-model). */
-  modelIndex?: number;
   /** Soft cap on points held on the GPU. Default: 25M. */
   maxPointsInMemory?: number;
-  /** Hard cap on file size in bytes. Default: 4 GB. */
+  /** Hard cap on file size in bytes. Default: per format, see `streamPointCloud`. */
   maxFileSize?: number;
+  /**
+   * Points retained CPU-side (reservoir-sampled) for the 2D section scan
+   * layer (issue #1805) — the GPU upload never keeps a JS-side copy, so
+   * this is the only way the section view can select an in-band slice.
+   * Default: {@link DEFAULT_SCAN_CACHE_CAPACITY}.
+   */
+  maxScanCachePoints?: number;
   /** Progress callback shared with the existing UI. */
   onProgress?: (progress: { phase: string; percent: number }) => void;
+  /** Source-declared CRS metadata, delivered before the first GPU chunk. */
+  onSpatialMetadata?: (metadata: PointSourceSpatialMetadata | undefined) => void;
   /** Notified with +1 when streaming starts and -1 if it errors. */
   onAssetCountDelta?: (delta: number) => void;
+  /**
+   * Classification histogram for the streamed scan (#1783). Called
+   * with the renderer handle id and the running classId → point-count
+   * record — periodically during streaming so the classes checklist
+   * fills in progressively, and once more on completion. Called with
+   * `null` when the stream errors (asset removed) or when no chunk
+   * carried classifications.
+   */
+  onClassCounts?: (handleId: number, counts: Record<number, number> | null) => void;
   /** Abort signal to cancel ingest. */
   signal?: AbortSignal;
+  /** In-process decoder seam used by integration tests; production uses the worker source. */
+  createSource?: StreamPointCloudOptions['createSource'];
+  /**
+   * IfcMapConversion-derived alignment transform for this scan (issue
+   * #1804), computed by the caller from the reference model's
+   * georeference (`computePointCloudAlignment`). `undefined` when the
+   * loaded model has no usable `IfcMapConversion` — the scan keeps its
+   * native coordinates relative to the shared render origin.
+   * When present:
+   *   - decoding subtracts a nearby scan origin in f64 before narrowing,
+   *     then retargets this alignment to that origin before the first chunk.
+   *     This preserves detail even when the scan is far from the IFC.
+   *   - the asset defaults to the ALIGNED matrix (alignment ON) and is
+   *     registered so the panel's toggle can flip every loaded scan
+   *     between aligned/unaligned without re-streaming.
+   */
+  alignment?: PointCloudAlignmentTransform;
+  /** Alignment toggle's current value at ingest time. Defaults to `true`
+   *  (aligned) — matches the issue's "on by default" requirement. Only
+   *  consulted when `alignment` is provided. */
+  alignmentEnabled?: boolean;
+  /** Declared scan CRS retained even when no compatible anchor exists yet. */
+  spatialReference?: ModelSpatialReference;
 }
 
-/**
- * Detect a supported point-cloud format from filename or magic bytes.
- * Returns null when the buffer isn't a recognised format.
- *
- * Magic-byte sniffing covers files renamed by users:
- *   - LAS:  "LASF" (0x4653414c)
- *   - PLY:  "ply\n" or "ply\r\n" at offset 0
- *   - PCD:  "# .PCD" or any `.PCD` token in first 32 bytes
- *   - LAZ:  shares LAS magic; we trust the extension here
- */
-export function detectPointCloudFormat(
-  fileName: string,
-  buffer: ArrayBuffer | null,
-): PointCloudFormat | null {
-  const lower = fileName.toLowerCase();
-  if (lower.endsWith('.las')) return 'las';
-  if (lower.endsWith('.laz')) return 'laz';
-  if (lower.endsWith('.ply')) return 'ply';
-  if (lower.endsWith('.pcd')) return 'pcd';
-  if (lower.endsWith('.e57')) return 'e57';
-  if (buffer && buffer.byteLength >= 8) {
-    const view = new DataView(buffer, 0, Math.min(buffer.byteLength, 32));
-    if (view.getUint32(0, true) === 0x4653414c) return 'las';
-    // ASCII probe — first three bytes "ply" → PLY; "# .P" or ".PCD" → PCD.
-    const b0 = view.getUint8(0), b1 = view.getUint8(1), b2 = view.getUint8(2);
-    if (b0 === 0x70 /* p */ && b1 === 0x6c /* l */ && b2 === 0x79 /* y */) return 'ply';
-    if (b0 === 0x23 /* # */ && view.byteLength > 4 && view.getUint8(2) === 0x2e /* . */) return 'pcd';
-    // E57 magic = "ASTM-E57" (8 bytes)
-    if (
-      view.getUint8(0) === 0x41 && view.getUint8(1) === 0x53
-      && view.getUint8(2) === 0x54 && view.getUint8(3) === 0x4d
-      && view.getUint8(4) === 0x2d && view.getUint8(5) === 0x45
-      && view.getUint8(6) === 0x35 && view.getUint8(7) === 0x37
-    ) return 'e57';
-  }
-  return null;
-}
-
-/**
- * Map common unsupported formats to a user-facing explanation. Drop
- * handlers call this when nothing else recognises a dropped file so the
- * user sees "this is a Recap project, export to E57" instead of nothing
- * happening.
- */
-export function describeUnsupportedFormat(fileName: string): string | null {
-  const lower = fileName.toLowerCase();
-  if (lower.endsWith('.zip')) {
-    return 'ZIP archive — please extract first. .ply / .las / .laz / .e57 files inside will load.';
-  }
-  if (
-    lower.endsWith('.rwp') || lower.endsWith('.rwi')
-    || lower.endsWith('.rwcx') || lower.endsWith('.dmt')
-    || lower.endsWith('.lay') || lower.endsWith('.db1')
-  ) {
-    return 'Autodesk ReCap (.rwp/.rwi/.rwcx) is a proprietary format we cannot decode. Export to E57 or LAS from ReCap.';
-  }
-  if (lower.endsWith('.skp')) return 'SketchUp model — not a point cloud.';
-  if (lower.endsWith('.fls') || lower.endsWith('.lsproj')) {
-    return 'Faro Scene project — export to E57 from Scene to load it here.';
-  }
-  if (lower.endsWith('.pts') || lower.endsWith('.xyz')) {
-    return 'PTS / XYZ ASCII points — not yet supported (export to PLY or LAS).';
-  }
-  return null;
-}
+// `describeUnsupportedFormat` moved to ./unsupportedFormat.ts (#4099) — this
+// module was at its module-size budget and that function has no dependency
+// on the point-cloud pipeline below.
 
 /**
  * Counter for synthetic expressIds when callers don't supply one.
@@ -255,10 +148,46 @@ export function ingestPointCloud(opts: PointCloudIngestOptions): PointCloudInges
   const handle = opts.renderer.beginPointCloudStream({
     expressId,
     ifcType: 'IfcGeographicElement',
-    modelIndex: opts.modelIndex,
   });
   const onCountChange = opts.onAssetCountDelta ?? (() => {});
   onCountChange(+1);
+  // Reservoir-sample a bounded CPU-side copy for the 2D section scan layer
+  // (issue #1805) — see pointCloudScanCache.ts for why this can't just read
+  // back the GPU buffer.
+  registerPointCloudScanCache(handle.id, opts.maxScanCachePoints);
+
+  // IfcMapConversion alignment (issue #1804): register so the panel's
+  // global toggle can flip this asset later, and push the initial matrix
+  // now (default ON — matches the issue's "apply by default" ask).
+  //
+  // The aligned matrix assumes positions were decode-shifted by
+  // `decodeOriginOffset` (in f64, inside the decoder). Every format's
+  // streaming source now consumes `streamPointCloud`'s `originOffset`
+  // (originally LAS/LAZ-only; extended to E57/PLY/PCD/PTS/XYZ), so the
+  // matrix is valid for any format here — no gate needed.
+  const alignment = opts.alignment;
+  const alignmentEnabled = opts.alignmentEnabled ?? true;
+  // Register every scan, even before a compatible anchor exists. The registry
+  // retains its explicit source CRS and can atomically realign it when an IFC
+  // anchor loads later; omitting raw scans made model-after-scan order depend
+  // on a manual reload.
+  try {
+    watchPointCloudRenderFrame(opts.renderer);
+    registerPointCloudAlignment(handle, alignment, alignmentEnabled, {
+      sourceSpatialReference: opts.spatialReference,
+      sourceUnit: opts.format === 'las' || opts.format === 'laz' ? 'mapUnit' : 'metre',
+    });
+    retargetPointCloudDecodeOrigin(opts.renderer, handle, alignment?.decodeOriginOffset ?? [0, 0, 0]);
+  } catch (error) {
+    cleanupPointCloudIngest(opts.renderer, handle, onCountChange);
+    throw error;
+  }
+
+  const classCountsTracker = createPointCloudClassCountsTracker(
+    () => Boolean(opts.onClassCounts),
+    (counts) => opts.onClassCounts?.(handle.id, counts),
+  );
+  const clearClassCounts = () => opts.onClassCounts?.(handle.id, null);
 
   // `streamPointCloud()` can throw synchronously during validation /
   // worker setup (e.g. invalid `chunkSize`, oversized blob). The
@@ -268,14 +197,20 @@ export function ingestPointCloud(opts: PointCloudIngestOptions): PointCloudInges
   // permanently inflated.
   let stream: StreamHandle;
   try {
-    stream = streamPointCloud({
+    // A COPC file (detected by its VLR) streams view-dependent LOD nodes instead (#6869).
+    stream = streamPointCloudOrCopc({
       format: opts.format,
       blob: opts.blob,
       label: opts.fileName,
       maxPointsInMemory: opts.maxPointsInMemory,
       maxFileSize: opts.maxFileSize,
       signal: opts.signal,
+      createSource: opts.createSource,
+      autoOrigin: true,
       onOpen: (info) => {
+        opts.onSpatialMetadata?.(info.spatialMetadata);
+        syncPointCloudRenderFrame(opts.renderer);
+        if (info.originOffset) { retargetPointCloudDecodeOrigin(opts.renderer, handle, info.originOffset); setPointCloudScanCacheOrigin(handle.id, info.originOffset); }
         opts.onProgress?.({
           phase: info.stride > 1
             ? `Streaming (${info.stride}× downsampled, ${info.totalPointCount.toLocaleString()} pts)`
@@ -284,6 +219,7 @@ export function ingestPointCloud(opts: PointCloudIngestOptions): PointCloudInges
         });
       },
       onChunk: (chunk) => {
+        maybeLogChunkClassHistogram(opts.fileName, opts.format, chunk);
         // LAS / LAZ / E57 / typical scan-style PLY + PCD all store data
         // Z-up by convention (LIDAR / surveying tradition). The renderer
         // is Y-up internally — the IFCx ingest path applies the same
@@ -292,6 +228,12 @@ export function ingestPointCloud(opts: PointCloudIngestOptions): PointCloudInges
         const yUp = swapZupChunkToYup(chunk);
         opts.renderer.appendPointCloudChunk(handle, yUp);
         opts.renderer.requestRender();
+        // Feed the SAME Y-up points into the bounded CPU reservoir the 2D
+        // section scan layer reads from (issue #1805) — must be the
+        // post-swap chunk so the retained sample and the GPU-rendered scan
+        // agree on orientation.
+        addPointsToScanCache(handle.id, yUp);
+        classCountsTracker.recordChunk(chunk);
       },
       onProgress: (loaded, total) => {
         const pct = total > 0 ? Math.min(99, 10 + Math.floor((loaded / total) * 89)) : 50;
@@ -302,90 +244,24 @@ export function ingestPointCloud(opts: PointCloudIngestOptions): PointCloudInges
       },
       onComplete: () => {
         opts.renderer.endPointCloudStream(handle);
+        classCountsTracker.flush();
         opts.onProgress?.({ phase: 'Streaming complete', percent: 100 });
       },
       onError: () => {
-        opts.renderer.removePointCloudAsset(handle);
-        onCountChange(-1);
+        cleanupPointCloudIngest(opts.renderer, handle, onCountChange, clearClassCounts);
       },
-    });
+    }, { renderer: opts.renderer, handle, onClassCounts: (counts) => opts.onClassCounts?.(handle.id, counts) });
   } catch (err) {
-    opts.renderer.removePointCloudAsset(handle);
-    onCountChange(-1);
+    cleanupPointCloudIngest(opts.renderer, handle, onCountChange, clearClassCounts);
     throw err;
   }
 
-  // Build a minimal GeometryResult that satisfies the model registry.
-  // The actual point data is on the GPU, not in memory.
-  const coordinateInfo: CoordinateInfo = createCoordinateInfo({
-    min: { x: 0, y: 0, z: 0 },
-    max: { x: 0, y: 0, z: 0 },
-  });
-  // Synthetic pointcloud descriptor. Federation (`useIfcFederation`)
-  // folds `idOffset` into every entry's `expressId` and then calls
-  // `relabelPointCloudAsset` on the renderer; without an entry here
-  // streamed assets keep their local synthetic id and pick collisions
-  // appear once a second model is added.
-  const pointClouds: PointCloudAsset[] = [{
-    expressId,
-    ifcType: 'IfcGeographicElement',
-    modelIndex: opts.modelIndex,
-    chunk: {
-      // Empty placeholder — actual point data is GPU-resident, never
-      // re-uploaded from JS.
-      positions: new Float32Array(0),
-      pointCount: 0,
-      bbox: { min: [0, 0, 0], max: [0, 0, 0] },
-    },
-  }];
-  const geometryResult: GeometryResult = {
-    meshes: [],
-    pointClouds,
-    totalVertices: 0,
-    totalTriangles: 0,
-    coordinateInfo,
-  };
-
   return {
-    dataStore: emptyDataStore(opts.buffer, expressId, opts.fileName),
-    geometryResult,
+    dataStore: createPointCloudDataStore(opts.fileSize, expressId, opts.fileName),
+    geometryResult: createPointCloudGeometryResult(expressId),
     schemaVersion: 'IFC4',
     rendererHandle: handle,
     streamHandle: stream,
     done: stream.done,
-  };
-}
-
-/**
- * Re-orient a Z-up chunk into the renderer's Y-up convention.
- *   Z-up: X=right, Y=forward, Z=up
- *   Y-up: X=right, Y=up,      Z=back   (negate Y to keep right-hand rule)
- *
- * Mirrors the geometry / pointcloud extractors' Z↔Y handling for IFCx.
- * Allocates a fresh positions buffer so the source chunk's typed array
- * (often a transferable from the worker) stays untouched.
- */
-function swapZupChunkToYup(chunk: DecodedPointChunk): DecodedPointChunk {
-  const src = chunk.positions;
-  const positions = new Float32Array(src.length);
-  for (let i = 0; i < src.length; i += 3) {
-    const x = src[i];
-    const y = src[i + 1];
-    const z = src[i + 2];
-    positions[i] = x;
-    positions[i + 1] = z;        // new Y = old Z
-    positions[i + 2] = -y;       // new Z = -old Y
-  }
-  // BBox transforms the same way. New min/max derive from the swapped
-  // axes; note the negation flips min and max on the Z-back axis.
-  const oldMin = chunk.bbox.min;
-  const oldMax = chunk.bbox.max;
-  return {
-    ...chunk,
-    positions,
-    bbox: {
-      min: [oldMin[0], oldMin[2], -oldMax[1]],
-      max: [oldMax[0], oldMax[2], -oldMin[1]],
-    },
   };
 }

@@ -22,7 +22,7 @@ function makePreset(
     createdAt: 0,
     updatedAt: 0,
     entityTypes,
-    conditions: [],
+    groups: [],
     columns,
   };
 }
@@ -67,7 +67,7 @@ export const LIST_PRESETS: ListDefinition[] = [
       quant('Qto_WallBaseQuantities', 'Height'),
       quant('Qto_WallBaseQuantities', 'Width'),
       quant('Qto_WallBaseQuantities', 'GrossVolume'),
-      quant('Qto_WallBaseQuantities', 'NetArea'),
+      quant('Qto_WallBaseQuantities', 'NetSideArea'),
     ],
   ),
 
@@ -111,6 +111,7 @@ export const LIST_PRESETS: ListDefinition[] = [
     [IfcTypeEnum.IfcSpace],
     [
       attr('Name'),
+      attr('LongName'),
       attr('Description'),
       attr('ObjectType'),
       prop('Pset_SpaceCommon', 'Category'),
@@ -119,6 +120,23 @@ export const LIST_PRESETS: ListDefinition[] = [
       quant('Qto_SpaceBaseQuantities', 'NetFloorArea'),
       quant('Qto_SpaceBaseQuantities', 'GrossVolume'),
       quant('Qto_SpaceBaseQuantities', 'FinishCeilingHeight'),
+    ],
+  ),
+
+  makePreset(
+    'Zones & Systems',
+    'All spatial zones, zones and systems with their names',
+    [
+      IfcTypeEnum.IfcSpatialZone, IfcTypeEnum.IfcZone,
+      IfcTypeEnum.IfcSystem, IfcTypeEnum.IfcDistributionSystem,
+    ],
+    [
+      attr('Name'),
+      attr('LongName'),
+      attr('Class'),
+      attr('Description'),
+      attr('ObjectType'),
+      attr('GlobalId'),
     ],
   ),
 

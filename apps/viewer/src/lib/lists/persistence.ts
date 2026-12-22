@@ -6,37 +6,57 @@
  * Persistence for list definitions via localStorage
  */
 
-import type { ListDefinition } from '@ifc-lite/lists';
+import { trackExportCompleted } from '@/lib/analytics';
+import { type ListDefinition } from '@ifc-lite/lists';
+import { downloadFile, sanitizeFilename } from '../export/download.js';
+
+import { reconcileLibraryRows, LibraryRowsConflict } from '../storage/reconcile-library-rows.js';
+import { readLocalLibrary, saveLocalLibrary, localLibraryWriteRefusal } from '../storage/local-library-source.js';
+import type { SaveResult } from '../storage/save-result.js';
+import { decodeSavedList, encodeSavedList } from './saved-list-codec.js';
 
 const STORAGE_KEY = 'ifc-lite-lists';
 
+export function readListLibrarySource() {
+  return readLocalLibrary(STORAGE_KEY, value => decodeSavedList(value));
+}
+
 export function loadListDefinitions(): ListDefinition[] {
+  return readListLibrarySource().rows;
+}
+
+export function saveListDefinitionsResult(definitions: ListDefinition[], baseline?: readonly ListDefinition[]): Exclude<SaveResult, { ok: true }> | { ok: true; rows: ListDefinition[] } {
+  const source = readListLibrarySource();
+  const refusal = localLibraryWriteRefusal(source, 'Lists');
+  if (refusal) return refusal;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    return JSON.parse(raw) as ListDefinition[];
-  } catch {
-    return [];
+    const rows = baseline ? reconcileLibraryRows(source.rows, baseline, definitions, row => encodeSavedList(decodeSavedList(encodeSavedList(row)))) : definitions;
+    const saved = saveLocalLibrary(STORAGE_KEY, rows.map(encodeSavedList), source, 'Lists');
+    return saved.ok ? { ok: true, rows } : saved;
+  } catch (error) {
+    if (error instanceof LibraryRowsConflict) return { ok: false, reason: 'unavailable', message: error.message };
+    console.warn('[Lists] Failed to serialize list definitions', error);
+    return { ok: false, reason: 'serialize', message: 'Could not save List changes.' };
   }
 }
 
-export function saveListDefinitions(definitions: ListDefinition[]): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(definitions));
-  } catch {
-    console.warn('[Lists] Failed to save list definitions to localStorage');
-  }
+export function saveListDefinitions(definitions: ListDefinition[]): boolean {
+  return saveListDefinitionsResult(definitions).ok;
 }
 
 export function exportListDefinition(definition: ListDefinition): void {
-  const json = JSON.stringify(definition, null, 2);
-  const blob = new Blob([json], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${definition.name.replace(/[^a-zA-Z0-9-_]/g, '_')}.list.json`;
-  a.click();
-  URL.revokeObjectURL(url);
+  const json = JSON.stringify(encodeSavedList(definition), null, 2);
+  const name = sanitizeFilename(definition.name, { fallback: 'list' });
+  downloadFile(json, `${name}.list.json`, 'application/json');
+  trackExportCompleted({ format: 'json', surface: 'list_results' });
+}
+
+/** Native JSON import semantics, shared by file picker and operation adapter. */
+export function parseListDefinitionFile(text: string): ListDefinition {
+  const raw: unknown = JSON.parse(text);
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new Error('Invalid list definition file');
+  const migrated = decodeSavedList(raw, Date.now());
+  return { ...migrated, id: crypto.randomUUID() };
 }
 
 export function importListDefinition(file: File): Promise<ListDefinition> {
@@ -44,16 +64,7 @@ export function importListDefinition(file: File): Promise<ListDefinition> {
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const def = JSON.parse(reader.result as string) as ListDefinition;
-        if (!def.id || !def.name || !def.entityTypes || !def.columns) {
-          reject(new Error('Invalid list definition file'));
-          return;
-        }
-        // Generate a new ID to avoid collisions
-        def.id = crypto.randomUUID();
-        def.createdAt = Date.now();
-        def.updatedAt = Date.now();
-        resolve(def);
+        resolve(parseListDefinitionFile(reader.result as string));
       } catch {
         reject(new Error('Failed to parse list definition file'));
       }

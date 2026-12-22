@@ -21,59 +21,24 @@
  *   (a,b,c)            → JS array, recursively
  */
 
+import { decodeStepStringLiteral, splitStepTopLevel } from '@ifc-lite/encoding';
+import { frameArgs, stepRecordFrame } from '@ifc-lite/export';
 import type { IfcAttributeValue } from '@ifc-lite/mutations';
+import { asSourceBytes, STEP_TRIVIA, type IfcSourceBytes } from '@ifc-lite/parser';
 
 /**
- * Tokenize the inside of a STEP entity body (`,`-separated arguments)
- * with awareness of nested parens and quoted strings. Same semantics
- * as `splitTopLevelArgs` in `@ifc-lite/export` (kept inline here to
- * avoid leaking a private util across the package boundary).
+ * A typed-value token's leading `TYPE(` - used by {@link isInlineEditableToken}
+ * to classify a token as display-only. Accepts STEP whitespace and
+ * `/* ... *​/` comments (#3789), same adjacency fix as `entity-extractor.ts`.
  */
-function splitTopLevelArgs(text: string): string[] {
-  const parts: string[] = [];
-  let current = '';
-  let depth = 0;
-  let inString = false;
-
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inString) {
-      current += ch;
-      if (ch === "'") {
-        // STEP escapes a single quote by doubling it (`''`).
-        if (text[i + 1] === "'") {
-          current += text[i + 1];
-          i++;
-        } else {
-          inString = false;
-        }
-      }
-    } else if (ch === "'") {
-      inString = true;
-      current += ch;
-    } else if (ch === '(') {
-      depth++;
-      current += ch;
-    } else if (ch === ')') {
-      depth--;
-      current += ch;
-    } else if (ch === ',' && depth === 0) {
-      parts.push(current.trim());
-      current = '';
-    } else {
-      current += ch;
-    }
-  }
-  if (current.trim() || parts.length > 0) parts.push(current.trim());
-  return parts;
-}
+const TYPED_VALUE_HEAD_RE = new RegExp(`^[A-Z][A-Z0-9_]*${STEP_TRIVIA}\\(`, 'i');
 
 /**
  * Read raw positional argument tokens directly from the STEP source
  * buffer for an entity. Returns `null` if the entity body can't be
  * parsed (mismatched parens, no source bytes, …).
  *
- * Each token is the verbatim on-disk literal — `#42` for refs,
+ * Tokens retain their on-disk literals with comments treated as whitespace — `#42` for refs,
  * `.AREA.` for enums, `'My Column'` for strings, `1.5` for numbers.
  * This is the most faithful representation for the "Raw STEP" view
  * and it side-steps the need to round-trip references through the
@@ -81,19 +46,21 @@ function splitTopLevelArgs(text: string): string[] {
  * into JS numbers).
  */
 export function extractRawStepTokens(
-  buffer: Uint8Array,
+  buffer: Uint8Array | IfcSourceBytes,
   byteOffset: number,
   byteLength: number,
 ): string[] | null {
   if (byteLength <= 0) return null;
-  const text = new TextDecoder().decode(
-    buffer.subarray(byteOffset, byteOffset + byteLength),
-  );
-  // Match #N=TYPE( ... ) — the trailing `;` is optional in case the
-  // ref slice doesn't include it.
-  const match = text.match(/^#\d+\s*=\s*[A-Z0-9_]+\(([\s\S]*)\)\s*;?\s*$/i);
-  if (!match) return null;
-  return splitTopLevelArgs(match[1]);
+  // `decodeUtf8` handles SAB-backed source buffers (the parser keeps
+  // `dataStore.source` SAB-backed for zero-copy worker sharing, and
+  // Firefox/Chrome reject `TextDecoder.decode()` on SAB views).
+  const text = asSourceBytes(buffer).decodeUtf8(byteOffset, byteOffset + byteLength);
+  // Frame #N=TYPE( ... ) via the shared STEP record reader - the trailing `;`
+  // is optional in case the ref slice doesn't include it.
+  const frame = stepRecordFrame(text, { allowMissingSemicolon: true });
+  if (!frame) return null;
+  const tokens = splitStepTopLevel(frameArgs(text, frame));
+  return tokens.length === 1 && tokens[0] === '' ? [] : tokens;
 }
 
 /**
@@ -121,7 +88,10 @@ export function serializeStepToken(value: IfcAttributeValue): string {
     if (trimmed === '$' || trimmed === '*') return trimmed;
     if (/^#\d+$/.test(trimmed)) return trimmed;
     if (/^\.[A-Z0-9_]+\.$/i.test(trimmed)) return trimmed.toUpperCase();
-    return `'${value.replace(/'/g, "''")}'`;
+    // Backslash must double before the quote does — same order as
+    // `escapeStepString` in @ifc-lite/export — or a value containing both
+    // (e.g. `C:\O'Brien`) mis-escapes.
+    return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
   }
   if (Array.isArray(value)) {
     return `(${value.map(serializeStepToken).join(',')})`;
@@ -131,15 +101,20 @@ export function serializeStepToken(value: IfcAttributeValue): string {
 
 /**
  * Coarse classifier for "is this token safe to inline-edit?" Lists
- * (`(...)`) and typed values (`IFCLABEL(...)`) are display-only —
- * the row UI hides the pen icon for them and tells the user to
- * reach for the script panel.
+ * (`(...)`) and typed values (`IFCLABEL(...)`, including one wrapped
+ * across whitespace OR a `/* ... *​/` comment before its `(` — see the
+ * same adjacency fix in entity-extractor.ts, #3205's Rust counterpart)
+ * are display-only — the row UI hides the pen icon for them and tells
+ * the user to reach for the script panel. Without that trivia tolerance
+ * here, a wrapped typed value read as editable and a no-op edit wrote
+ * back a quoted string literal with an embedded newline instead of
+ * leaving it untouched.
  */
 export function isInlineEditableToken(token: string): boolean {
   const t = token.trim();
   if (!t) return true;
   if (t.startsWith('(')) return false;
-  if (/^[A-Z][A-Z0-9_]*\(/i.test(t)) return false;
+  if (TYPED_VALUE_HEAD_RE.test(t)) return false;
   return true;
 }
 
@@ -176,9 +151,16 @@ export function parseRawStepInput(input: string): { value: IfcAttributeValue } |
   }
 
   // Quoted string: strip the wrapping quotes — `serializeStepValue`
-  // re-adds them on export.
+  // re-adds them on export. The inner text goes through the repo's one
+  // STEP literal decoder rather than a local `''` -> `'` replace: it
+  // undoes BOTH lexical doublings (`''` and `\\`) plus the backslash
+  // directives, so it is the exact inverse of the `escapeStepString`
+  // order `serializeStepToken` mirrors above. A hand-rolled quote-only
+  // inverse silently doubled every backslash again on each save
+  // (1 -> 2 -> 4 per open-and-Enter round) and read an on-disk
+  // `\X2\00FC\X0\` back as literal escape text instead of `ü`.
   if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
-    return { value: trimmed.slice(1, -1).replace(/''/g, "'") };
+    return { value: decodeStepStringLiteral(trimmed.slice(1, -1)) };
   }
 
   // Lists / typed values: refuse for now. The pen icon is hidden for

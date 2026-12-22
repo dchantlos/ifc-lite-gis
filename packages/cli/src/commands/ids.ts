@@ -4,31 +4,76 @@
 
 /**
  * ifc-lite ids <file.ifc> <rules.ids> [options]
+ * ifc-lite ids <audit|lint|fmt|diff> …
  *
- * Validate an IFC file against IDS (Information Delivery Specification) rules.
+ * Validate an IFC file against IDS (Information Delivery Specification)
+ * rules, or run one of the IDS authoring subcommands on an IDS file.
  */
 
 import { readFile } from 'node:fs/promises';
-import { createHeadlessContext, loadIfcFile } from '../loader.js';
-import { printJson, formatTable, hasFlag, getFlag, fatal } from '../output.js';
-import type { IfcDataStore } from '@ifc-lite/parser';
-import { EntityNode } from '@ifc-lite/query';
-import {
-  extractClassificationsOnDemand,
-  extractMaterialsOnDemand,
-  extractAllEntityAttributes,
-  extractTypeEntityOwnProperties,
-} from '@ifc-lite/parser';
-import { RelationshipType } from '@ifc-lite/data';
+import { printJson, hasFlag, getFlag, fatal } from '../output.js';
+import { createDataAccessor } from '@ifc-lite/ids/bridge';
+import { idsAuditCommand, idsLintCommand } from './ids-audit-lint.js';
+import { idsDiffCommand } from './ids-diff.js';
+import { idsExplainCommand } from './ids-explain.js';
+import { idsFmtCommand } from './ids-fmt.js';
+
+/**
+ * Authoring subcommands. A first argument with one of these names is the
+ * subcommand, never a model path: validation needs a model file AND an IDS
+ * file, and a model file named `lint` (no extension) is not a real input.
+ */
+const SUBCOMMANDS: Record<string, (args: string[]) => Promise<void>> = {
+  audit: idsAuditCommand,
+  lint: idsLintCommand,
+  fmt: idsFmtCommand,
+  diff: idsDiffCommand,
+  explain: idsExplainCommand,
+};
+
+interface ValidatorSummary {
+  totalSpecifications: number;
+  passedSpecifications: number;
+  failedSpecifications: number;
+  totalEntitiesChecked: number;
+  totalEntitiesPassed: number;
+  totalEntitiesFailed: number;
+  overallPassRate: number;
+}
+
+/** Flags that consume the following argument, so it is never mistaken for a
+ *  positional file path. `--locale de file.ifc rules.ids` would otherwise
+ *  have the naive `args.filter(a => !a.startsWith('-'))` idiom swallow `de`
+ *  as `ifcPath` (see diff.ts's `VALUE_FLAGS` / mcp.ts's `MCP_VALUE_FLAGS`
+ *  for the same fix applied elsewhere in this package). */
+const VALUE_FLAGS = new Set(['--locale']);
+
+function idsPositionals(args: string[]): string[] {
+  const positional: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.startsWith('-')) {
+      if (VALUE_FLAGS.has(arg)) i++;
+      continue;
+    }
+    positional.push(arg);
+  }
+  return positional;
+}
 
 export async function idsCommand(args: string[]): Promise<void> {
-  const positional = args.filter(a => !a.startsWith('-'));
+  const sub = Object.hasOwn(SUBCOMMANDS, args[0] ?? '') ? SUBCOMMANDS[args[0]] : undefined;
+  if (sub) return sub(args.slice(1));
+  const positional = idsPositionals(args);
   if (positional.length < 2) fatal('Usage: ifc-lite ids <file.ifc> <rules.ids> [--json]');
 
   const [ifcPath, idsPath] = positional;
   const jsonOutput = hasFlag(args, '--json');
   const locale = (getFlag(args, '--locale') ?? 'en') as 'en' | 'de' | 'fr';
 
+  // Loaded on demand: the model loader pulls in the geometry/wasm stack,
+  // which the IDS-only subcommands above never need.
+  const { createHeadlessContext } = await import('../loader.js');
   const { bim, store } = await createHeadlessContext(ifcPath);
 
   // Read IDS file
@@ -37,204 +82,69 @@ export async function idsCommand(args: string[]): Promise<void> {
   // Parse and validate
   const idsDoc = await bim.ids.parse(idsContent);
 
-  // Build accessor for validation
-  const accessor = buildIdsAccessor(store);
+  // The shared bridge accessor is the canonical IfcDataStore →
+  // IFCDataAccessor projection (same one the viewer and MCP server use).
+  const accessor = createDataAccessor(store);
 
-  const report = await bim.ids.validate(idsDoc, {
+  const report = (await bim.ids.validate(idsDoc, {
     accessor,
     modelInfo: { schemaVersion: store.schemaVersion },
     locale,
+    // For human-readable output only the failures matter; dropping
+    // passing entity results keeps the report bounded on large models.
+    includePassingEntities: jsonOutput,
     onProgress: (p) => {
-      if (!jsonOutput) {
-        process.stderr.write(`\r  Validating: ${p.specName} (${p.current}/${p.total})`);
+      if (!jsonOutput && p.phase !== 'complete') {
+        const spec = Math.min(p.specificationIndex + 1, p.totalSpecifications);
+        process.stderr.write(`\r  Validating: spec ${spec}/${p.totalSpecifications} (${p.percentage}%)`);
       }
     },
-  });
+  })) as {
+    summary: ValidatorSummary;
+    specificationResults: Array<{ entityResults: Array<{ passed: boolean }> }>;
+  };
 
   if (!jsonOutput) process.stderr.write('\n');
 
-  const summary = bim.ids.summarize(report as { specificationResults: Array<{ entityResults: Array<{ passed: boolean }> }> });
-
   if (jsonOutput) {
-    printJson({ summary, report });
+    // Keep the established machine-readable summary shape.
+    const summary = bim.ids.summarize(report);
+    // A ruleset declaring zero specifications evaluated nothing -- reporting
+    // that as a pass would hide an empty ruleset behind a green check (same
+    // rationale as the `error` status in delivery-checks.ts). Surface it as
+    // an explicit field, not only in prose, so a --json consumer can branch
+    // on it without parsing a message string.
+    const emptyRuleset = summary.totalSpecifications === 0;
+    printJson({ summary, report, ...(emptyRuleset ? { error: 'declares zero specifications' } : {}) });
+    // Mirror the human-readable path's exit-code contract: a CI pipeline
+    // driving this command with --json (the shape any script would pick)
+    // must see a non-zero exit on a genuine IDS failure. Without this the
+    // JSON path always exited 0 -- a validation failure printed to stdout
+    // but reported as success to the shell.
+    process.exitCode = emptyRuleset || summary.failedSpecifications > 0 ? 1 : 0;
     return;
   }
+
+  // The validator computes its summary from full per-spec counts, so it
+  // stays correct even though passing entity results are not retained.
+  const summary = report.summary;
 
   process.stdout.write(`\n  IDS Validation Results\n`);
   process.stdout.write(`  ─────────────────────\n`);
   process.stdout.write(`  Specifications: ${summary.passedSpecifications}/${summary.totalSpecifications} passed\n`);
-  process.stdout.write(`  Entities:       ${summary.passedEntities}/${summary.totalEntities} passed\n`);
-  process.stdout.write(`  Failed:         ${summary.failedEntities} entities in ${summary.failedSpecifications} specs\n`);
+  process.stdout.write(`  Entities:       ${summary.totalEntitiesPassed}/${summary.totalEntitiesChecked} passed\n`);
+  process.stdout.write(`  Failed:         ${summary.totalEntitiesFailed} entities in ${summary.failedSpecifications} specs\n`);
+
+  // Zero specifications means nothing was evaluated -- distinguish that
+  // from a genuine pass/fail so a caller does not have to guess which
+  // problem it is looking at (same guard as delivery-checks.ts).
+  if (summary.totalSpecifications === 0) {
+    process.stdout.write(`\n  Result: ERROR (declares zero specifications)\n\n`);
+    process.exitCode = 1;
+    return;
+  }
 
   const exitCode = summary.failedSpecifications > 0 ? 1 : 0;
   process.stdout.write(`\n  Result: ${exitCode === 0 ? 'PASS' : 'FAIL'}\n\n`);
   process.exitCode = exitCode;
-}
-
-const REL_TYPE_MAP: Record<string, RelationshipType> = {
-  IfcRelAggregates: RelationshipType.Aggregates,
-  IfcRelContainedInSpatialStructure: RelationshipType.ContainsElements,
-  IfcRelNests: RelationshipType.Aggregates, // closest mapping
-  IfcRelVoidsElement: RelationshipType.VoidsElement,
-  IfcRelFillsElement: RelationshipType.FillsElement,
-};
-
-/**
- * Build a complete IFCDataAccessor for the IDS validator.
- * Implements all 12+ methods the validator expects.
- */
-function buildIdsAccessor(store: IfcDataStore): unknown {
-  return {
-    getEntityType(expressId: number): string | undefined {
-      return store.entities.getTypeName(expressId) || undefined;
-    },
-    getEntityName(expressId: number): string | undefined {
-      const node = new EntityNode(store, expressId);
-      return node.name || undefined;
-    },
-    getGlobalId(expressId: number): string | undefined {
-      const node = new EntityNode(store, expressId);
-      return node.globalId || undefined;
-    },
-    getDescription(expressId: number): string | undefined {
-      const node = new EntityNode(store, expressId);
-      return node.description || undefined;
-    },
-    getObjectType(expressId: number): string | undefined {
-      // Try EntityNode's objectType first (works for IfcObject subtypes)
-      const node = new EntityNode(store, expressId);
-      if (node.objectType) return node.objectType;
-
-      // For IfcTypeObject subtypes (IfcWallType, etc.), extract PredefinedType
-      // from entity attributes since they don't have ObjectType.
-      const allAttrs = extractAllEntityAttributes(store, expressId);
-      const predefinedType = allAttrs.find(a => a.name === 'PredefinedType');
-      if (predefinedType?.value && predefinedType.value !== 'NOTDEFINED') {
-        return predefinedType.value;
-      }
-
-      // If PredefinedType is USERDEFINED/absent, check ObjectType from full attributes
-      const objTypeAttr = allAttrs.find(a => a.name === 'ObjectType');
-      if (objTypeAttr?.value) return objTypeAttr.value;
-
-      return undefined;
-    },
-    getEntitiesByType(typeName: string): number[] {
-      const upper = typeName.toUpperCase();
-      return [...(store.entityIndex.byType.get(upper) ?? [])];
-    },
-    getAllEntityIds(): number[] {
-      const ids: number[] = [];
-      for (const [, typeIds] of store.entityIndex.byType) {
-        for (const id of typeIds) ids.push(id);
-      }
-      return ids;
-    },
-    getPropertyValue(expressId: number, propertySetName: string, propertyName: string) {
-      const node = new EntityNode(store, expressId);
-      const psets = node.properties();
-      for (const pset of psets) {
-        if (pset.name === propertySetName) {
-          for (const prop of pset.properties) {
-            if (prop.name === propertyName) {
-              return {
-                value: prop.value ?? null,
-                dataType: prop.type ?? 'IFCLABEL',
-                propertySetName: pset.name,
-                propertyName: prop.name,
-              };
-            }
-          }
-        }
-      }
-      return undefined;
-    },
-    getPropertySets(expressId: number) {
-      // Try EntityNode first (relationship-based properties for IfcObject instances)
-      const node = new EntityNode(store, expressId);
-      const psets = node.properties();
-
-      const mapPsets = (rawPsets: Array<{ name: string; properties: Array<{ name: string; type: unknown; value: unknown }> }>) =>
-        rawPsets.map(pset => ({
-          name: pset.name,
-          properties: pset.properties.map(p => ({
-            name: p.name,
-            value: p.value ?? null,
-            dataType: p.type ?? 'IFCLABEL',
-          })),
-        }));
-
-      if (psets.length > 0) {
-        return mapPsets(psets);
-      }
-
-      // For IfcTypeObject subtypes, extract from HasPropertySets attribute
-      const typePsets = extractTypeEntityOwnProperties(store, expressId);
-      if (typePsets.length > 0) {
-        return mapPsets(typePsets);
-      }
-
-      return [];
-    },
-    getClassifications(expressId: number) {
-      const classifications = extractClassificationsOnDemand(store, expressId);
-      return classifications.map(c => ({
-        system: c.system ?? '',
-        value: c.identification ?? '',
-        name: c.name ?? undefined,
-      }));
-    },
-    getMaterials(expressId: number) {
-      const materialData = extractMaterialsOnDemand(store, expressId);
-      if (!materialData) return [];
-      const materials: Array<{ name: string; category?: string }> = [];
-      if (materialData.name) {
-        materials.push({ name: materialData.name });
-      }
-      if (materialData.layers) {
-        for (const layer of materialData.layers) {
-          if (layer.materialName) {
-            materials.push({ name: layer.materialName, category: layer.category ?? undefined });
-          }
-        }
-      }
-      return materials;
-    },
-    getParent(expressId: number, relationType: string) {
-      const relEnum = REL_TYPE_MAP[relationType];
-      if (relEnum === undefined) return undefined;
-      const parents = store.relationships.getRelated(expressId, relEnum, 'inverse');
-      if (parents.length === 0) return undefined;
-      const parentId = parents[0];
-      const parentType = store.entities.getTypeName(parentId);
-      // Extract predefinedType from parent entity attributes
-      const parentAttrs = extractAllEntityAttributes(store, parentId);
-      const parentPredefined = parentAttrs.find(a => a.name === 'PredefinedType');
-      const predefinedType = parentPredefined?.value && parentPredefined.value !== 'NOTDEFINED'
-        ? parentPredefined.value
-        : undefined;
-
-      return {
-        expressId: parentId,
-        entityType: parentType ?? '',
-        predefinedType,
-      };
-    },
-    getAttribute(expressId: number, attributeName: string): string | undefined {
-      const node = new EntityNode(store, expressId);
-      switch (attributeName) {
-        case 'Name': return node.name || undefined;
-        case 'Description': return node.description || undefined;
-        case 'ObjectType': return node.objectType || undefined;
-        case 'GlobalId': return node.globalId || undefined;
-        case 'Tag': return node.tag || undefined;
-        default: {
-          // Fall back to full attribute extraction
-          const attrs = extractAllEntityAttributes(store, expressId);
-          const attr = attrs.find(a => a.name === attributeName);
-          return attr?.value != null ? String(attr.value) : undefined;
-        }
-      }
-    },
-  };
 }

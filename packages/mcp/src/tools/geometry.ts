@@ -8,48 +8,63 @@
  * v0.1 strategy: serve the cheap, accurate values that come straight off
  * IfcElementQuantity (volume, area), and surface a UNSUPPORTED_OPERATION
  * with a useful hint for tools that need WASM-driven mesh tessellation
- * (geometry_get, raycast, clash_check). When `@ifc-lite/wasm` lands in the
- * MCP container we wire it in here without changing the tool surface.
+ * (geometry_get, raycast). Clash detection has moved to clash.ts, which
+ * meshes headlessly via @ifc-lite/geometry. When `@ifc-lite/wasm` lands in
+ * the MCP container we wire geometry_get/raycast in here too.
  */
 
 import { EntityNode } from '@ifc-lite/query';
+import { extractProjectUnits, type IfcDataStore } from '@ifc-lite/parser';
 import type { Tool } from './types.js';
-import { okResult, resolveModel } from './util.js';
+import { okResult, resolveModel, resolveGlobalIds } from './util.js';
 import { ToolErrorCode, ToolExecutionError } from '../errors.js';
+import { READ_ONLY } from './annotations.js';
 
-interface IdInput {
-  model_id?: string;
-  global_id?: string;
-  express_id?: number;
+/**
+ * Resolve the file-declared display symbol for a unit-type (e.g. VOLUMEUNIT),
+ * falling back to the SI default when the store has no source buffer or the
+ * file declares no such unit. Memoised per store so repeated tool calls don't
+ * re-walk the IfcUnitAssignment. Canonical resolver lives in @ifc-lite/parser
+ * (mirror of rust/core/src/project_units), issue #1573.
+ */
+const projectUnitsCache = new WeakMap<object, ReturnType<typeof extractProjectUnits>>();
+function unitSymbol(store: IfcDataStore, unitType: string, fallback: string): string {
+  if (!store.source?.length || !store.entityIndex) return fallback;
+  let units = projectUnitsCache.get(store);
+  if (!units) {
+    units = extractProjectUnits(store.source, store.entityIndex);
+    projectUnitsCache.set(store, units);
+  }
+  return units.resolvedForUnitType(unitType)?.symbol ?? fallback;
 }
 
 function resolveExpressIds(m: ReturnType<typeof resolveModel>, input: Record<string, unknown>): number[] {
   const ids: number[] = [];
   if (Array.isArray(input.express_ids)) ids.push(...(input.express_ids as number[]));
   if (typeof input.express_id === 'number') ids.push(input.express_id);
-  if (typeof input.global_id === 'string') {
-    const gid = input.global_id;
-    for (const [, list] of m.store.entityIndex.byType) {
-      for (const id of list) {
-        const node = new EntityNode(m.store, id);
-        if (node.globalId === gid) ids.push(id);
-      }
-    }
-  }
-  if (Array.isArray(input.global_ids)) {
-    const set = new Set(input.global_ids as string[]);
-    for (const [, list] of m.store.entityIndex.byType) {
-      for (const id of list) {
-        const node = new EntityNode(m.store, id);
-        if (set.has(node.globalId)) ids.push(id);
-      }
+  // GlobalId resolution goes through the overlay-aware helper so an
+  // entity this session created (`entity_create`) or removed
+  // (`entity_delete`) resolves identically here to `get_entity` /
+  // `query_entities` / `bsdd_match` — the one-resolution-rule invariant
+  // documented at resolveGlobalIds (#2014/#2015). A raw store scan
+  // (the previous behaviour) neither saw queued creates nor excluded
+  // queued deletes, so a session-created wall's GlobalId came back
+  // "no entity matched" here while every other tool already saw it.
+  const globalIds: string[] = [];
+  if (typeof input.global_id === 'string') globalIds.push(input.global_id);
+  if (Array.isArray(input.global_ids)) globalIds.push(...(input.global_ids as string[]));
+  if (globalIds.length > 0) {
+    const carriers = resolveGlobalIds(m, globalIds);
+    for (const gid of globalIds) {
+      const found = carriers.get(gid);
+      if (found) ids.push(...found);
     }
   }
   return ids;
 }
 
 const geometryGet: Tool = {
-  name: 'geometry_get',
+  name: 'geometry_get', title: 'Get mesh geometry', annotations: READ_ONLY,
   description: 'Mesh data (positions, indices, normals) for an entity selection. Requires the WASM geometry pipeline; returns UNSUPPORTED_OPERATION when the server runs without it.',
   scope: 'read',
   inputSchema: {
@@ -77,7 +92,7 @@ const geometryGet: Tool = {
 };
 
 const geometryBbox: Tool = {
-  name: 'geometry_bbox',
+  name: 'geometry_bbox', title: 'Bounding box', annotations: READ_ONLY,
   description: 'Axis-aligned bounding box for one or many entities, computed from IfcElementQuantity values when available.',
   scope: 'read',
   inputSchema: {
@@ -125,8 +140,8 @@ const geometryBbox: Tool = {
 };
 
 const geometryVolume: Tool = {
-  name: 'geometry_volume',
-  description: 'Element volume (m³) read from IfcElementQuantity. Returns null per entity when no quantity is present.',
+  name: 'geometry_volume', title: 'Element volume', annotations: READ_ONLY,
+  description: 'Element volume (in the file volume unit, typically m³) read from IfcElementQuantity. Returns null per entity when no quantity is present; the response `unit` field reports the resolved symbol.',
   scope: 'read',
   inputSchema: {
     type: 'object',
@@ -157,16 +172,17 @@ const geometryVolume: Tool = {
       if (volume != null) { total += volume; counted++; }
       results.push({ expressId: id, volume });
     }
+    const unit = unitSymbol(m.store, 'VOLUMEUNIT', 'm³');
     return okResult(
-      `${counted}/${results.length} entities reported a volume; total = ${total.toFixed(3)} m³.`,
-      { total, counted, results },
+      `${counted}/${results.length} entities reported a volume; total = ${total.toFixed(3)} ${unit}.`,
+      { total, counted, results, unit },
     );
   },
 };
 
 const geometryArea: Tool = {
-  name: 'geometry_area',
-  description: 'Element surface area (m²) read from IfcElementQuantity.',
+  name: 'geometry_area', title: 'Element area', annotations: READ_ONLY,
+  description: 'Element surface area (in the file area unit, typically m²) read from IfcElementQuantity. The response `unit` field reports the resolved symbol.',
   scope: 'read',
   inputSchema: {
     type: 'object',
@@ -197,15 +213,16 @@ const geometryArea: Tool = {
       if (area != null) { total += area; counted++; }
       results.push({ expressId: id, area });
     }
+    const unit = unitSymbol(m.store, 'AREAUNIT', 'm²');
     return okResult(
-      `${counted}/${results.length} entities reported an area; total = ${total.toFixed(3)} m².`,
-      { total, counted, results },
+      `${counted}/${results.length} entities reported an area; total = ${total.toFixed(3)} ${unit}.`,
+      { total, counted, results, unit },
     );
   },
 };
 
 const raycast: Tool = {
-  name: 'raycast',
+  name: 'raycast', title: 'Raycast', annotations: READ_ONLY,
   description: 'Cast a world-space ray against the model. Requires the WASM geometry pipeline.',
   scope: 'read',
   inputSchema: {
@@ -226,33 +243,10 @@ const raycast: Tool = {
   },
 };
 
-const clashCheck: Tool = {
-  name: 'clash_check',
-  description: 'Pairwise clash detection on element selections. Requires the WASM geometry pipeline.',
-  scope: 'read',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      model_id: { type: 'string' },
-      a: { type: 'array', items: { type: 'string' }, description: 'GlobalIds for set A.' },
-      b: { type: 'array', items: { type: 'string' }, description: 'GlobalIds for set B.' },
-    },
-    required: ['a', 'b'],
-    additionalProperties: false,
-  },
-  handler() {
-    throw new ToolExecutionError({
-      code: ToolErrorCode.UNSUPPORTED_OPERATION,
-      message: 'clash_check requires the WASM geometry pipeline (planned for v0.2).',
-    });
-  },
-};
-
 export const geometryTools: Tool[] = [
   geometryGet,
   geometryBbox,
   geometryVolume,
   geometryArea,
   raycast,
-  clashCheck,
 ];

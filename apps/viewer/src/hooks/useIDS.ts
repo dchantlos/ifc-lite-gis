@@ -3,50 +3,45 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 /**
- * IDS (Information Delivery Specification) hook
+ * IDS (Information Delivery Specification) hook.
  *
- * Provides functions to:
- * - Load and parse IDS XML files
- * - Run validation against loaded IFC models
- * - Apply color overrides (red=failed, green=passed)
- * - Sync selection between IDS results and 3D viewer
- * - Isolate failed/passed entities
+ * Owns the IDS-only lifecycle: load/parse an IDS document, audit it, run
+ * validation against a loaded model, and the panel-visibility/locale UI
+ * state. The REPORT-DRIVEN behaviour — focus, isolate, colour overlay,
+ * filter mode, exports — is generalised over `ValidationReport.source`
+ * (#5138 plan §5/§6) and lives in `hooks/validation/useValidationResults.ts`,
+ * shared with the rule-set ("information validation") side; this hook
+ * composes it and narrows the shared `report` back to `IDSValidationReport`
+ * for `UseIDSResult`'s callers, none of which have changed shape.
  */
 
-import { useCallback, useMemo, useEffect, useRef, useState } from 'react';
+import { beginActivity, finishActivity, updateActivity } from '@/lib/activity/activity-journal';
+import { resolveIdsTargetFilter, targetFilterRefusal } from '@/lib/ids/resolve-target-filter';
+import { runIdsCheck } from '@/lib/validation/run-ids-check';
+import { isNativeWorkflowBusy } from '@/lib/flow/run-session';
+import { useCallback, useEffect, useRef } from 'react';
+import { captureAnalysisStamp, stampAnalysisReport } from './useAnalysisStaleness';
 import { useViewerStore } from '@/store';
 import type {
+  IDSAuditReport,
   IDSDocument,
   IDSValidationReport,
-  IDSModelInfo,
   SupportedLocale,
   ValidationProgress,
 } from '@ifc-lite/ids';
-import {
-  parseIDS,
-  validateIDS,
-  createTranslationService,
-} from '@ifc-lite/ids';
-import type { IfcDataStore } from '@ifc-lite/parser';
-import { createBCFFromIDSReport, writeBCF } from '@ifc-lite/bcf';
-import type { EntityBoundsInput, IDSBCFExportOptions } from '@ifc-lite/bcf';
+import { isIDSValidationReport } from '@ifc-lite/ids';
+import { loadIdsContent } from './ids/loadIdsContent';
+import { beginDefinitionImport, isDefinitionImportReading } from '@/lib/validation/definition-import-owner';
 import type { IDSBCFExportSettings, IDSExportProgress } from '@/components/viewer/IDSExportDialog';
-import { getEntityBounds } from '@/utils/viewportUtils';
-import { getGlobalRenderer } from '@/hooks/useBCF';
 
-import { createDataAccessor } from './ids/idsDataAccessor';
-import {
-  DEFAULT_FAILED_COLOR,
-  DEFAULT_PASSED_COLOR,
-  buildValidationColorUpdates,
-  buildRestoreColorUpdates,
-} from './ids/idsColorSystem';
-import type { ColorTuple } from './ids/idsColorSystem';
-import { downloadReportJSON, downloadReportHTML } from './ids/idsExportService';
-
-// ============================================================================
-// Types
-// ============================================================================
+import { resolveValidationTarget, type IdsErrorState } from './ids/resolveValidationTarget';
+import { DEFAULT_FAILED_COLOR, DEFAULT_PASSED_COLOR } from './ids/idsColorSystem';
+import type { IDSFocusMode } from '@/store/slices/idsSlice';
+import { posthog } from '../lib/analytics';
+import { errorCaptureProps } from '../lib/load-errors';
+import { useValidationResults, type UseValidationResults } from './validation/useValidationResults';
+import { useValidationEpoch } from './validation/useValidationEpoch';
+import { captureRunIdentity, guardAnalysisRun } from './analysisRunGuard';
 
 export interface UseIDSOptions {
   /** Automatically apply color overrides after validation */
@@ -57,111 +52,32 @@ export interface UseIDSOptions {
   passedColor?: [number, number, number, number];
 }
 
-export interface UseIDSResult {
-  // State
-  /** Loaded IDS document */
+/** Everything `useIDS` adds on top of the generalised `UseValidationResults`:
+ *  the IDS document lifecycle, audit, run, and panel/locale UI state. */
+export interface UseIDSResult extends Omit<UseValidationResults, 'report'> {
   document: IDSDocument | null;
-  /** Validation report */
+  auditReport: IDSAuditReport | null;
+  auditing: boolean;
+  /** Narrowed back to the IDS-typed report — this hook only ever produces one. */
   report: IDSValidationReport | null;
-  /** Loading state */
   loading: boolean;
-  /** Validation progress */
   progress: ValidationProgress | null;
-  /** Error message */
-  error: string | null;
-  /** Current locale */
+  error: IdsErrorState | null;
   locale: SupportedLocale;
-  /** Panel visibility */
   panelVisible: boolean;
-  /** Active specification ID */
-  activeSpecificationId: string | null;
-  /** Active entity in results */
-  activeEntityId: { modelId: string; expressId: number } | null;
-  /** Filter mode */
-  filterMode: 'all' | 'failed' | 'passed';
-  /** Display options */
-  displayOptions: {
-    highlightFailed: boolean;
-    highlightPassed: boolean;
-    failedColor: [number, number, number, number];
-    passedColor: [number, number, number, number];
-  };
 
-  // Document actions
-  /** Load IDS from XML string */
   loadIDS: (xmlContent: string) => void;
-  /** Load IDS from file */
   loadIDSFile: (file: File) => Promise<void>;
-  /** Clear loaded IDS document */
   clearIDS: () => void;
 
-  // Validation actions
-  /** Run validation against current model(s) */
-  runValidation: () => Promise<IDSValidationReport | null>;
-  /** Clear validation results */
+  runValidation: (targetModelId?: string) => Promise<IDSValidationReport | null>;
+  cancelValidation: () => void;
   clearValidation: () => void;
 
-  // Selection actions
-  /** Set active specification for filtering */
-  setActiveSpecification: (specId: string | null) => void;
-  /** Select an entity from results (syncs to 3D view and zooms) */
-  selectEntity: (modelId: string, expressId: number, zoomToEntity?: boolean) => void;
-  /** Clear entity selection */
-  clearEntitySelection: () => void;
-
-  // UI actions
-  /** Show/hide IDS panel */
   setPanelVisible: (visible: boolean) => void;
-  /** Toggle IDS panel */
   togglePanel: () => void;
-  /** Set display locale */
   setLocale: (locale: SupportedLocale) => void;
-  /** Set filter mode */
-  setFilterMode: (mode: 'all' | 'failed' | 'passed') => void;
-  /** Update display options */
-  setDisplayOptions: (options: Partial<UseIDSResult['displayOptions']>) => void;
-
-  // Color actions
-  /** Apply validation colors to 3D view */
-  applyColors: () => void;
-  /** Clear validation colors */
-  clearColors: () => void;
-
-  // Isolation actions
-  /** Isolate failed entities */
-  isolateFailed: () => void;
-  /** Isolate passed entities */
-  isolatePassed: () => void;
-  /** Clear isolation */
-  clearIsolation: () => void;
-
-  // Utility getters
-  /** Get failed entity IDs for current specification or all */
-  getFailedEntityIds: (specId?: string) => Array<{ modelId: string; expressId: number }>;
-  /** Get passed entity IDs for current specification or all */
-  getPassedEntityIds: (specId?: string) => Array<{ modelId: string; expressId: number }>;
-  /** Check if an entity failed validation */
-  isEntityFailed: (modelId: string, expressId: number) => boolean;
-  /** Check if an entity passed validation */
-  isEntityPassed: (modelId: string, expressId: number) => boolean;
-
-  // Export actions
-  /** Export validation report to JSON */
-  exportReportJSON: () => void;
-  /** Export validation report to HTML */
-  exportReportHTML: () => void;
-  /** Export validation report to BCF with configurable options */
-  exportReportBCF: (settings: IDSBCFExportSettings) => Promise<void>;
-  /** BCF export progress state */
-  bcfExportProgress: IDSExportProgress | null;
 }
-
-// ============================================================================
-// Hook Implementation
-// ============================================================================
-
-/** Dark background for BCF snapshot captures */
-const SNAPSHOT_CLEAR_COLOR: [number, number, number, number] = [0.102, 0.106, 0.149, 1];
 
 export function useIDS(options: UseIDSOptions = {}): UseIDSResult {
   const {
@@ -169,718 +85,235 @@ export function useIDS(options: UseIDSOptions = {}): UseIDSResult {
     failedColor: optionsFailedColor,
     passedColor: optionsPassedColor,
   } = options;
-
-  // Use stable defaults if options not provided
   const defaultFailedColor = optionsFailedColor ?? DEFAULT_FAILED_COLOR;
   const defaultPassedColor = optionsPassedColor ?? DEFAULT_PASSED_COLOR;
 
-  // IDS store state
   const document = useViewerStore((s) => s.idsDocument);
-  const report = useViewerStore((s) => s.idsValidationReport);
+  const definitionRevision = useViewerStore((s) => s.validationDefinitionRevision);
+  const auditReport = useViewerStore((s) => s.idsAuditReport);
+  const auditing = useViewerStore((s) => s.idsAuditing);
   const loading = useViewerStore((s) => s.idsLoading);
   const progress = useViewerStore((s) => s.idsProgress);
   const error = useViewerStore((s) => s.idsError);
   const locale = useViewerStore((s) => s.idsLocale);
   const panelVisible = useViewerStore((s) => s.idsPanelVisible);
-  const activeSpecificationId = useViewerStore((s) => s.idsActiveSpecificationId);
-  const activeEntityId = useViewerStore((s) => s.idsActiveEntityId);
-  const filterMode = useViewerStore((s) => s.idsFilterMode);
-  const displayOptions = useViewerStore((s) => s.idsDisplayOptions);
 
-  // IDS store actions
-  const setIdsDocument = useViewerStore((s) => s.setIdsDocument);
-  const clearIdsDocument = useViewerStore((s) => s.clearIdsDocument);
   const setIdsValidationReport = useViewerStore((s) => s.setIdsValidationReport);
   const clearIdsValidationReport = useViewerStore((s) => s.clearIdsValidationReport);
   const setIdsProgress = useViewerStore((s) => s.setIdsProgress);
-  const setIdsActiveSpecification = useViewerStore((s) => s.setIdsActiveSpecification);
-  const setIdsActiveEntity = useViewerStore((s) => s.setIdsActiveEntity);
   const setIdsPanelVisible = useViewerStore((s) => s.setIdsPanelVisible);
   const toggleIdsPanel = useViewerStore((s) => s.toggleIdsPanel);
   const setIdsLoading = useViewerStore((s) => s.setIdsLoading);
+  const setIdsAuditing = useViewerStore((s) => s.setIdsAuditing);
   const setIdsError = useViewerStore((s) => s.setIdsError);
   const setIdsLocale = useViewerStore((s) => s.setIdsLocale);
-  const setIdsFilterMode = useViewerStore((s) => s.setIdsFilterMode);
-  const setIdsDisplayOptions = useViewerStore((s) => s.setIdsDisplayOptions);
-  const idsFailedEntityIds = useViewerStore((s) => s.idsFailedEntityIds);
-  const idsPassedEntityIds = useViewerStore((s) => s.idsPassedEntityIds);
+  const getMutationView = useViewerStore((s) => s.getMutationView);
 
-  // Viewer state
   const models = useViewerStore((s) => s.models);
   const ifcDataStore = useViewerStore((s) => s.ifcDataStore);
   const activeModelId = useViewerStore((s) => s.activeModelId);
-  const setPendingColorUpdates = useViewerStore((s) => s.setPendingColorUpdates);
-  const setSelectedEntityId = useViewerStore((s) => s.setSelectedEntityId);
-  const setSelectedEntity = useViewerStore((s) => s.setSelectedEntity);
-  const setIsolatedEntities = useViewerStore((s) => s.setIsolatedEntities);
-  const toGlobalId = useViewerStore((s) => s.toGlobalId);
-  const cameraCallbacks = useViewerStore((s) => s.cameraCallbacks);
-  const geometryResult = useViewerStore((s) => s.geometryResult);
 
-  // Ref to store original colors before IDS color overrides
-  const originalColorsRef = useRef<Map<number, ColorTuple>>(new Map());
+  const results = useValidationResults({
+    autoApplyColors, failedColor: defaultFailedColor, passedColor: defaultPassedColor, locale,
+  });
+  // The store slot is generalised (#5138); `useIDS` only ever PRODUCES an IDS
+  // report (the rule-set engine writes through `useInformationValidation`
+  // instead), so narrow back here once for every IDS-facing caller.
+  const report = results.report && isIDSValidationReport(results.report) ? results.report : null;
 
-  const toViewerGlobalId = useCallback((modelId: string, expressId: number): number | undefined => {
-    if (
-      modelId === '__legacy__'
-      || modelId === 'legacy'
-      || models.size === 0
-      || (models.size === 1 && !models.has(modelId))
-    ) {
-      return expressId;
-    }
-    if (!models.has(modelId)) {
-      return undefined;
-    }
-    return toGlobalId(modelId, expressId);
-  }, [models, toGlobalId]);
+  // Per-call supersession guard for `runValidation()` (#2802): each call
+  // captures its own epoch and every store write after an `await` checks it
+  // is still the most recent call before landing, so a superseded run can
+  // never resurrect a stale report or clobber a newer one's `finally`.
+  const { bump: bumpEpoch, stillWanted, sourceIsCurrent } = useValidationEpoch();
+  const workerAbortRef = useRef<AbortController | null>(null);
 
-  // Ref to access geometryResult without creating callback dependencies (prevents infinite loops)
-  const geometryResultRef = useRef(geometryResult);
-  geometryResultRef.current = geometryResult;
+  const cancelValidation = useCallback(() => {
+    bumpEpoch();
+    workerAbortRef.current?.abort();
+    workerAbortRef.current = null;
+    if (!isDefinitionImportReading(useViewerStore, 'ids')) setIdsLoading(false);
+    setIdsProgress(null);
+    setIdsError(null);
+  }, [bumpEpoch, setIdsLoading, setIdsProgress, setIdsError]);
 
-  // Get translator for current locale
-  const translator = useMemo(() => {
-    return createTranslationService(locale);
-  }, [locale]);
+  // A passive caller must not clear another caller's current validation.
+  useEffect(() => {
+    if (workerAbortRef.current && !sourceIsCurrent()) cancelValidation();
+  }, [definitionRevision, cancelValidation, sourceIsCurrent]);
 
-  // ============================================================================
-  // Document Actions
-  // ============================================================================
+  useEffect(() => {
+    const state = useViewerStore.getState();
+    const entry = state.validationDefinitions.entries.find(candidate => candidate.id === state.validationDefinitions.active.ids);
+    if (!state.idsDocument && entry?.kind === 'ids') loadIdsContent(useViewerStore, entry.xml, entry.id);
+  }, []);
 
   const loadIDS = useCallback((xmlContent: string) => {
-    try {
-      setIdsLoading(true);
-      setIdsError(null);
-
-      const doc = parseIDS(xmlContent);
-      setIdsDocument(doc);
-
-      console.info(`[IDS] Loaded: "${doc.info.title}" (${doc.specifications.length} specifications)`);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to parse IDS file';
-      setIdsError(message);
-      console.error('[IDS] Parse error:', err);
-    } finally {
-      setIdsLoading(false);
-    }
-  }, [setIdsDocument, setIdsLoading, setIdsError]);
+    loadIdsContent(useViewerStore, xmlContent);
+  }, []);
 
   const loadIDSFile = useCallback(async (file: File) => {
+    const owner = beginDefinitionImport(useViewerStore, 'ids', true);
     try {
       setIdsLoading(true);
       setIdsError(null);
-
       const content = await file.text();
-      loadIDS(content);
+      if (!owner.wanted()) return;
+      void loadIdsContent(useViewerStore, content, undefined, owner);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to read IDS file';
-      setIdsError(message);
+      if (owner.wanted()) {
+        setIdsError(err instanceof Error ? err.message : 'Failed to read IDS file');
+        setIdsAuditing(false);
+      }
     } finally {
-      setIdsLoading(false);
+      owner.finishedReading();
+      if (owner.wanted()) setIdsLoading(false);
     }
-  }, [loadIDS, setIdsLoading, setIdsError]);
+  }, [setIdsLoading, setIdsError, setIdsAuditing]);
 
   const clearIDS = useCallback(() => {
-    clearIdsDocument();
-  }, [clearIdsDocument]);
+    cancelValidation();
+    useViewerStore.getState().deactivateValidationDefinition('ids');
+  }, [cancelValidation]);
 
-  // ============================================================================
-  // Validation Actions
-  // ============================================================================
-
-  const runValidation = useCallback(async (): Promise<IDSValidationReport | null> => {
+  const runValidation = useCallback(async (targetModelId?: string): Promise<IDSValidationReport | null> => {
+    if (isNativeWorkflowBusy()) {
+      setIdsError('A workflow is running; wait or cancel it.');
+      return null;
+    }
     if (!document) {
       setIdsError('No IDS document loaded');
       return null;
     }
-
-    // Get data store to validate against
-    const dataStore = ifcDataStore || (models.size > 0 ? Array.from(models.values())[0]?.ifcDataStore : null);
-    if (!dataStore) {
-      setIdsError('No IFC model loaded');
+    const target = resolveValidationTarget({ targetModelId, activeModelId, models, legacyDataStore: ifcDataStore });
+    if ('error' in target) {
+      setIdsError(target.error);
       return null;
     }
-
-    // Determine model ID - use '__legacy__' for legacy single-model mode
-    const modelId = activeModelId || (models.size > 0 ? Array.from(models.keys())[0] : '__legacy__');
+    const { modelId, dataStore } = target;
+    const filterAtStart = useViewerStore.getState().idsTargetFilter;
+    // Refused like the guards above, before a job starts: input to fix, not a failure to report (#10753).
+    const filterRefusal = filterAtStart && targetFilterRefusal(filterAtStart.groups);
+    if (filterRefusal) {
+      setIdsError(filterRefusal);
+      return null;
+    }
+    const myEpoch = bumpEpoch();
+    workerAbortRef.current?.abort();
+    const abortController = new AbortController();
+    workerAbortRef.current = abortController;
+    const stamp = captureAnalysisStamp();
+    const cancelThisRun = () => { abortController.abort(); if (workerAbortRef.current === abortController) cancelValidation(); };
+    // A teardown that changes the model set ends this run instead of only
+    // resetting its flags (A1).
+    // The render-time `models` / `ifcDataStore` the target was resolved from.
+    const federation = guardAnalysisRun(useViewerStore, cancelThisRun, captureRunIdentity({ models, ifcDataStore }));
+    const job = beginActivity({ kind: 'check', title: 'activityTray.job.validation', panel: 'validation', subject: document.info.title,
+      cancel: cancelThisRun });
+    let outcome: 'completed' | 'failed' | 'cancelled' = 'cancelled';
+    let detail: string | undefined;
 
     try {
       setIdsLoading(true);
       setIdsError(null);
-
-      // Create data accessor
-      const accessor = createDataAccessor(dataStore, modelId);
-
-      // Create model info
-      const modelInfo: IDSModelInfo = {
-        modelId,
-        schemaVersion: dataStore.schemaVersion || 'IFC4',
-        entityCount: dataStore.entityCount || accessor.getAllEntityIds().length,
-      };
-
-      // Run validation
-      const validationReport = await validateIDS(document, accessor, modelInfo, {
-        translator,
-        onProgress: setIdsProgress,
-        includePassingEntities: true,
+      setIdsProgress({
+        phase: 'filtering', specificationIndex: 0, totalSpecifications: document.specifications.length,
+        entitiesProcessed: 0, totalEntities: 0, percentage: 0,
       });
 
-      setIdsValidationReport(validationReport);
+      // Force the loading state to actually paint before the heavy work
+      // below, racing the frame wait against a timer so a backgrounded tab
+      // (rAF paused) can't stall the run.
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => { if (!settled) { settled = true; resolve(); } };
+        requestAnimationFrame(() => requestAnimationFrame(done));
+        setTimeout(done, 200);
+      });
+      if (!stillWanted(myEpoch)) return null;
 
+      let lastProgressUpdate = 0;
+      const onProgress = (p: ValidationProgress) => {
+        if (!stillWanted(myEpoch)) return;
+        const now = performance.now();
+        if (p.phase === 'complete' || now - lastProgressUpdate >= 120) {
+          lastProgressUpdate = now;
+          setIdsProgress(p);
+          if (p.totalSpecifications > 0) updateActivity(job, { progress: {
+            done: Math.min(p.specificationIndex + 1, p.totalSpecifications), total: p.totalSpecifications,
+          } });
+        }
+      };
+
+      const entityIds = filterAtStart ? await resolveIdsTargetFilter(useViewerStore.getState(), modelId, dataStore,
+        structuredClone(filterAtStart.groups), abortController.signal) : undefined;
+      if (!stillWanted(myEpoch)) return null;
+      if (useViewerStore.getState().idsTargetFilter !== filterAtStart) { setIdsProgress(null); return null; }
+      const { report: validationReport, snapshot } = await runIdsCheck({
+        document, modelId, dataStore, mutationView: getMutationView(modelId),
+        locale, models, signal: abortController.signal, onProgress, entityIds,
+      });
+
+      // A newer call may have started (and even published) while this one
+      // awaited the worker/main-thread validation above (#2802), and the
+      // model set it read must still be loaded (A1). A refused run is still
+      // this call's, so it clears its own progress (the finally ends loading).
+      if (!stillWanted(myEpoch)) return null;
+      if (!federation.isCurrent() || useViewerStore.getState().idsTargetFilter !== filterAtStart) { setIdsProgress(null); return null; }
+      setIdsValidationReport(stampAnalysisReport(validationReport, stamp), snapshot);
+      outcome = 'completed';
+
+      posthog.capture('ids_validation_completed', {
+        total_specifications: validationReport.summary.totalSpecifications,
+        passed_specifications: validationReport.summary.passedSpecifications,
+        failed_specifications: validationReport.summary.failedSpecifications,
+        total_entities_checked: validationReport.summary.totalEntitiesChecked,
+        overall_pass_rate: validationReport.summary.overallPassRate,
+      });
       console.info(
         `[IDS] Validation: ${validationReport.summary.passedSpecifications}/${validationReport.summary.totalSpecifications} specs, ` +
-        `${validationReport.summary.totalEntitiesPassed}/${validationReport.summary.totalEntitiesChecked} entities (${validationReport.summary.overallPassRate}%)`
+        `${validationReport.summary.totalEntitiesPassed}/${validationReport.summary.totalEntitiesChecked} entities (${validationReport.summary.overallPassRate}%)`,
       );
-
       return validationReport;
     } catch (err) {
+      if (!stillWanted(myEpoch) || (err instanceof Error && err.name === 'AbortError')) return null;
       const message = err instanceof Error ? err.message : 'Validation failed';
+      outcome = 'failed';
+      detail = message;
       setIdsError(message);
+      posthog.captureException(err, { context: 'ids_validation', ...errorCaptureProps(err) });
       console.error('[IDS] Validation error:', err);
       return null;
     } finally {
-      setIdsLoading(false);
+      federation.dispose();
+      finishActivity(job, outcome, detail ? { detail } : {});
+      if (workerAbortRef.current === abortController) workerAbortRef.current = null;
+      // A superseded call must not report itself as no-longer-loading — the
+      // call that superseded it is the one actually in flight (#2802).
+      if (stillWanted(myEpoch)) setIdsLoading(false);
     }
   }, [
-    document,
-    ifcDataStore,
-    models,
-    activeModelId,
-    translator,
-    setIdsLoading,
-    setIdsError,
-    setIdsProgress,
-    setIdsValidationReport,
+    document, ifcDataStore, models, activeModelId, locale, getMutationView,
+    setIdsLoading, setIdsError, setIdsProgress, setIdsValidationReport, bumpEpoch, stillWanted, cancelValidation,
   ]);
 
   const clearValidation = useCallback(() => {
+    cancelValidation();
     clearIdsValidationReport();
-  }, [clearIdsValidationReport]);
-
-  // ============================================================================
-  // Selection Actions
-  // ============================================================================
-
-  const setActiveSpecification = useCallback((specId: string | null) => {
-    setIdsActiveSpecification(specId);
-  }, [setIdsActiveSpecification]);
-
-  const selectEntity = useCallback((modelId: string, expressId: number, zoomToEntity = true) => {
-
-    // Update IDS state
-    setIdsActiveEntity({ modelId, expressId });
-
-    // Sync to viewer selection
-    // Handle legacy mode vs federation mode
-    const isLegacyMode = modelId === '__legacy__' || modelId === 'legacy' || models.size === 0;
-
-    if (isLegacyMode) {
-      // Legacy mode: globalId equals expressId, use 'legacy' for selection
-      setSelectedEntityId(expressId);
-      // Use 'legacy' as the modelId for PropertiesPanel compatibility
-      setSelectedEntity({ modelId: 'legacy', expressId });
-    } else {
-      // Federation mode: use the store helper so ID resolution stays centralized.
-      const globalId = toViewerGlobalId(modelId, expressId);
-      if (globalId == null) return;
-      setSelectedEntityId(globalId);
-      setSelectedEntity({ modelId, expressId });
-    }
-
-    // Zoom to entity after a small delay to ensure selection is processed
-    if (zoomToEntity && cameraCallbacks.frameSelection) {
-      setTimeout(() => {
-        cameraCallbacks.frameSelection?.();
-      }, 50);
-    }
-  }, [setIdsActiveEntity, setSelectedEntityId, setSelectedEntity, models, cameraCallbacks, toViewerGlobalId]);
-
-  const clearEntitySelection = useCallback(() => {
-    setIdsActiveEntity(null);
-    setSelectedEntityId(null);
-    setSelectedEntity(null);
-  }, [setIdsActiveEntity, setSelectedEntityId, setSelectedEntity]);
-
-  // ============================================================================
-  // UI Actions
-  // ============================================================================
-
-  const setPanelVisible = useCallback((visible: boolean) => {
-    setIdsPanelVisible(visible);
-  }, [setIdsPanelVisible]);
-
-  const togglePanel = useCallback(() => {
-    toggleIdsPanel();
-  }, [toggleIdsPanel]);
-
-  const setLocale = useCallback((newLocale: SupportedLocale) => {
-    setIdsLocale(newLocale);
-  }, [setIdsLocale]);
-
-  const setFilterModeAction = useCallback((mode: 'all' | 'failed' | 'passed') => {
-    setIdsFilterMode(mode);
-  }, [setIdsFilterMode]);
-
-  const setDisplayOptionsAction = useCallback((opts: Partial<UseIDSResult['displayOptions']>) => {
-    setIdsDisplayOptions(opts);
-  }, [setIdsDisplayOptions]);
-
-  // ============================================================================
-  // Color Actions
-  // ============================================================================
-
-  const applyColors = useCallback(() => {
-    if (!report) return;
-
-    const colorUpdates = buildValidationColorUpdates(
-      report,
-      models,
-      displayOptions,
-      defaultFailedColor,
-      defaultPassedColor,
-      geometryResultRef.current,
-      originalColorsRef.current
-    );
-
-    if (colorUpdates.size > 0) {
-      setPendingColorUpdates(colorUpdates);
-    }
-  }, [report, models, displayOptions, defaultFailedColor, defaultPassedColor, setPendingColorUpdates]);
-
-  const clearColors = useCallback(() => {
-    // Empty map signals overlay clear immediately.
-    setPendingColorUpdates(new Map());
-    originalColorsRef.current.clear();
-  }, [setPendingColorUpdates]);
-
-  // Ref to store applyColors for stable useEffect (prevents infinite loops)
-  const applyColorsRef = useRef(applyColors);
-  applyColorsRef.current = applyColors;
-
-  // Auto-apply colors when validation completes
-  // Use ref to avoid dependency on applyColors callback which could cause loops
-  useEffect(() => {
-    if (autoApplyColors && report) {
-      applyColorsRef.current();
-    }
-  }, [autoApplyColors, report]);
-
-  // ============================================================================
-  // Isolation Actions
-  // ============================================================================
-
-  const isolateFailed = useCallback(() => {
-    const failedIds = new Set<number>();
-
-    for (const key of idsFailedEntityIds) {
-      const lastColonIndex = key.lastIndexOf(':');
-      const modelId = key.substring(0, lastColonIndex);
-      const expressIdStr = key.substring(lastColonIndex + 1);
-      const expressId = parseInt(expressIdStr, 10);
-      const globalId = toViewerGlobalId(modelId, expressId);
-      if (globalId != null) failedIds.add(globalId);
-    }
-
-    if (failedIds.size > 0) {
-      setIsolatedEntities(failedIds);
-    }
-  }, [idsFailedEntityIds, setIsolatedEntities, toViewerGlobalId]);
-
-  const isolatePassed = useCallback(() => {
-    const passedIds = new Set<number>();
-
-    for (const key of idsPassedEntityIds) {
-      const lastColonIndex = key.lastIndexOf(':');
-      const modelId = key.substring(0, lastColonIndex);
-      const expressIdStr = key.substring(lastColonIndex + 1);
-      const expressId = parseInt(expressIdStr, 10);
-      const globalId = toViewerGlobalId(modelId, expressId);
-      if (globalId != null) passedIds.add(globalId);
-    }
-
-    if (passedIds.size > 0) {
-      setIsolatedEntities(passedIds);
-    }
-  }, [idsPassedEntityIds, setIsolatedEntities, toViewerGlobalId]);
-
-  const clearIsolation = useCallback(() => {
-    setIsolatedEntities(null);
-  }, [setIsolatedEntities]);
-
-  // ============================================================================
-  // Utility Getters
-  // ============================================================================
-
-  const getFailedEntityIds = useCallback((specId?: string): Array<{ modelId: string; expressId: number }> => {
-    if (!report) return [];
-
-    const results: Array<{ modelId: string; expressId: number }> = [];
-
-    for (const specResult of report.specificationResults) {
-      if (specId && specResult.specification.id !== specId) continue;
-
-      for (const entityResult of specResult.entityResults) {
-        if (!entityResult.passed) {
-          results.push({
-            modelId: entityResult.modelId,
-            expressId: entityResult.expressId,
-          });
-        }
-      }
-    }
-
-    return results;
-  }, [report]);
-
-  const getPassedEntityIds = useCallback((specId?: string): Array<{ modelId: string; expressId: number }> => {
-    if (!report) return [];
-
-    const results: Array<{ modelId: string; expressId: number }> = [];
-
-    for (const specResult of report.specificationResults) {
-      if (specId && specResult.specification.id !== specId) continue;
-
-      for (const entityResult of specResult.entityResults) {
-        if (entityResult.passed) {
-          results.push({
-            modelId: entityResult.modelId,
-            expressId: entityResult.expressId,
-          });
-        }
-      }
-    }
-
-    return results;
-  }, [report]);
-
-  const isEntityFailed = useCallback((modelId: string, expressId: number): boolean => {
-    return idsFailedEntityIds.has(`${modelId}:${expressId}`);
-  }, [idsFailedEntityIds]);
-
-  const isEntityPassed = useCallback((modelId: string, expressId: number): boolean => {
-    return idsPassedEntityIds.has(`${modelId}:${expressId}`);
-  }, [idsPassedEntityIds]);
-
-  // ============================================================================
-  // Export Actions
-  // ============================================================================
-
-  const exportReportJSON = useCallback(() => {
-    if (!report) {
-      console.warn('[IDS] No report to export');
-      return;
-    }
-    downloadReportJSON(report);
-  }, [report]);
-
-  const exportReportHTML = useCallback(() => {
-    if (!report) {
-      console.warn('[IDS] No report to export');
-      return;
-    }
-    downloadReportHTML(report, locale);
-  }, [report, locale]);
-
-
-  // BCF export progress state
-  const [bcfExportProgress, setBcfExportProgress] = useState<IDSExportProgress | null>(null);
-
-  // BCF store actions for 'load into panel'
-  const setBcfProject = useViewerStore((s) => s.setBcfProject);
-  const setBcfPanelVisible = useViewerStore((s) => s.setBcfPanelVisible);
-  const bcfAuthor = useViewerStore((s) => s.bcfAuthor);
-
-  const exportReportBCF = useCallback(async (settings: IDSBCFExportSettings) => {
-    if (!report) {
-      console.warn('[IDS] No report to export');
-      return;
-    }
-
-    try {
-    const {
-      topicGrouping,
-      includePassingEntities,
-      includeCamera,
-      includeSnapshots,
-      loadIntoBcfPanel,
-    } = settings;
-
-    // Phase 1: Collect entity bounds (needed for both camera and snapshots)
-    let entityBounds: Map<string, EntityBoundsInput> | undefined;
-
-    if (includeCamera || includeSnapshots) {
-      setBcfExportProgress({ phase: 'building', current: 0, total: 1, message: 'Computing entity bounds...' });
-
-      entityBounds = new Map();
-      const geomResult = geometryResultRef.current;
-
-      // Collect geometry from all models
-      const allMeshData: Array<{ meshes: unknown[]; idOffset: number; modelId: string }> = [];
-      for (const [modelId, model] of models.entries()) {
-        if (model.geometryResult?.meshes) {
-          allMeshData.push({
-            meshes: model.geometryResult.meshes,
-            idOffset: model.idOffset ?? 0,
-            modelId,
-          });
-        }
-      }
-
-      // Also include legacy single-model geometry
-      if (geomResult?.meshes && allMeshData.length === 0) {
-        allMeshData.push({
-          meshes: geomResult.meshes,
-          idOffset: 0,
-          modelId: 'default',
-        });
-      }
-
-      // Compute bounds for each entity that appears in the report
-      for (const specResult of report.specificationResults) {
-        for (const entity of specResult.entityResults) {
-          if (entity.passed && !includePassingEntities) continue;
-          const boundsKey = `${entity.modelId}:${entity.expressId}`;
-          if (entityBounds.has(boundsKey)) continue;
-
-          // Find matching model geometry
-          for (const modelData of allMeshData) {
-            if (modelData.modelId === entity.modelId || allMeshData.length === 1) {
-              const globalExpressId = toViewerGlobalId(entity.modelId, entity.expressId);
-              if (globalExpressId == null) break;
-              const bounds = getEntityBounds(
-                modelData.meshes as Parameters<typeof getEntityBounds>[0],
-                globalExpressId,
-              );
-              if (bounds) {
-                entityBounds.set(boundsKey, bounds);
-              }
-              break;
-            }
-          }
-        }
-      }
-    }
-
-    // Phase 2: Batch snapshots if requested
-    let entitySnapshots: Map<string, string> | undefined;
-
-    if (includeSnapshots) {
-      entitySnapshots = new Map();
-
-      // Get renderer for direct rendering control (no selection highlight)
-      const renderer = getGlobalRenderer();
-      if (!renderer) {
-        console.warn('[IDS] No renderer available for snapshot capture');
-      } else {
-        const camera = renderer.getCamera();
-
-        // Collect all unique entities that need snapshots (Set-based O(1) dedup)
-        const seenKeys = new Set<string>();
-        const entitiesToSnapshot: Array<{ modelId: string; expressId: number; boundsKey: string }> = [];
-        for (const specResult of report.specificationResults) {
-          for (const entity of specResult.entityResults) {
-            if (entity.passed && !includePassingEntities) continue;
-            const boundsKey = `${entity.modelId}:${entity.expressId}`;
-            if (!seenKeys.has(boundsKey)) {
-              seenKeys.add(boundsKey);
-              entitiesToSnapshot.push({
-                modelId: entity.modelId,
-                expressId: entity.expressId,
-                boundsKey,
-              });
-            }
-          }
-        }
-
-        const total = entitiesToSnapshot.length;
-
-        // Save current viewer state to restore after snapshot batch
-        const storeState = useViewerStore.getState();
-        const savedSelection = storeState.selectedEntityId;
-        const savedIsolation = storeState.isolatedEntities;
-        const savedHidden = storeState.hiddenEntities;
-
-        for (let i = 0; i < total; i++) {
-          const entity = entitiesToSnapshot[i];
-          setBcfExportProgress({
-            phase: 'snapshots',
-            current: i + 1,
-            total,
-            message: `Capturing snapshot ${i + 1}/${total}...`,
-          });
-
-          // Get the entity's bounds for framing
-          const bounds = entityBounds?.get(entity.boundsKey);
-          if (!bounds) continue;
-
-          // Find the global expressId for isolation (direct Map lookup)
-          const globalExpressId = toViewerGlobalId(entity.modelId, entity.expressId);
-          if (globalExpressId == null) continue;
-
-          // Frame the entity bounds directly via camera (properly centers the object)
-          // duration=1 (not 0) because the animator skips updates when duration===0,
-          // causing the camera to never move. 1ms is effectively instant.
-          await camera.frameBounds(bounds.min, bounds.max, 1);
-
-          // Render with: entity isolated, NO selection highlight (no cyan), IDS colors intact
-          const isolationSet = new Set([globalExpressId]);
-          renderer.render({
-            isolatedIds: isolationSet,
-            selectedId: null,           // No cyan selection highlight
-            clearColor: SNAPSHOT_CLEAR_COLOR,
-          });
-
-          // Wait for GPU commands to complete
-          const device = renderer.getGPUDevice();
-          if (device) {
-            await device.queue.onSubmittedWorkDone();
-          }
-
-          // Wait for the browser compositor to present the frame to the canvas.
-          // Without this, toDataURL() reads a stale canvas — only the last snapshot
-          // would show the entity because previous frames haven't been composited yet.
-          await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
-
-          // Capture the now-presented frame
-          const dataUrl = await renderer.captureScreenshot();
-          if (dataUrl) {
-            entitySnapshots.set(entity.boundsKey, dataUrl);
-          }
-        }
-
-        // Restore viewer state — set store back to saved state directly
-        useViewerStore.setState({
-          selectedEntityId: savedSelection,
-          isolatedEntities: savedIsolation,
-          hiddenEntities: savedHidden,
-        });
-
-        // Re-render with restored state (original clearColor restored by omitting it)
-        renderer.render({
-          hiddenIds: savedHidden,
-          isolatedIds: savedIsolation,
-          selectedId: savedSelection,
-        });
-      }
-    }
-
-    // Phase 3: Build BCF project
-    setBcfExportProgress({ phase: 'writing', current: 0, total: 1, message: 'Building BCF project...' });
-
-    const exportOptions: IDSBCFExportOptions = {
-      author: bcfAuthor || report.document.info.author || 'ids-validator@ifc-lite',
-      projectName: `IDS Report - ${report.document.info.title}`,
-      topicGrouping,
-      includePassingEntities,
-      entityBounds,
-      entitySnapshots,
-    };
-
-    const bcfProject = createBCFFromIDSReport(
-      {
-        title: report.document.info.title,
-        description: report.document.info.description,
-        specificationResults: report.specificationResults,
-      },
-      exportOptions,
-    );
-
-    // Phase 4: Write BCF and download
-    setBcfExportProgress({ phase: 'writing', current: 1, total: 2, message: 'Writing BCF file...' });
-
-    const blob = await writeBCF(bcfProject);
-    const url = URL.createObjectURL(blob);
-    const a = globalThis.document.createElement('a');
-    a.href = url;
-    a.download = `ids-report-${new Date().toISOString().split('T')[0]}.bcfzip`;
-    a.click();
-    URL.revokeObjectURL(url);
-
-    // Phase 5: Load into BCF panel if requested
-    if (loadIntoBcfPanel) {
-      setBcfProject(bcfProject);
-      setBcfPanelVisible(true);
-    }
-
-    setBcfExportProgress({ phase: 'done', current: 1, total: 1, message: 'Export complete!' });
-
-    // Clear progress after a delay
-    setTimeout(() => setBcfExportProgress(null), 2000);
-
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'BCF export failed';
-      setIdsError(message);
-      console.error('[IDS] BCF export error:', err);
-      setBcfExportProgress(null);
-    }
-  }, [
-    report,
-    models,
-    bcfAuthor,
-    setIdsError,
-    setBcfProject,
-    setBcfPanelVisible,
-  ]);
-
-  // ============================================================================
-  // Return
-  // ============================================================================
+  }, [cancelValidation, clearIdsValidationReport]);
+
+  const setPanelVisible = useCallback((visible: boolean) => { setIdsPanelVisible(visible); }, [setIdsPanelVisible]);
+  const togglePanel = useCallback(() => { toggleIdsPanel(); }, [toggleIdsPanel]);
+  const setLocale = useCallback((newLocale: SupportedLocale) => { setIdsLocale(newLocale); }, [setIdsLocale]);
 
   return {
-    // State
-    document,
+    ...results,
     report,
-    loading,
-    progress,
-    error,
-    locale,
-    panelVisible,
-    activeSpecificationId,
-    activeEntityId,
-    filterMode,
-    displayOptions,
-
-    // Document actions
-    loadIDS,
-    loadIDSFile,
-    clearIDS,
-
-    // Validation actions
-    runValidation,
-    clearValidation,
-
-    // Selection actions
-    setActiveSpecification,
-    selectEntity,
-    clearEntitySelection,
-
-    // UI actions
-    setPanelVisible,
-    togglePanel,
-    setLocale,
-    setFilterMode: setFilterModeAction,
-    setDisplayOptions: setDisplayOptionsAction,
-
-    // Color actions
-    applyColors,
-    clearColors,
-
-    // Isolation actions
-    isolateFailed,
-    isolatePassed,
-    clearIsolation,
-
-    // Utility getters
-    getFailedEntityIds,
-    getPassedEntityIds,
-    isEntityFailed,
-    isEntityPassed,
-
-    // Export actions
-    exportReportJSON,
-    exportReportHTML,
-    exportReportBCF,
-    bcfExportProgress,
+    document, auditReport, auditing, loading, progress, error, locale, panelVisible,
+    loadIDS, loadIDSFile, clearIDS,
+    runValidation, cancelValidation, clearValidation,
+    setPanelVisible, togglePanel, setLocale,
   };
 }
+
+export type { IDSFocusMode, IDSBCFExportSettings, IDSExportProgress };

@@ -8,106 +8,99 @@
  * Renders 2D section drawings (cut polygons, outlines, hatching) as a 3D overlay
  * on the section plane in the WebGPU viewport. This provides an integrated view
  * where the architectural drawing appears directly on the section cut surface.
+ *
+ * SIZE (issue #2456): `Section2DOverlayRenderer` stays the single owner of the
+ * lazy `init()`-created / `dispose()`-destroyed GPU resource epoch. Stateless
+ * WGSL lives in `shaders/section-2d-overlay.wgsl.ts`, 2D→3D lift and cap
+ * triangulation in `section-2d-lift.ts`, per-family vertex buffers in
+ * `section-2d-line-buffer.ts`, cap pipeline descriptors in
+ * `section-cap-pipelines.ts`, and pipeline/uniform resource initialization in
+ * `section-2d-overlay-resources.ts`.
  */
 
-import { PIPELINE_CONSTANTS } from './constants.js';
+import { SectionCapSet, type ExtraCapDraw } from './section-cap-set.js';
+import { CAP_CLIP_FLOATS } from './extra-clip-planes.js';
+import type { ExtraClipPlane } from './clip-types.js';
+import { SECTION_2D_UNIFORM_SLOT_INDEX } from './shaders/section-2d-overlay.wgsl.js';
+import {
+  type CapHighlight,
+  type CutPolygon2D,
+  type DrawingLine2D,
+  type SectionAxis,
+  type SectionCustomPlane,
+} from './section-2d-lift.js';
+import {
+  WorldLineBuffer,
+  type LineVertices,
+} from './section-2d-line-buffer.js';
+import {
+  LINE_OVERLAY_CHANNELS,
+  type LineOverlayChannel,
+  type Section2DOverlayOptions,
+} from './section-2d-types.js';
+import {
+  buildCapDrawResources,
+  buildClippedLineDrawResources,
+  buildLineDrawResources,
+  createCentrelineOverlayPipeline,
+  createSection2DOverlayGpuResources,
+  type Section2DOverlayGpuResources,
+} from './section-2d-overlay-resources.js';
 
-export interface Section2DOverlayCapStyle {
-  fillColor:         [number, number, number, number];
-  strokeColor:       [number, number, number, number];
-  patternId:         number;   // 0..7, matches HATCH_PATTERN_IDS in section-cap.ts
-  spacingPx:         number;
-  angleRad:          number;
-  widthPx:           number;
-  secondaryAngleRad: number;
-}
-
-export interface Section2DOverlayOptions {
-  axis: 'down' | 'front' | 'side';  // Semantic axis: down (Y), front (Z), side (X)
-  position: number; // 0-100 percentage
-  bounds: {
-    min: { x: number; y: number; z: number };
-    max: { x: number; y: number; z: number };
-  };
-  viewProj: Float32Array;
-  flipped?: boolean;
-  min?: number;  // Optional override for min range
-  max?: number;  // Optional override for max range
-  /**
-   * If provided, the 2D overlay's polygon fills render as the 3D section
-   * cap with this screen-space hatch style. If omitted or `showFills` is
-   * false, the filled hatch is skipped.
-   */
-  capStyle?: Section2DOverlayCapStyle;
-  showFills?: boolean;
-  /**
-   * Whether to draw the polygon outline + hidden lines on the cap. Users
-   * can turn surfaces and outlines on/off independently. Defaults to true
-   * so existing call sites keep showing outlines.
-   */
-  showOutlines?: boolean;
-}
-
-export interface CutPolygon2D {
-  polygon: {
-    outer: Array<{ x: number; y: number }>;
-    holes: Array<Array<{ x: number; y: number }>>;
-  };
-  ifcType: string;
-  expressId: number;
-}
-
-export interface DrawingLine2D {
-  line: {
-    start: { x: number; y: number };
-    end: { x: number; y: number };
-  };
-  category: string;
-}
-
-// Fill colors by IFC type (architectural convention)
-const IFC_TYPE_FILL_COLORS: Record<string, [number, number, number, number]> = {
-  IfcWall: [0.69, 0.69, 0.69, 0.95],
-  IfcWallStandardCase: [0.69, 0.69, 0.69, 0.95],
-  IfcColumn: [0.56, 0.56, 0.56, 0.95],
-  IfcBeam: [0.56, 0.56, 0.56, 0.95],
-  IfcSlab: [0.78, 0.78, 0.78, 0.95],
-  IfcRoof: [0.82, 0.82, 0.82, 0.95],
-  IfcFooting: [0.50, 0.50, 0.50, 0.95],
-  IfcPile: [0.44, 0.44, 0.44, 0.95],
-  IfcWindow: [0.91, 0.96, 0.99, 0.7],
-  IfcDoor: [0.96, 0.90, 0.83, 0.95],
-  IfcStair: [0.85, 0.85, 0.85, 0.95],
-  IfcStairFlight: [0.85, 0.85, 0.85, 0.95],
-  IfcRailing: [0.75, 0.75, 0.75, 0.95],
-  IfcPipeSegment: [0.63, 0.82, 1.0, 0.95],
-  IfcDuctSegment: [0.75, 1.0, 0.75, 0.95],
-  IfcFurnishingElement: [1.0, 0.88, 0.75, 0.95],
-  IfcSpace: [0.94, 0.94, 0.94, 0.5],
-  default: [0.82, 0.82, 0.82, 0.95],
-};
-
-function getFillColor(ifcType: string): [number, number, number, number] {
-  return IFC_TYPE_FILL_COLORS[ifcType] || IFC_TYPE_FILL_COLORS.default;
-}
+export { capHighlightKey } from './section-2d-lift.js';
+export type { CapHighlight, CutPolygon2D, DrawingLine2D, SectionCustomPlane } from './section-2d-lift.js';
+export { LINE_OVERLAY_CHANNELS } from './section-2d-types.js';
+export type { LineOverlayChannel, LineOverlayOptions, Section2DOverlayCapStyle, Section2DOverlayOptions } from './section-2d-types.js';
 
 export class Section2DOverlayRenderer {
   private device: GPUDevice;
-  private fillPipeline: GPURenderPipeline | null = null;
-  private linePipeline: GPURenderPipeline | null = null;
-  private bindGroupLayout: GPUBindGroupLayout | null = null;
-  private uniformBuffer: GPUBuffer | null = null;
-  private bindGroup: GPUBindGroup | null = null;
+  /** Single-owned GPU pipelines, bind groups, and uniform buffers for the active init epoch. */
+  private gpu: Section2DOverlayGpuResources | null = null;
+  /** Lazy depth-always line pipeline created only when drawing the selected centreline. */
+  private centrelinePipeline: GPURenderPipeline | null = null;
+  /** One packed overlay clip block, reused every frame (#8767). */
+  private readonly overlayClipScratch = new Float32Array(CAP_CLIP_FLOATS);
   private format: GPUTextureFormat;
   private sampleCount: number;
-  private initialized = false;
 
-  // Cached geometry buffers
-  private fillVertexBuffer: GPUBuffer | null = null;
-  private fillIndexBuffer: GPUBuffer | null = null;
-  private fillIndexCount = 0;
-  private lineVertexBuffer: GPUBuffer | null = null;
-  private lineVertexCount = 0;
+  // Colour for the standalone 3D overlay lines (annotation / alignment / grid)
+  // and the section-cut outline, which share the line pipeline. Defaults to
+  // opaque black for backwards compatibility; a consumer can theme it (e.g. light
+  // lines on a dark canvas) via setOverlayLineColor().
+  private overlayLineColor: readonly [number, number, number, number] = [0, 0, 0, 1];
+
+  // The section-cut cap geometry, one per cutting plane (#7545). Unlike the
+  // world-space overlays below these ride their plane and the fill half is
+  // indexed, so they are not WorldLineBuffers.
+  private readonly caps = new SectionCapSet();
+
+  /**
+   * One world-space vertex buffer per {@link LineOverlayChannel}, each on its
+   * own uniform slot.
+   *
+   * Independent `WorldLineBuffer`s, not one: the draws are encoded into a single
+   * pass and `queue.writeBuffer` lands before the pass runs, so a shared buffer
+   * or a shared uniform slot would give every channel whatever the last write said.
+   * Keying them by channel unifies the LOOKUP, which is all that was ever
+   * duplicated; the buffers stay separate because their independence is what
+   * makes annotation (#653), alignment, grid (#967), DXF (#2043), terrain, and centreline visibility
+   * toggle independently.
+   */
+  private readonly lineOverlays: Record<LineOverlayChannel, WorldLineBuffer> = {
+    annotation: new WorldLineBuffer(SECTION_2D_UNIFORM_SLOT_INDEX.annotation),
+    alignment: new WorldLineBuffer(SECTION_2D_UNIFORM_SLOT_INDEX.alignment),
+    grid: new WorldLineBuffer(SECTION_2D_UNIFORM_SLOT_INDEX.grid),
+    dxf: new WorldLineBuffer(SECTION_2D_UNIFORM_SLOT_INDEX.dxf),
+    terrain: new WorldLineBuffer(SECTION_2D_UNIFORM_SLOT_INDEX.terrain),
+    centreline: new WorldLineBuffer(SECTION_2D_UNIFORM_SLOT_INDEX.centreline),
+  };
+
+  // Standalone 3D clash-overlap-box overlay (#1277): the wireframe AABB of a
+  // focused clash, drawn in its OWN distinct colour (not the shared overlay
+  // line colour) so the overlap region reads as a third colour next to the two
+  // glowing clash elements.
+  private clashBoxLines = new WorldLineBuffer(SECTION_2D_UNIFORM_SLOT_INDEX.clashBox);
+  private clashBoxLineColor: readonly [number, number, number, number] = [1, 0, 1, 1];
 
   constructor(device: GPUDevice, format: GPUTextureFormat, sampleCount: number = 4) {
     this.device = device;
@@ -115,607 +108,250 @@ export class Section2DOverlayRenderer {
     this.sampleCount = sampleCount;
   }
 
-  private init(): void {
-    if (this.initialized) return;
-
-    // Create bind group layout
-    this.bindGroupLayout = this.device.createBindGroupLayout({
-      entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: 'uniform' },
-        },
-      ],
-    });
-
-    const pipelineLayout = this.device.createPipelineLayout({
-      bindGroupLayouts: [this.bindGroupLayout],
-    });
-
-    // Shader for filled polygons. Applies the user-defined cap style
-    // (single fill colour + screen-space hatch) on top of the EXACT
-    // 2D section polygons produced by SectionCutter. Per-vertex colour
-    // is still supplied by the vertex buffer (unused here, kept for
-    // future multi-material support) but ignored — all fills render
-    // with the uniform cap style so the cut surface reads as a single
-    // architectural section rather than a rainbow of per-IFC-type tints.
-    const fillShader = this.device.createShaderModule({
-      code: `
-        struct Uniforms {
-          viewProj:       mat4x4<f32>,
-          planeOffset:    vec4<f32>,    // Small offset to render slightly in front of section plane
-          capFillColor:   vec4<f32>,
-          capStrokeColor: vec4<f32>,
-          // x=patternId, y=spacingPx, z=angleRad, w=widthPx
-          params:         vec4<f32>,
-          // x=secondaryAngleRad, y,z,w reserved
-          params2:        vec4<f32>,
-        }
-        @binding(0) @group(0) var<uniform> uniforms: Uniforms;
-
-        struct VertexInput {
-          @location(0) position: vec3<f32>,
-          @location(1) color:    vec4<f32>,
-        }
-
-        struct VertexOutput {
-          @builtin(position) position: vec4<f32>,
-          @location(0)       color:    vec4<f32>,
-        }
-
-        @vertex
-        fn vs_main(input: VertexInput) -> VertexOutput {
-          var output: VertexOutput;
-          let offsetPos = input.position + uniforms.planeOffset.xyz;
-          output.position = uniforms.viewProj * vec4<f32>(offsetPos, 1.0);
-          output.color = input.color;
-          return output;
-        }
-
-        // Screen-space hatch pattern helpers (ported from section-cap.wgsl).
-        fn lineMask(u: f32, s: f32, w: f32) -> f32 {
-          let f = fract(u / s) * s;
-          let d = min(f, s - f);
-          return 1.0 - smoothstep(w * 0.5, w * 0.5 + 1.0, d);
-        }
-        fn rotate(p: vec2<f32>, a: f32) -> vec2<f32> {
-          let c = cos(a);
-          let s = sin(a);
-          return vec2<f32>(c * p.x - s * p.y, s * p.x + c * p.y);
-        }
-        fn hatchIntensity(fragCoord: vec2<f32>, patternId: u32, spacing: f32, angle: f32, width: f32, angle2: f32) -> f32 {
-          let p = fragCoord;
-          if (patternId == 0u) { return 0.0; }          // solid
-          if (patternId == 1u) {                         // diagonal
-            let r = rotate(p, angle);
-            return lineMask(r.x, spacing, width);
-          }
-          if (patternId == 2u) {                         // cross-hatch
-            let r  = rotate(p, angle);
-            let r2 = rotate(p, angle2);
-            return max(lineMask(r.x, spacing, width), lineMask(r2.x, spacing, width));
-          }
-          if (patternId == 3u) { return lineMask(p.y, spacing, width); }    // horizontal
-          if (patternId == 4u) { return lineMask(p.x, spacing, width); }    // vertical
-          if (patternId == 5u) {
-            // Concrete (ISO 128-50): clean regular dot grid. The previous
-            // version layered dashes on top which looked noisy and broken.
-            // Dots sit at every grid intersection; radius scales with
-            // stroke width so the user's width slider works consistently.
-            let gx = p.x - round(p.x / spacing) * spacing;
-            let gy = p.y - round(p.y / spacing) * spacing;
-            let d = sqrt(gx * gx + gy * gy);
-            let radius = max(1.0, width * 1.2);
-            return 1.0 - smoothstep(radius, radius + 1.0, d);
-          }
-          if (patternId == 6u) {                         // brick
-            let bandH = spacing;
-            let band = floor(p.y / bandH);
-            let offset = select(0.0, bandH, (u32(band) & 1u) == 1u);
-            let horiz = lineMask(p.y, bandH, width);
-            let vertPos = p.x + offset * 0.5;
-            let vert = step(fract(vertPos / (bandH * 2.0)), 0.02);
-            return max(horiz, vert);
-          }
-          if (patternId == 7u) {                         // insulation
-            let y = spacing * 0.5 * sin(p.x * 6.2831853 / spacing) + p.y;
-            return lineMask(y, spacing, width);
-          }
-          return 0.0;
-        }
-
-        struct FragOut {
-          @location(0) color:    vec4<f32>,
-          @location(1) objectId: vec4<f32>,
-        }
-
-        @fragment
-        fn fs_main(input: VertexOutput) -> FragOut {
-          let patternId = u32(uniforms.params.x + 0.5);
-          let spacing   = max(2.0, uniforms.params.y);
-          let angle     = uniforms.params.z;
-          let width     = max(1.0, uniforms.params.w);
-          let angle2    = uniforms.params2.x;
-
-          let h = hatchIntensity(input.position.xy, patternId, spacing, angle, width, angle2);
-          let rgb = mix(uniforms.capFillColor.rgb, uniforms.capStrokeColor.rgb, h * uniforms.capStrokeColor.a);
-          let a   = max(uniforms.capFillColor.a, h * uniforms.capStrokeColor.a);
-
-          var out: FragOut;
-          out.color    = vec4<f32>(rgb, a);
-          out.objectId = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-          return out;
-        }
-      `,
-    });
-
-    // Shader for lines (uniform color)
-    const lineShader = this.device.createShaderModule({
-      code: `
-        struct Uniforms {
-          viewProj: mat4x4<f32>,
-          planeOffset: vec4<f32>,
-        }
-        @binding(0) @group(0) var<uniform> uniforms: Uniforms;
-
-        struct VertexInput {
-          @location(0) position: vec3<f32>,
-        }
-
-        struct VertexOutput {
-          @builtin(position) position: vec4<f32>,
-        }
-
-        @vertex
-        fn vs_main(input: VertexInput) -> VertexOutput {
-          var output: VertexOutput;
-          let offsetPos = input.position + uniforms.planeOffset.xyz;
-          output.position = uniforms.viewProj * vec4<f32>(offsetPos, 1.0);
-          return output;
-        }
-
-        struct FragOutLine {
-          @location(0) color:    vec4<f32>,
-          @location(1) objectId: vec4<f32>,
-        }
-
-        @fragment
-        fn fs_main(input: VertexOutput) -> FragOutLine {
-          var out: FragOutLine;
-          out.color    = vec4<f32>(0.0, 0.0, 0.0, 1.0);  // Black lines
-          out.objectId = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-          return out;
-        }
-      `,
-    });
-
-    // Pipeline for filled polygons
-    this.fillPipeline = this.device.createRenderPipeline({
-      layout: pipelineLayout,
-      vertex: {
-        module: fillShader,
-        entryPoint: 'vs_main',
-        buffers: [
-          {
-            arrayStride: 28, // 3 position + 4 color = 7 floats
-            attributes: [
-              { shaderLocation: 0, offset: 0, format: 'float32x3' as const },
-              { shaderLocation: 1, offset: 12, format: 'float32x4' as const },
-            ],
-          },
-        ],
-      },
-      fragment: {
-        module: fillShader,
-        entryPoint: 'fs_main',
-        // The main render pass has two colour attachments (main colour +
-        // picker objectId). Pipelines used inside that pass must declare
-        // matching targets — the objectId slot writes nothing so the pass's
-        // picking IDs underneath are preserved.
-        targets: [
-          {
-            format: this.format,
-            blend: {
-              color: {
-                srcFactor: 'src-alpha' as const,
-                dstFactor: 'one-minus-src-alpha' as const,
-                operation: 'add' as const,
-              },
-              alpha: {
-                srcFactor: 'one' as const,
-                dstFactor: 'one-minus-src-alpha' as const,
-                operation: 'add' as const,
-              },
-            },
-          },
-          { format: 'rgba8unorm' as const, writeMask: 0 },
-        ],
-      },
-      primitive: {
-        topology: 'triangle-list' as const,
-        cullMode: 'none' as const,
-      },
-      depthStencil: {
-        format: PIPELINE_CONSTANTS.DEPTH_FORMAT,
-        depthWriteEnabled: false,
-        // 'greater-equal' (reverse-Z): draw the cap fill when its depth is at
-        // least as close as whatever the main opaque pass already wrote. The
-        // cap polygons live exactly on the section plane, which coincides
-        // with below-plane top faces — 'greater-equal' lets them tie cleanly
-        // there. Where nearer model geometry (e.g. a wall in front of the
-        // cut, viewed at an angle) wrote a closer depth, the cap fails the
-        // test and is occluded — the user no longer sees cap hatch painted
-        // through model elements that ought to be in front of it.
-        depthCompare: 'greater-equal' as const,
-      },
-      multisample: {
-        count: this.sampleCount,
-      },
-    });
-
-    // Pipeline for lines
-    this.linePipeline = this.device.createRenderPipeline({
-      layout: pipelineLayout,
-      vertex: {
-        module: lineShader,
-        entryPoint: 'vs_main',
-        buffers: [
-          {
-            arrayStride: 12, // 3 position floats
-            attributes: [
-              { shaderLocation: 0, offset: 0, format: 'float32x3' as const },
-            ],
-          },
-        ],
-      },
-      fragment: {
-        module: lineShader,
-        entryPoint: 'fs_main',
-        targets: [
-          { format: this.format },
-          { format: 'rgba8unorm' as const, writeMask: 0 },
-        ],
-      },
-      primitive: {
-        topology: 'line-list' as const,
-        cullMode: 'none' as const,
-      },
-      depthStencil: {
-        format: PIPELINE_CONSTANTS.DEPTH_FORMAT,
-        depthWriteEnabled: false,
-        // Same z-respect logic as the fill pipeline above — outline lines
-        // are drawn on the cut plane, so closer model geometry should hide
-        // them when the camera looks through it.
-        depthCompare: 'greater-equal' as const,
-      },
-      multisample: {
-        count: this.sampleCount,
-      },
-    });
-
-    // Create uniform buffer.
-    //   viewProj       — mat4x4        64 B
-    //   planeOffset    — vec4          16 B
-    //   capFillColor   — vec4          16 B
-    //   capStrokeColor — vec4          16 B
-    //   params         — vec4          16 B   x=patternId, y=spacingPx, z=angleRad, w=widthPx
-    //   params2        — vec4          16 B   x=secondaryAngleRad
-    // Total: 144 B. The extended layout lets the fill fragment shader
-    // apply the user's cap style (screen-space hatch + colour) directly
-    // over the exact polygon silhouette the 2D section cutter produced.
-    this.uniformBuffer = this.device.createBuffer({
-      size: 144,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-
-    // Create bind group
-    this.bindGroup = this.device.createBindGroup({
-      layout: this.bindGroupLayout,
-      entries: [
-        { binding: 0, resource: { buffer: this.uniformBuffer } },
-      ],
-    });
-
-    this.initialized = true;
-  }
-
-  /**
-   * Transform 2D coordinates to 3D coordinates on the section plane
-   *
-   * The 2D projection in drawing-2d/math.ts uses:
-   * - Y axis (down): 2D (x, y) = 3D (x, z) - looking down at XZ plane
-   * - Z axis (front): 2D (x, y) = 3D (x, y) - looking along Z at XY plane
-   * - X axis (side): 2D (x, y) = 3D (z, y) - looking along X at ZY plane
-   *
-   * When flipped: x is negated in the 2D projection
-   */
-  private transform2Dto3D(
-    x2d: number,
-    y2d: number,
-    axis: 'down' | 'front' | 'side',
-    planePosition: number,
-    flipped: boolean = false
-  ): [number, number, number] {
-    // Handle flipped - the 2D x coordinate was negated during projection
-    const x = flipped ? -x2d : x2d;
-
-    switch (axis) {
-      case 'down': // Y axis - horizontal cut (floor plan)
-        // 2D.x = 3D.x, 2D.y = 3D.z -> 3D (x, planeY, y)
-        return [x, planePosition, y2d];
-      case 'front': // Z axis - vertical cut (section view)
-        // 2D.x = 3D.x, 2D.y = 3D.y -> 3D (x, y, planeZ)
-        return [x, y2d, planePosition];
-      case 'side': // X axis - vertical cut (side elevation)
-        // 2D.x = 3D.z, 2D.y = 3D.y -> 3D (planeX, y, x)
-        return [planePosition, y2d, x];
+  private init(): Section2DOverlayGpuResources {
+    if (!this.gpu) {
+      this.gpu = createSection2DOverlayGpuResources(this.device, this.format, this.sampleCount);
     }
+    return this.gpu;
   }
 
   /**
-   * Upload 2D drawing data to GPU buffers
+   * Upload 2D drawing data to GPU buffers.
+   *
+   * For cardinal-axis section planes, pass `axis` + `planePosition` (+
+   * `flipped`) and 2D points are lifted to 3D via the cardinal-axis
+   * coordinate swap. For arbitrary face-picked planes (issue #243),
+   * pass `customPlane = { origin, tangent, bitangent }` instead — the
+   * 2D points are then lifted via `origin + tangent·x + bitangent·y`,
+   * matching the basis the upstream `SectionCutter` used to project
+   * the cut polygons in the first place. Without that the cap silhouette
+   * would land off the actual cutting plane (the bug PR #581 hid by
+   * suppressing the cap entirely for non-cardinal planes).
    */
   uploadDrawing(
     polygons: CutPolygon2D[],
     lines: DrawingLine2D[],
-    axis: 'down' | 'front' | 'side',
+    axis: SectionAxis,
     planePosition: number,
-    flipped: boolean = false
+    flipped: boolean = false,
+    customPlane?: SectionCustomPlane,
   ): void {
     this.init();
+    this.caps.upload(this.device, null, polygons, lines, axis, planePosition, flipped, customPlane);
+  }
 
-    // Clean up old buffers and reset counts
-    if (this.fillVertexBuffer) {
-      this.fillVertexBuffer.destroy();
-      this.fillVertexBuffer = null;
-    }
-    if (this.fillIndexBuffer) {
-      this.fillIndexBuffer.destroy();
-      this.fillIndexBuffer = null;
-    }
-    if (this.lineVertexBuffer) {
-      this.lineVertexBuffer.destroy();
-      this.lineVertexBuffer = null;
-    }
-    this.fillIndexCount = 0;
-    this.lineVertexCount = 0;
+  /**
+   * Upload the cap of a cutting plane beyond the first (#7545), under `key` (the
+   * plane's id). Same arguments as {@link uploadDrawing}; each key holds its own
+   * cap, so planes never overwrite one another.
+   */
+  uploadExtraDrawing(
+    key: string,
+    polygons: CutPolygon2D[],
+    lines: DrawingLine2D[],
+    axis: SectionAxis,
+    planePosition: number,
+    flipped: boolean = false,
+    customPlane?: SectionCustomPlane,
+  ): void {
+    this.init();
+    this.caps.upload(this.device, key, polygons, lines, axis, planePosition, flipped, customPlane);
+  }
 
-    // Build fill geometry (triangulated polygons)
-    const fillVertices: number[] = [];
-    const fillIndices: number[] = [];
-    let vertexOffset = 0;
+  /** Release the caps of every extra plane not in `keep` (a plane removed or turned off). */
+  clearExtraGeometry(keep: ReadonlySet<string> = new Set()): void {
+    this.caps.clearExtrasExcept(keep);
+  }
 
-    for (const polygon of polygons) {
-      const color = getFillColor(polygon.ifcType);
-      const outer = polygon.polygon.outer;
-
-      if (outer.length < 3) continue;
-
-      // KNOWN LIMITATION: Simple fan triangulation for convex polygons only.
-      // This produces correct results for most architectural elements (walls, slabs, etc.)
-      // but may render incorrectly for:
-      // - Concave polygons (e.g., L-shaped openings)
-      // - Polygons with holes (e.g., windows in walls)
-      // For production use with complex geometry, consider implementing ear clipping
-      // (e.g., using earcut library) or constrained Delaunay triangulation.
-      // Note: The 2D canvas/SVG rendering in Section2DPanel handles holes correctly.
-      const baseVertex = vertexOffset;
-
-      for (const point of outer) {
-        const [x3d, y3d, z3d] = this.transform2Dto3D(point.x, point.y, axis, planePosition, flipped);
-        fillVertices.push(x3d, y3d, z3d, color[0], color[1], color[2], color[3]);
-        vertexOffset++;
-      }
-
-      // Fan triangulation from first vertex
-      for (let i = 1; i < outer.length - 1; i++) {
-        fillIndices.push(baseVertex, baseVertex + i, baseVertex + i + 1);
-      }
-    }
-
-    // Create fill buffers
-    if (fillVertices.length > 0) {
-      const fillVertexData = new Float32Array(fillVertices);
-      this.fillVertexBuffer = this.device.createBuffer({
-        size: fillVertexData.byteLength,
-        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-      });
-      this.device.queue.writeBuffer(this.fillVertexBuffer, 0, fillVertexData);
-
-      const fillIndexData = new Uint32Array(fillIndices);
-      this.fillIndexBuffer = this.device.createBuffer({
-        size: fillIndexData.byteLength,
-        usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
-      });
-      this.device.queue.writeBuffer(this.fillIndexBuffer, 0, fillIndexData);
-      this.fillIndexCount = fillIndices.length;
-    }
-
-    // Build line geometry
-    const lineVertices: number[] = [];
-
-    // Polygon outlines
-    for (const polygon of polygons) {
-      const outer = polygon.polygon.outer;
-      for (let i = 0; i < outer.length; i++) {
-        const p1 = outer[i];
-        const p2 = outer[(i + 1) % outer.length];
-        const [x1, y1, z1] = this.transform2Dto3D(p1.x, p1.y, axis, planePosition, flipped);
-        const [x2, y2, z2] = this.transform2Dto3D(p2.x, p2.y, axis, planePosition, flipped);
-        lineVertices.push(x1, y1, z1, x2, y2, z2);
-      }
-
-      // Hole outlines
-      for (const hole of polygon.polygon.holes) {
-        for (let i = 0; i < hole.length; i++) {
-          const p1 = hole[i];
-          const p2 = hole[(i + 1) % hole.length];
-          const [x1, y1, z1] = this.transform2Dto3D(p1.x, p1.y, axis, planePosition, flipped);
-          const [x2, y2, z2] = this.transform2Dto3D(p2.x, p2.y, axis, planePosition, flipped);
-          lineVertices.push(x1, y1, z1, x2, y2, z2);
-        }
-      }
-    }
-
-    // Additional drawing lines (hatching, etc.)
-    for (const line of lines) {
-      const [x1, y1, z1] = this.transform2Dto3D(line.line.start.x, line.line.start.y, axis, planePosition, flipped);
-      const [x2, y2, z2] = this.transform2Dto3D(line.line.end.x, line.line.end.y, axis, planePosition, flipped);
-      lineVertices.push(x1, y1, z1, x2, y2, z2);
-    }
-
-    // Create line buffer
-    if (lineVertices.length > 0) {
-      const lineVertexData = new Float32Array(lineVertices);
-      this.lineVertexBuffer = this.device.createBuffer({
-        size: lineVertexData.byteLength,
-        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-      });
-      this.device.queue.writeBuffer(this.lineVertexBuffer, 0, lineVertexData);
-      this.lineVertexCount = lineVertices.length / 3;  // Each vertex is 3 floats
-    }
+  /** The keys of the extra caps held now. */
+  extraGeometryKeys(): string[] {
+    return this.caps.extraKeys();
   }
 
   /**
    * Clear uploaded geometry
    */
   clearGeometry(): void {
-    if (this.fillVertexBuffer) {
-      this.fillVertexBuffer.destroy();
-      this.fillVertexBuffer = null;
-    }
-    if (this.fillIndexBuffer) {
-      this.fillIndexBuffer.destroy();
-      this.fillIndexBuffer = null;
-    }
-    if (this.lineVertexBuffer) {
-      this.lineVertexBuffer.destroy();
-      this.lineVertexBuffer = null;
-    }
-    this.fillIndexCount = 0;
-    this.lineVertexCount = 0;
+    this.caps.clear(null);
   }
 
   /**
-   * Check if there is geometry to draw
+   * Set the colour of the overlay lines (annotation / alignment / grid) and the
+   * section-cut outline, which share the line pipeline. RGBA components are in
+   * 0..1. Defaults to opaque black; set e.g. a light colour to keep the lines
+   * legible on a dark canvas. Takes effect on the next draw.
+   */
+  setOverlayLineColor(color: readonly [number, number, number, number]): void {
+    this.overlayLineColor = color;
+  }
+
+  /**
+   * Set one standalone world-space line overlay, or clear it with `null`.
+   *
+   * `vertices` is a flat line-list, `[x1,y1,z1, x2,y2,z2, …]`, already in world
+   * space: unlike the section-cut outline these do not ride the section plane,
+   * so they draw regardless of `sectionPlane.enabled`. A short array clears too.
+   *
+   * Every channel gets its own buffer and its own uniform slot, so setting one
+   * leaves every other channel exactly as it was — that independence is the
+   * whole point of having channels rather than one merged buffer.
+   */
+  setLineOverlay(channel: LineOverlayChannel, vertices: LineVertices | null): void {
+    if (vertices === null) {
+      // Deliberately no `init()`: clearing destroys a buffer that only an
+      // upload could have created, so a clear before first use must not be
+      // what brings the pipeline into existence.
+      this.lineOverlays[channel].clear();
+      return;
+    }
+    this.init();
+    this.lineOverlays[channel].upload(this.device, vertices);
+  }
+
+  /** Whether `channel` currently holds at least one whole segment. */
+  hasLineOverlay(channel: LineOverlayChannel): boolean {
+    return this.lineOverlays[channel].has();
+  }
+
+  /**
+   * Draw one channel with its line depth mode and the shared overlay
+   * colour, binding that channel's own uniform slot. No-ops when the channel is
+   * empty or the pipeline could not be built.
+   *
+   * `clippedBy` (#8767) is the frame's model clip as planes (`clipStatePlanes`): when it holds any,
+   * the channel draws through the clipped line shader and loses what the model loses. Empty or
+   * absent draws the unclipped shader, as every channel did before.
+   */
+  drawLineOverlay(
+    pass: GPURenderPassEncoder,
+    viewProj: Float32Array,
+    channel: LineOverlayChannel, rteViewProj?: Float32Array, camera?: readonly [number, number, number],
+    clippedBy: readonly ExtraClipPlane[] = [],
+  ): void {
+    const gpu = this.init();
+    if (channel === 'centreline' && this.lineOverlays.centreline.has() && !this.centrelinePipeline) {
+      // A directrix lies inside its opaque swept disk. Draw it through the
+      // solid, without changing the occlusion policy of any other channel.
+      this.centrelinePipeline = createCentrelineOverlayPipeline(this.device, gpu.linePipelineDescriptor);
+    }
+    if (!this.lineOverlays[channel].has()) return;
+    const clipped = clippedBy.length > 0 && channel !== 'centreline';
+    const resources = clipped
+      ? buildClippedLineDrawResources(this.device, gpu, this.overlayClipScratch, clippedBy, camera)
+      : buildLineDrawResources(this.device, gpu, channel === 'centreline' ? this.centrelinePipeline : gpu.linePipeline);
+    if (!resources) return;
+    this.lineOverlays[channel].draw(pass, resources, viewProj, this.overlayLineColor, rteViewProj, camera);
+  }
+
+  /** Colour for the clash-overlap box (its own, not the shared overlay colour). */
+  setClashBoxLineColor(color: readonly [number, number, number, number]): void {
+    this.clashBoxLineColor = color;
+  }
+
+  /**
+   * Upload the clash-overlap-box wireframe as a flat `[x,y,z, …]` line-list in
+   * world space (12 AABB edges = 24 vertices). Separate buffer + colour from the
+   * other overlays. Pass an empty array to clear. (#1277)
+   */
+  uploadClashBoxLines3D(vertices: LineVertices): void {
+    this.init();
+    this.clashBoxLines.upload(this.device, vertices);
+  }
+
+  clearClashBoxLines3D(): void {
+    this.clashBoxLines.clear();
+  }
+
+  hasClashBoxLines3D(): boolean {
+    return this.clashBoxLines.has();
+  }
+
+  /** Draw the clash-overlap box in its own colour. Same line pipeline. (#1277) */
+  drawClashBoxLines3D(
+    pass: GPURenderPassEncoder,
+    viewProj: Float32Array,
+    rteViewProj?: Float32Array,
+    camera?: readonly [number, number, number],
+  ): void {
+    const gpu = this.init();
+    const resources = buildLineDrawResources(this.device, gpu, gpu.linePipeline);
+    if (!resources) return;
+    this.clashBoxLines.draw(pass, resources, viewProj, this.clashBoxLineColor, rteViewProj, camera);
+  }
+
+  /**
+   * Whether primary cap source is cached, even when exclusions currently hide it.
+   * Keep scheduling draws so a change to the exclusions can restore the cap.
    */
   hasGeometry(): boolean {
-    return this.fillIndexCount > 0 || this.lineVertexCount > 0;
+    return this.caps.has();
   }
 
   /**
-   * Draw the 2D overlay on the section plane
+   * Paint the given elements' cap polygons in their colour on every cutting
+   * plane's cap (the selection / hover highlight); `null` restores the caps. A
+   * no-op when it matches what is already drawn, so the render loop can call it
+   * every frame.
+   */
+  setCapHighlight(highlight: CapHighlight | null): void {
+    this.caps.setHighlight(this.device, highlight);
+  }
+
+  /** Whether an extra plane has cached cap source, including currently excluded caps (#7545). */
+  hasExtraGeometry(): boolean {
+    return this.caps.hasExtras();
+  }
+
+  /**
+   * Draw the primary plane's cap and outline on the section plane.
+   * `clippedBy` is every OTHER cutting plane (#7545): the cap's fragments those
+   * planes remove are discarded, so a cap never draws where its model is cut away.
    */
   draw(
     pass: GPURenderPassEncoder,
-    options: Section2DOverlayOptions
+    options: Section2DOverlayOptions,
+    clippedBy: readonly ExtraClipPlane[] = [],
   ): void {
-    this.init();
+    const gpu = this.init();
+    const resources = buildCapDrawResources(this.device, gpu, this.overlayLineColor);
+    if (!resources || !this.caps.has()) return;
+    this.caps.draw(pass, resources, options, clippedBy);
+  }
 
-    if (!this.fillPipeline || !this.linePipeline || !this.uniformBuffer || !this.bindGroup) {
-      return;
-    }
-
-    if (!this.hasGeometry()) {
-      return;
-    }
-
-    const { axis, viewProj } = options;
-
-    // No offset — cap renders exactly on the section plane. The previous
-    // 0.3m bias was there to keep the outline lines clear of below-plane
-    // geometry, but it made the cap visually drift off the slider plane
-    // (users could see a 0.3m gap between the plane preview and the cap).
-    // The fill pipeline uses depthCompare 'always' so z-fighting with
-    // coincident below-plane top faces is not an issue; the stencil gate
-    // keeps the fill restricted to the actual cap polygons.
-    const offset: [number, number, number] = [0, 0, 0];
-
-    // Update uniforms. Layout mirrors the WGSL struct above:
-    //   0..15  viewProj
-    //   16..19 planeOffset
-    //   20..23 capFillColor
-    //   24..27 capStrokeColor
-    //   28..31 params  (patternId, spacingPx, angleRad, widthPx)
-    //   32..35 params2 (secondaryAngleRad, _, _, _)
-    const uniforms = new Float32Array(36);
-    uniforms.set(viewProj, 0);
-    uniforms[16] = offset[0];
-    uniforms[17] = offset[1];
-    uniforms[18] = offset[2];
-    uniforms[19] = 0;
-    const cs = options.capStyle;
-    if (cs) {
-      uniforms[20] = cs.fillColor[0];
-      uniforms[21] = cs.fillColor[1];
-      uniforms[22] = cs.fillColor[2];
-      uniforms[23] = cs.fillColor[3];
-      uniforms[24] = cs.strokeColor[0];
-      uniforms[25] = cs.strokeColor[1];
-      uniforms[26] = cs.strokeColor[2];
-      uniforms[27] = cs.strokeColor[3];
-      uniforms[28] = cs.patternId;
-      uniforms[29] = cs.spacingPx;
-      uniforms[30] = cs.angleRad;
-      uniforms[31] = cs.widthPx;
-      uniforms[32] = cs.secondaryAngleRad;
-    } else {
-      // Sensible defaults when caller omits style (e.g. legacy lines-only
-      // use): solid fill using a warm-paper colour, no hatch.
-      uniforms[20] = 0.92; uniforms[21] = 0.88; uniforms[22] = 0.78; uniforms[23] = 1;
-      uniforms[24] = 0.10; uniforms[25] = 0.10; uniforms[26] = 0.10; uniforms[27] = 1;
-      uniforms[28] = 0; // solid pattern
-      uniforms[29] = 8;
-      uniforms[30] = Math.PI / 4;
-      uniforms[31] = 1;
-      uniforms[32] = -Math.PI / 4;
-    }
-    this.device.queue.writeBuffer(this.uniformBuffer, 0, uniforms);
-
-    // Filled polygons = the 3D section cap. Render them ONLY when the
-    // caller opts in (`showFills: true` + a capStyle). This replaces the
-    // old stencil-parity cap, which leaked hatch into empty sky on non-
-    // manifold IFC geometry. The polygons here come from exact triangle-
-    // plane intersection in `SectionCutter`, so the silhouette is
-    // mathematically correct.
-    if (
-      options.showFills === true &&
-      options.capStyle &&
-      this.fillVertexBuffer &&
-      this.fillIndexBuffer &&
-      this.fillIndexCount > 0
-    ) {
-      pass.setPipeline(this.fillPipeline);
-      pass.setBindGroup(0, this.bindGroup);
-      pass.setVertexBuffer(0, this.fillVertexBuffer);
-      pass.setIndexBuffer(this.fillIndexBuffer, 'uint32');
-      pass.drawIndexed(this.fillIndexCount);
-    }
-
-    // Outline lines on top of the fill. Gated by `showOutlines` so the
-    // user can toggle surfaces and outlines independently from the UI.
-    // Defaults to true when the caller omits the flag.
-    if (
-      options.showOutlines !== false &&
-      this.lineVertexBuffer &&
-      this.lineVertexCount > 0
-    ) {
-      pass.setPipeline(this.linePipeline);
-      pass.setBindGroup(0, this.bindGroup);
-      pass.setVertexBuffer(0, this.lineVertexBuffer);
-      pass.draw(this.lineVertexCount);
-    }
+  /** Draw the caps of the cutting planes beyond the first, each clipped by its own `clippedBy`. */
+  drawExtras(
+    pass: GPURenderPassEncoder,
+    options: Section2DOverlayOptions,
+    caps: readonly ExtraCapDraw[],
+  ): void {
+    const gpu = this.init();
+    const resources = buildCapDrawResources(this.device, gpu, this.overlayLineColor);
+    if (!resources || !this.caps.hasExtras()) return;
+    this.caps.drawExtras(pass, resources, options, caps);
   }
 
   /**
-   * Dispose of GPU resources
+   * Dispose of GPU resources.
+   *
+   * Every family's buffer must be released here. The clash box (#1277) was the
+   * sixth line family added and was missing from this list, leaking its vertex
+   * buffer on every teardown — `section-2d-overlay-lifecycle.test.ts` now counts
+   * destroys against uploads so another family cannot repeat it. The named
+   * `LINE_OVERLAY_CHANNELS` are released by iterating the channel list, so a
+   * sixth channel is covered here the moment it joins that list; the clash box
+   * is named separately because it is not a channel.
    */
   dispose(): void {
-    this.clearGeometry();
-    if (this.uniformBuffer) {
-      this.uniformBuffer.destroy();
-      this.uniformBuffer = null;
+    this.caps.dispose();
+    for (const channel of LINE_OVERLAY_CHANNELS) this.lineOverlays[channel].clear();
+    this.clearClashBoxLines3D();
+    if (this.gpu) {
+      // Pipeline and bind-group objects belong to this initialization epoch.
+      // A later upload on the same instance must rebuild all of them together.
+      this.gpu.uniformBuffer?.destroy();
+      this.gpu.clipBuffer?.destroy();
+      this.gpu = null;
     }
+    this.centrelinePipeline = null;
   }
 }

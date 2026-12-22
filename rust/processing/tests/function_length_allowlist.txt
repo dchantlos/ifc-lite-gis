@@ -1,0 +1,16 @@
+# Function-length ratchet allowlist (see function_length_ratchet.rs).
+# Non-generated, non-test Rust functions currently at or over the 150-line limit
+# (`fn` line through closing brace, inclusive). Each row is '<budget> <path> <key>';
+# the budget is the length when recorded. The ratchet fails if one of these grows
+# PAST its budget, or if a NEW function reaches 150 lines without a row.
+# The rule: split or shrink. When a function drops below 150, delete its row; when it
+# shrinks but stays over, lower the budget (the ratchet prints a 'note (ratchet down)'
+# line for each). Only ADD a row with a written justification in the PR.
+# Keys: 'fn', 'Type::fn', 'Type@Trait::fn', 'outer::inner'; a repeated key gets #2, #3.
+# Seeded by G4 (#7697). Re-seed aid: see the module docs of function_length_ratchet.rs.
+
+   161 rust/geometry/src/router/voids/prism_cut/caps.rs build_face_cap
+   233 rust/geometry/src/router/voids/prism_cut/cut.rs cut_prism
+   185 rust/geometry/src/router/voids/prism_cut/detect.rs detect_prism
+   225 rust/geometry/src/router/voids/prism_cut/driver.rs Execution::try_prism_cut
+   159 rust/geometry/src/space_dcel/arrangement.rs Arrangement::resolve

@@ -1,0 +1,147 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+use super::*;
+
+impl TinHandler<'_> {
+    fn parse_coordinate_values(
+        &mut self,
+        text: &str,
+        coordinate_dimension: u8,
+        min_points: usize,
+        shape_error: &'static str,
+        parse_error: &'static str,
+    ) -> Result<Vec<f64>> {
+        let dim = usize::from(coordinate_dimension);
+        let coordinate_count = text.split_ascii_whitespace().count();
+        if coordinate_count < dim * min_points || !coordinate_count.is_multiple_of(dim) {
+            return Err(error(Code::InvalidSemantic, shape_error));
+        }
+        let point_count = coordinate_count / dim;
+        self.reserve_points(point_count)?;
+        let values: Vec<f64> = text
+            .split_ascii_whitespace()
+            .map(|part| part.parse::<f64>().ok())
+            .collect::<Option<_>>()
+            .ok_or_else(|| error(Code::InvalidSemantic, parse_error))?;
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(error(Code::InvalidSemantic, shape_error));
+        }
+        Ok(values)
+    }
+
+    pub(super) fn finish_capture(&mut self) -> Result<()> {
+        let capture = self.capture.take().expect("capture checked");
+        match capture {
+            Capture::ProfilePoint { text, curve, .. } => self.finish_profile_point(&text, curve)?,
+            Capture::PairList { text, target, .. } => self.finish_pair_list(&text, target)?,
+            Capture::CrossSectionPoint { text, point, .. } => {
+                self.finish_cross_section_point(&text, point)?
+            }
+            Capture::Point { id, text, .. } => {
+                self.reserve_points(1)?;
+                let values = triple(&text, "point")?;
+                let surface = self
+                    .surface
+                    .as_mut()
+                    .ok_or_else(|| error(Code::InvalidSemantic, "geometry outside Surface"))?;
+                if !surface.ids.insert(id.clone()) {
+                    return Err(error(Code::InvalidSemantic, "duplicate point id"));
+                }
+                surface.points.push(LandXmlPoint {
+                    source_id: LandXmlSourceId(String::new()),
+                    id,
+                    northing: values[0],
+                    easting: values[1],
+                    elevation: values[2],
+                });
+            }
+            Capture::Face { text, hidden, .. } => {
+                self.faces_seen.reserve(1)?;
+                self.reserve_references(3)?;
+                let references = references(&text)?;
+                let surface = self
+                    .surface
+                    .as_mut()
+                    .ok_or_else(|| error(Code::InvalidSemantic, "geometry outside Surface"))?;
+                surface.faces.push(references);
+                surface.face_visibility.push(!hidden);
+                if hidden {
+                    surface.hidden_face_count += 1;
+                }
+            }
+            Capture::SourcePoints {
+                text,
+                source_path,
+                coordinate_dimension,
+                ..
+            } => {
+                let values = self.parse_coordinate_values(
+                    &text,
+                    coordinate_dimension,
+                    0,
+                    "source data has an invalid coordinate list",
+                    "source data contains non-numeric coordinate",
+                )?;
+                let surface = self
+                    .surface
+                    .as_mut()
+                    .ok_or_else(|| error(Code::InvalidSemantic, "geometry outside Surface"))?;
+                for coordinates in values.chunks_exact(usize::from(coordinate_dimension)) {
+                    let ordinal = surface.source_data_points.len() + 1;
+                    surface.source_data_points.push(crate::LandXmlSourcePoint {
+                        source_id: LandXmlSourceId(String::new()),
+                        ordinal,
+                        source_path: source_path.clone(),
+                        coordinate_dimension,
+                        coordinates: coordinates.to_vec(),
+                    });
+                }
+            }
+            Capture::Polyline {
+                text,
+                category,
+                name,
+                kind,
+                properties,
+                source_path,
+                coordinate_dimension,
+                ..
+            } => {
+                let values = self.parse_coordinate_values(
+                    &text,
+                    coordinate_dimension,
+                    2,
+                    "terrain overlay must contain two or more finite coordinates",
+                    "terrain overlay contains non-numeric coordinate",
+                )?;
+                let points = values
+                    .chunks_exact(usize::from(coordinate_dimension))
+                    .map(|value| value.to_vec())
+                    .collect();
+                let surface = self
+                    .surface
+                    .as_mut()
+                    .ok_or_else(|| error(Code::InvalidSemantic, "geometry outside Surface"))?;
+                let target = match category {
+                    PolylineCategory::Boundary => &mut surface.boundaries,
+                    PolylineCategory::Breakline => &mut surface.breaklines,
+                    PolylineCategory::Contour => &mut surface.contours,
+                };
+                target.push(LandXmlPolyline {
+                    source_id: LandXmlSourceId(String::new()),
+                    ordinal: 0,
+                    name,
+                    kind,
+                    source_path,
+                    properties,
+                    coordinate_dimension,
+                    points,
+                    point_source_ids: Vec::new(),
+                });
+            }
+        }
+        Ok(())
+    }
+}

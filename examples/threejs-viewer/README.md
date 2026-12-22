@@ -29,11 +29,17 @@ npm install
 npm run dev
 ```
 
-> **Note:** `@ifc-lite/data` is listed as an explicit dependency here as a workaround —
-> `@ifc-lite/geometry@1.11.0` uses it internally but omitted it from its own `dependencies`.
-> It will be declared transitively in the next patch release and can be removed then.
+Open `http://localhost:5173`, then pick an IFC file with the file input or
+drag-and-drop one anywhere on the page. Click any element to see its IFC data
+in the side panel.
 
-Open `http://localhost:5173` and drop an IFC file. Click any element to see its IFC data in the side panel.
+`npm run build` typechecks and writes a production bundle to `dist/`
+(`npm run preview` serves it); `npm run typecheck` runs `tsc` alone.
+
+This folder is self-contained: it depends on the **published** `@ifc-lite/*`
+packages (not `workspace:*`), so you can copy it out of the monorepo and
+install it on its own. Inside the monorepo it installs those same published
+versions rather than the local sources.
 
 ## Key files
 
@@ -42,6 +48,9 @@ Open `http://localhost:5173` and drop an IFC file. Click any element to see its 
 | `src/main.ts` | Three.js scene setup, streaming loader, picking, panel wiring |
 | `src/ifc-to-threejs.ts` | MeshData → Three.js conversion + triangle-map for picking |
 | `src/ifc-data.ts` | `@ifc-lite/parser` wrapper — data store + entity attribute/pset queries |
+| `compare.html`, `src/compare.ts` | Second page (`/compare.html`): loads two versions of a model and colours added, changed and deleted elements |
+| `src/data-fingerprint.ts` | Local copy of the `@ifc-lite/diff` data fingerprint used by the compare page |
+| `src/federation-registry.ts` | Local copy of `@ifc-lite/renderer`'s multi-model ID offsets used by the compare page |
 
 ## Integration patterns
 

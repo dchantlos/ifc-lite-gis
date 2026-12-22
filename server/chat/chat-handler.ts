@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+import { outputTokenLimit, PROXY_OUTPUT_TOKEN_CEILING } from '../../shared/ai/output-budget.js';
+
 export interface ChatConfig {
   apiBase: string;
   apiKey: string;
@@ -37,6 +39,8 @@ export interface ChatHandlerDeps {
   fetchImpl: typeof fetch;
   usageStore: ChatUsageStore;
   now: () => number;
+  usageStoreTimeoutMs?: number;
+  providerFetchTimeoutMs?: number;
 }
 
 export type HeaderBag = Headers | Record<string, string | string[] | undefined> | undefined;
@@ -49,7 +53,7 @@ export type HandlerRequest = Request | {
   body?: unknown;
 };
 
-const USAGE_STORE_TIMEOUT_MS = 8_000;
+const USAGE_STORE_TIMEOUT_MS = 15_000;
 const PROVIDER_FETCH_TIMEOUT_MS = 20_000;
 
 class ChatHandlerTimeoutError extends Error {
@@ -289,16 +293,24 @@ async function readJsonBody<T>(req: HandlerRequest): Promise<T> {
 }
 
 export async function getAnonymousUserId(req: HandlerRequest): Promise<string> {
-  const forwarded = getHeader(req.headers, 'x-forwarded-for')
-    ?? getHeader(req.headers, 'x-real-ip')
-    ?? getHeader(req.headers, 'cf-connecting-ip');
-  const ip = forwarded?.split(',')[0]?.trim();
+  // Do not trust the leftmost X-Forwarded-For entry: on a proxied deployment
+  // (Vercel/Cloudflare) the platform appends the real client IP to the right of
+  // any client-supplied value, so the leftmost hop is attacker-controlled and
+  // lets an attacker mint a fresh quota bucket per request. Prefer the
+  // platform-set true peer IP headers; for XFF, take the rightmost hop the
+  // platform appended.
+  const xff = getHeader(req.headers, 'x-forwarded-for');
+  const ip = getHeader(req.headers, 'x-real-ip')?.trim()
+    || getHeader(req.headers, 'cf-connecting-ip')?.trim()
+    || (xff ? xff.split(',').map((p) => p.trim()).filter(Boolean).pop() : undefined);
   if (!ip) return 'anonymous';
   const fingerprint = await hashValue(ip);
   return `anon:${fingerprint.slice(0, 24)}`;
 }
 
 export function createChatHandler(config: ChatConfig, deps: ChatHandlerDeps) {
+  const usageStoreTimeoutMs = deps.usageStoreTimeoutMs ?? USAGE_STORE_TIMEOUT_MS;
+  const providerFetchTimeoutMs = deps.providerFetchTimeoutMs ?? PROVIDER_FETCH_TIMEOUT_MS;
   return async function handler(req: HandlerRequest): Promise<Response> {
     const supportEmail = 'louis@ltplus.com';
     const url = getRequestUrl(req, config);
@@ -329,7 +341,7 @@ export function createChatHandler(config: ChatConfig, deps: ChatHandlerDeps) {
       try {
         const snapshot = await withTimeout(
           deps.usageStore.getUsageSnapshot(userId, 'free'),
-          USAGE_STORE_TIMEOUT_MS,
+          usageStoreTimeoutMs,
           'Usage store timed out while loading usage.',
         );
         return corsResponse(
@@ -359,6 +371,7 @@ export function createChatHandler(config: ChatConfig, deps: ChatHandlerDeps) {
       messages: Array<{ role: string; content: string | Array<{ type: string; text?: string; image_url?: { url: string } }> }>;
       model: string;
       system?: string;
+      maxOutputTokens?: unknown;
     };
     try {
       body = await readJsonBody<typeof body>(req);
@@ -368,6 +381,31 @@ export function createChatHandler(config: ChatConfig, deps: ChatHandlerDeps) {
 
     if (!body?.messages || !body?.model) {
       return corsResponse(config, 400, requestOrigin, url, { error: 'Missing messages or model' }, undefined, isDev);
+    }
+
+    let maxOutputTokens: number;
+    try {
+      maxOutputTokens = outputTokenLimit(body.maxOutputTokens, PROXY_OUTPUT_TOKEN_CEILING);
+    } catch (error) {
+      return corsResponse(config, 400, requestOrigin, url, {
+        error: error instanceof Error ? error.message : String(error), code: 'invalid_output_budget',
+      }, undefined, isDev);
+    }
+
+    // Bound the attacker-controlled prompt before consuming quota or contacting
+    // the provider on the server's secret key. Caps message count and total
+    // serialized prompt size (including body.system) well below the platform
+    // body limit to limit input-token cost amplification.
+    const MAX_MESSAGES = 100;
+    const MAX_PROMPT_BYTES = 256 * 1024;
+    if (!Array.isArray(body.messages) || body.messages.length === 0 || body.messages.length > MAX_MESSAGES) {
+      return corsResponse(config, 400, requestOrigin, url, { error: 'Invalid or too many messages', code: 'invalid_messages' }, undefined, isDev);
+    }
+    const promptBytes = new TextEncoder().encode(
+      (body.system ?? '') + JSON.stringify(body.messages),
+    ).length;
+    if (promptBytes > MAX_PROMPT_BYTES) {
+      return corsResponse(config, 413, requestOrigin, url, { error: 'Prompt too large', code: 'prompt_too_large' }, undefined, isDev);
     }
 
     if (!isFreeModel(config, body.model)) {
@@ -383,13 +421,13 @@ export function createChatHandler(config: ChatConfig, deps: ChatHandlerDeps) {
     try {
       usageSnapshot = await withTimeout(
         deps.usageStore.getUsageSnapshot(userId, 'free'),
-        USAGE_STORE_TIMEOUT_MS,
+        usageStoreTimeoutMs,
         'Usage store timed out while loading usage.',
       );
 
       const consumed = await withTimeout(
         deps.usageStore.consumeFreeRequest(userId),
-        USAGE_STORE_TIMEOUT_MS,
+        usageStoreTimeoutMs,
         'Usage store timed out while reserving a free request.',
       );
       usageSnapshot = consumed.snapshot;
@@ -444,11 +482,11 @@ export function createChatHandler(config: ChatConfig, deps: ChatHandlerDeps) {
             messages: upstreamMessages,
             stream: true,
             temperature: 0.3,
-            max_tokens: 8192,
+            max_tokens: maxOutputTokens,
           }),
           signal: controller.signal,
         }),
-        PROVIDER_FETCH_TIMEOUT_MS,
+        providerFetchTimeoutMs,
         'Provider request timed out before a response was received.',
         () => controller.abort(),
       );

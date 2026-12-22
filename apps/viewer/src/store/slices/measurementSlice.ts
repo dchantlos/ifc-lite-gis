@@ -7,109 +7,54 @@
  */
 
 import type { StateCreator } from 'zustand';
-import type { SnapTarget } from '@ifc-lite/renderer';
-import type {
-  MeasurePoint,
-  Measurement,
-  ActiveMeasurement,
-  EdgeLockState,
-  SnapVisualization,
-  MeasurementConstraintEdge,
-  OrthogonalAxis,
-} from '../types.js';
+import type { Measurement } from '../types.js';
+import type { ViewerState } from '../index.js';
 import { EDGE_LOCK_DEFAULTS } from '../constants.js';
+import { createSnapAssistSlice } from './snapAssistSlice.js';
+import { createMeasurePointSlice, NO_MEASURE_POINT } from './measurePointSlice.js';
+import { getDefaultEdgeLockState, gestureReset, snapStateReset } from './measureGesture.js';
+import type { MeasurementSlice } from './measurementSlice.types.js';
+import { computeReprojectedMeasurementState, type _ReprojectedKindsMatch } from './measurementSlice.reprojection.js';
+import { createMeasurementModeActions } from './measurementSlice.modes.js';
 
 // Monotonic counter to prevent ID collisions under rapid measurement creation
 let measurementCounter = 0;
 
-export interface MeasurementSlice {
-  // State
-  measurements: Measurement[];
-  pendingMeasurePoint: MeasurePoint | null;
-  activeMeasurement: ActiveMeasurement | null;
-  snapTarget: SnapTarget | null;
-  snapEnabled: boolean;
-  snapVisualization: SnapVisualization | null;
-  edgeLockState: EdgeLockState;
-  /** Edge constraint for perpendicular measurements (when shift is held) */
-  measurementConstraintEdge: MeasurementConstraintEdge | null;
+export type { MeasurementSlice, _ReprojectedKindsMatch };
 
-  // Legacy measurement actions
-  addMeasurePoint: (point: MeasurePoint) => void;
-  completeMeasurement: (endPoint: MeasurePoint) => void;
+export { getDefaultEdgeLockState };
 
-  // Drag-based measurement actions
-  startMeasurement: (point: MeasurePoint) => void;
-  updateMeasurement: (point: MeasurePoint) => void;
-  finalizeMeasurement: () => void;
-  cancelMeasurement: () => void;
-  deleteMeasurement: (id: string) => void;
-  clearMeasurements: () => void;
-  updateMeasurementScreenCoords: (
-    projectToScreen: (worldPos: { x: number; y: number; z: number }) => { x: number; y: number } | null
-  ) => void;
+export const createMeasurementSlice: StateCreator<MeasurementSlice, [], [], MeasurementSlice> = (set, get) => {
+  // Finishing a measurement un-hides it (#5893) — a stale chip-hidden `sceneState.measurements.visible: false` would otherwise draw nothing.
+  const revealMeasurements = (): void => { (get() as Partial<ViewerState>).setMeasurementsVisible?.(true); };
+  const resetMeasureGesture = (): void => set(gestureReset);
+  const nextMeasurementId = (prefix: string): string => {
+    measurementCounter++; // combined with timestamp to guarantee unique IDs
+    return `${prefix}-${Date.now()}-${measurementCounter}`;
+  };
 
-  // Snap actions
-  setSnapTarget: (target: SnapTarget | null) => void;
-  setSnapVisualization: (viz: SnapVisualization | null) => void;
-  toggleSnap: () => void;
-
-  // Edge lock actions
-  setEdgeLock: (edge: EdgeLockState['edge'], meshExpressId: number | null, edgeT?: number) => void;
-  updateEdgeLockPosition: (edgeT: number, isCorner: boolean, cornerValence: number) => void;
-  clearEdgeLock: () => void;
-  incrementEdgeLockStrength: () => void;
-
-  // Orthogonal constraint actions (shift+drag)
-  setMeasurementConstraintEdge: (edge: MeasurementConstraintEdge | null) => void;
-  updateConstraintActiveAxis: (axis: OrthogonalAxis | null) => void;
-  clearMeasurementConstraintEdge: () => void;
-}
-
-const getDefaultEdgeLockState = (): EdgeLockState => ({
-  edge: null,
-  meshExpressId: null,
-  edgeT: 0,
-  lockStrength: 0,
-  isCorner: false,
-  cornerValence: 0,
-});
-
-export const createMeasurementSlice: StateCreator<MeasurementSlice, [], [], MeasurementSlice> = (set, get) => ({
+  return {
   // Initial state
   measurements: [],
-  pendingMeasurePoint: null,
   activeMeasurement: null,
   snapTarget: null,
   snapEnabled: true,
+  geoReadoutEnabled: false,
   snapVisualization: null,
   edgeLockState: getDefaultEdgeLockState(),
   measurementConstraintEdge: null,
-
-  // Legacy measurement actions
-  addMeasurePoint: (point) => set({ pendingMeasurePoint: point }),
-
-  completeMeasurement: (endPoint) => set((state) => {
-    if (!state.pendingMeasurePoint) return {};
-    const start = state.pendingMeasurePoint;
-    const distance = Math.sqrt(
-      Math.pow(endPoint.x - start.x, 2) +
-      Math.pow(endPoint.y - start.y, 2) +
-      Math.pow(endPoint.z - start.z, 2)
-    );
-    // Use counter combined with timestamp to guarantee unique IDs
-    measurementCounter++;
-    const measurement: Measurement = {
-      id: `m-${Date.now()}-${measurementCounter}`,
-      start,
-      end: endPoint,
-      distance,
-    };
-    return {
-      measurements: [...state.measurements, measurement],
-      pendingMeasurePoint: null,
-    };
-  }),
+  measureReferencePoint: null,
+  measureMode: 'drag',
+  measureGestureEpoch: 0,
+  activePolyline: null,
+  polylineMeasurements: [],
+  angleKind: 'points',
+  activeAngle: null,
+  angleMeasurements: [],
+  activeRadius: null,
+  radiusMeasurements: [],
+  ...createMeasurePointSlice(set),
+  ...createSnapAssistSlice(set),
 
   // Drag-based measurement actions
   startMeasurement: (point) => set({
@@ -137,113 +82,59 @@ export const createMeasurementSlice: StateCreator<MeasurementSlice, [], [], Meas
     };
   }),
 
-  finalizeMeasurement: () => set((state) => {
-    if (!state.activeMeasurement) return {};
-    // Use counter combined with timestamp to guarantee unique IDs
-    measurementCounter++;
-    const measurement: Measurement = {
-      id: `m-${Date.now()}-${measurementCounter}`,
-      start: state.activeMeasurement.start,
-      end: state.activeMeasurement.current,
-      distance: state.activeMeasurement.distance,
-    };
-    return {
-      measurements: [...state.measurements, measurement],
-      activeMeasurement: null,
-      snapTarget: null,
-      measurementConstraintEdge: null,
-    };
-  }),
+  finalizeMeasurement: () => {
+    set((state) => {
+      if (!state.activeMeasurement) return {};
+      const measurement: Measurement = { id: nextMeasurementId('m'), start: state.activeMeasurement.start, end: state.activeMeasurement.current, distance: state.activeMeasurement.distance };
+      return {
+        measurements: [...state.measurements, measurement],
+        activeMeasurement: null,
+        snapTarget: null,
+        measurementConstraintEdge: null,
+      };
+    });
+    revealMeasurements();
+  },
 
-  cancelMeasurement: () => set({
-    activeMeasurement: null,
-    snapTarget: null,
-    measurementConstraintEdge: null,
-  }),
+  cancelMeasurement: resetMeasureGesture,
 
   deleteMeasurement: (id) => set((state) => ({
     measurements: state.measurements.filter((m) => m.id !== id),
   })),
 
-  clearMeasurements: () => set({
+  // "Clear all" is a gesture reset too (#8786).
+  clearMeasurements: () => set((state) => ({
+    ...gestureReset(state),
     measurements: [],
-    pendingMeasurePoint: null,
     activeMeasurement: null,
     snapTarget: null,
-  }),
+    // "Clear all" clears every kind of measurement the panel lists,
+    // including any polyline sequence still in progress — a partial
+    // click-sequence left behind by "clear" would be a stale trap.
+    activePolyline: null,
+    polylineMeasurements: [],
+    activeAngle: null,
+    angleMeasurements: [],
+    activeRadius: null,
+    radiusMeasurements: [],
+    ...NO_MEASURE_POINT,
+  })),
 
-  updateMeasurementScreenCoords: (projectToScreen) => {
-    const state = get();
-    let hasChanges = false;
-
-    // Check completed measurements for changes
-    const updatedMeasurements = state.measurements.map((m) => {
-      const startScreen = projectToScreen(m.start);
-      const endScreen = projectToScreen(m.end);
-
-      const newStartX = startScreen?.x ?? m.start.screenX;
-      const newStartY = startScreen?.y ?? m.start.screenY;
-      const newEndX = endScreen?.x ?? m.end.screenX;
-      const newEndY = endScreen?.y ?? m.end.screenY;
-
-      if (
-        newStartX !== m.start.screenX ||
-        newStartY !== m.start.screenY ||
-        newEndX !== m.end.screenX ||
-        newEndY !== m.end.screenY
-      ) {
-        hasChanges = true;
-      }
-
-      return {
-        ...m,
-        start: { ...m.start, screenX: newStartX, screenY: newStartY },
-        end: { ...m.end, screenX: newEndX, screenY: newEndY },
-      };
-    });
-
-    // Check active measurement for changes
-    let updatedActiveMeasurement = state.activeMeasurement;
-    if (state.activeMeasurement) {
-      const startScreen = projectToScreen(state.activeMeasurement.start);
-      const currentScreen = projectToScreen(state.activeMeasurement.current);
-
-      const newStartX = startScreen?.x ?? state.activeMeasurement.start.screenX;
-      const newStartY = startScreen?.y ?? state.activeMeasurement.start.screenY;
-      const newCurrentX = currentScreen?.x ?? state.activeMeasurement.current.screenX;
-      const newCurrentY = currentScreen?.y ?? state.activeMeasurement.current.screenY;
-
-      if (
-        newStartX !== state.activeMeasurement.start.screenX ||
-        newStartY !== state.activeMeasurement.start.screenY ||
-        newCurrentX !== state.activeMeasurement.current.screenX ||
-        newCurrentY !== state.activeMeasurement.current.screenY
-      ) {
-        hasChanges = true;
-      }
-
-      updatedActiveMeasurement = {
-        ...state.activeMeasurement,
-        start: { ...state.activeMeasurement.start, screenX: newStartX, screenY: newStartY },
-        current: { ...state.activeMeasurement.current, screenX: newCurrentX, screenY: newCurrentY },
-      };
-    }
-
-    // Early exit if nothing changed
-    if (!hasChanges) {
-      return;
-    }
-
-    set({
-      measurements: updatedMeasurements,
-      activeMeasurement: updatedActiveMeasurement,
-    });
+  updateMeasurementScreenCoords: (projectToScreen, viewMoved = true) => {
+    const next = computeReprojectedMeasurementState(get(), projectToScreen, viewMoved);
+    if (next) set(next);
   },
 
   // Snap actions
   setSnapTarget: (snapTarget) => set({ snapTarget }),
   setSnapVisualization: (snapVisualization) => set({ snapVisualization }),
-  toggleSnap: () => set((state) => ({ snapEnabled: !state.snapEnabled })),
+  // Hover stops with Snap off, so nothing else would drop its lock or glyph (#8881)
+  toggleSnap: () => set((state) => (state.snapEnabled ? { snapEnabled: false, ...snapStateReset() } : { snapEnabled: true })),
+
+  // Geo readout actions
+  toggleGeoReadout: () => set((state) => ({ geoReadoutEnabled: !state.geoReadoutEnabled })),
+
+  setMeasureReferencePoint: (measureReferencePoint) => set({ measureReferencePoint }),
 
   // Edge lock actions
   setEdgeLock: (edge, meshExpressId, edgeT = EDGE_LOCK_DEFAULTS.INITIAL_T) => set({
@@ -290,4 +181,31 @@ export const createMeasurementSlice: StateCreator<MeasurementSlice, [], [], Meas
     };
   }),
   clearMeasurementConstraintEdge: () => set({ measurementConstraintEdge: null }),
-});
+
+  ...createMeasurementModeActions(set, { nextMeasurementId, revealMeasurements, resetMeasureGesture }),
+
+  resetMeasureGesture,
+
+  resetAllMeasurementState: () => set((state) => ({
+    ...gestureReset(state),
+    measurements: [],
+    activeMeasurement: null,
+    snapTarget: null,
+    snapVisualization: null,
+    edgeLockState: getDefaultEdgeLockState(),
+    measurementConstraintEdge: null,
+    // #2199 §5: RENDERER-space datum belongs to the scene it was picked in —
+    // a new file is a new scene, so (unlike clearMeasurements) this must go.
+    measureReferencePoint: null,
+    measureMode: 'drag',
+    activePolyline: null,
+    polylineMeasurements: [],
+    angleKind: 'points',
+    activeAngle: null,
+    angleMeasurements: [],
+    activeRadius: null,
+    radiusMeasurements: [],
+    ...NO_MEASURE_POINT,
+  })),
+  };
+};

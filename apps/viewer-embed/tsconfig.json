@@ -3,19 +3,29 @@
   "compilerOptions": {
     "jsx": "react-jsx",
     "outDir": "./dist",
-    "baseUrl": ".",
+    "rootDir": "../..",
     "paths": {
       "@/*": ["../viewer/src/*"],
       "@ifc-lite/parser": ["../../packages/parser/src"],
+      "@ifc-lite/parser/structural-glyphs": ["../../packages/parser/src/structural-glyphs"],
       "@ifc-lite/geometry": ["../../packages/geometry/src"],
+      "@ifc-lite/geometry/compact": ["../../packages/geometry/src/compact"],
+      "@ifc-lite/geometry/geometry-class": ["../../packages/geometry/src/geometry-class"],
+      "@ifc-lite/renderer/core": ["../../packages/renderer/src/core"],
+      "@ifc-lite/renderer/gpu-tessellation": ["../../packages/renderer/src/gpu-tessellation/index.ts"],
+      "@ifc-lite/renderer/unbounded": ["../../packages/renderer/src/unbounded"],
       "@ifc-lite/renderer": ["../../packages/renderer/src"],
       "@ifc-lite/query": ["../../packages/query/src"],
       "@ifc-lite/spatial": ["../../packages/spatial/src"],
       "@ifc-lite/data": ["../../packages/data/src"],
+      "@ifc-lite/data/yield": ["../../packages/data/src/yield"],
       "@ifc-lite/bcf": ["../../packages/bcf/src"],
+      "@ifc-lite/cache/chunk-inflate-pool": ["../../packages/cache/src/chunk-inflate-pool"],
       "@ifc-lite/cache": ["../../packages/cache/src"],
       "@ifc-lite/drawing-2d": ["../../packages/drawing-2d/src"],
       "@ifc-lite/export": ["../../packages/export/src"],
+      "@ifc-lite/export/merged-exporter": ["../../packages/export/src/merged-exporter"],
+      "@ifc-lite/export/step-records": ["../../packages/export/src/step-records"],
       "@ifc-lite/ids": ["../../packages/ids/src"],
       "@ifc-lite/ifcx": ["../../packages/ifcx/src"],
       "@ifc-lite/mutations": ["../../packages/mutations/src"],
@@ -27,12 +37,15 @@
       "@ifc-lite/lens": ["../../packages/lens/src"],
       "@ifc-lite/lists": ["../../packages/lists/src"],
       "@ifc-lite/server-client": ["../../packages/server-client/src"],
-      "@ifc-lite/embed-protocol": ["../../packages/embed-protocol/src"]
+      "@ifc-lite/server-client/processed-model": ["../../packages/server-client/src/processed-model.ts"],
+      "@ifc-lite/embed-protocol": ["../../packages/embed-protocol/src"],
+      "@ifc-lite/viewer-retained": ["../viewer/src/lib/retained/off.ts"]
     }
   },
   "include": [
     "src/**/*",
-    "../viewer/src/**/*",
-    "../../packages/renderer/src/webgpu-types.d.ts"
-  ]
+    "../viewer/src/**/*"
+  ],
+  "//exclude": "Resets the root tsconfig's `\"**/*.test.ts\"`. `exclude` filters `include`, so without this the app's own tests are in no typecheck program at all (#2457). Nothing emits from this config — `build` is `vite build` — so there is no risk of tests reaching `dist/`.",
+  "exclude": ["node_modules", "dist"]
 }

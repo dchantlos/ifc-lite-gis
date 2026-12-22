@@ -52,8 +52,20 @@ interface MeshData {
   normals: Float32Array;        // [nx,ny,nz, ...]
   indices: Uint32Array;         // Triangle indices
   color: [number, number, number, number]; // RGBA (0-1)
+  origin?: [number, number, number]; // Per-element local-frame origin (see below)
 }
 ```
+
+Two contracts to respect when consuming `MeshData`:
+
+- **`origin`**: when present, `positions` are relative to a per-element local
+  frame and the world position of vertex `i` is `origin + positions[3i..3i+3]`
+  (this preserves f32 precision on building-scale coordinates). Fold it in by
+  translating the mesh (`threeMesh.position.fromArray(mesh.origin)`), or by
+  adding it to the vertices when you merge geometry. Absent means positions are
+  already absolute.
+- **Winding order is unreliable**: IFC triangle winding is not consistently
+  outward, so render with `THREE.DoubleSide` even for opaque materials.
 
 You only need `@ifc-lite/geometry` (and its dependency `@ifc-lite/wasm`) — skip `@ifc-lite/renderer` entirely.
 
@@ -64,7 +76,7 @@ You only need `@ifc-lite/geometry` (and its dependency `@ifc-lite/wasm`) — ski
 ```bash
 npx create-ifc-lite my-viewer --template threejs
 cd my-viewer
-npm install
+npm ci
 npm run dev
 ```
 
@@ -99,11 +111,14 @@ function meshDataToThree(mesh: MeshData): THREE.Mesh {
     color: new THREE.Color(r, g, b),
     transparent: a < 1,
     opacity: a,
-    side: a < 1 ? THREE.DoubleSide : THREE.FrontSide,
+    // DoubleSide even for opaque: IFC triangle winding is not reliably outward.
+    side: THREE.DoubleSide,
     depthWrite: a >= 1,
   });
 
   const threeMesh = new THREE.Mesh(geometry, material);
+  // Fold the per-element local-frame origin (world = origin + positions).
+  if (mesh.origin) threeMesh.position.fromArray(mesh.origin);
   threeMesh.userData.expressId = mesh.expressId;
   return threeMesh;
 }
@@ -130,13 +145,13 @@ for (const mesh of result.meshes) {
 For large files, use streaming to show geometry as it loads:
 
 ```typescript
-for await (const event of processor.processStreaming(buffer)) {
+for await (const event of processor.processStreaming(new Uint8Array(buffer))) {
   switch (event.type) {
     case 'batch':
       for (const mesh of event.meshes) {
         scene.add(meshDataToThree(mesh));
       }
-      renderer.render(scene, camera); // Show progress
+      // Re-render your Three.js scene here (e.g. webglRenderer.render(scene, camera))
       break;
 
     case 'complete':
@@ -145,6 +160,11 @@ for await (const event of processor.processStreaming(buffer)) {
   }
 }
 ```
+
+`processAdaptive(buffer)` yields the same events and picks the strategy for
+you: small files (under 2 MB by default) arrive as a single `batch` event,
+large files go through the streaming or parallel worker path (see the
+instancing note under Performance Tips before consuming the parallel path).
 
 ## Batching for Performance
 
@@ -178,7 +198,14 @@ function batchMeshesByColor(
 
     let pOff = 0, iOff = 0, vOff = 0;
     for (const m of group) {
-      positions.set(m.positions, pOff);
+      // Merging bakes vertices into one buffer, so fold each mesh's
+      // local-frame origin into the copied positions.
+      const [ox, oy, oz] = m.origin ?? [0, 0, 0];
+      for (let i = 0; i < m.positions.length; i += 3) {
+        positions[pOff + i] = m.positions[i] + ox;
+        positions[pOff + i + 1] = m.positions[i + 1] + oy;
+        positions[pOff + i + 2] = m.positions[i + 2] + oz;
+      }
       normals.set(m.normals, pOff);
       for (let i = 0; i < m.indices.length; i++) {
         indices[iOff + i] = m.indices[i] + vOff;
@@ -198,6 +225,7 @@ function batchMeshesByColor(
       color: new THREE.Color(r, g, b),
       transparent: a < 1,
       opacity: a,
+      side: THREE.DoubleSide,
       depthWrite: a >= 1,
     });
 
@@ -237,12 +265,12 @@ function IfcMesh({ mesh }: { mesh: MeshData }) {
   const [r, g, b, a] = mesh.color;
 
   return (
-    <mesh geometry={geometry}>
+    <mesh geometry={geometry} position={mesh.origin ?? [0, 0, 0]}>
       <meshStandardMaterial
         color={new THREE.Color(r, g, b)}
         transparent={a < 1}
         opacity={a}
-        side={a < 1 ? THREE.DoubleSide : THREE.FrontSide}
+        side={THREE.DoubleSide}
       />
     </mesh>
   );
@@ -271,8 +299,10 @@ function IfcModel({ url }: { url: string }) {
 
   return (
     <group>
-      {meshes.map((mesh) => (
-        <IfcMesh key={mesh.expressId} mesh={mesh} />
+      {meshes.map((mesh, i) => (
+        // Index key: one entity can emit several MeshData (one per material/part),
+        // so expressId alone is not unique.
+        <IfcMesh key={i} mesh={mesh} />
       ))}
     </group>
   );
@@ -352,20 +382,30 @@ canvas.addEventListener('pointermove', (event) => {
 IFC files may use large georeferenced coordinates. The geometry processor handles this automatically:
 
 ```typescript
-const result = await processor.process(buffer);
+import { renderFrameWorldOffset, viewerToIfcAxes } from '@ifc-lite/geometry/world-frame';
 
-if (result.coordinateInfo.hasLargeCoordinates) {
-  const shift = result.coordinateInfo.originShift;
-  console.log(`Coordinates shifted by (${shift.x}, ${shift.y}, ${shift.z})`);
+const result = await processor.process(new Uint8Array(buffer));
 
-  // If you need world coordinates for geolocation:
-  function toWorld(local: THREE.Vector3): THREE.Vector3 {
-    return new THREE.Vector3(
-      local.x - shift.x,
-      local.y - shift.y,
-      local.z - shift.z,
-    );
-  }
+// Render-frame -> IFC world translation, in IFC Z-up metres. `world-frame` is
+// the one place that folds in BOTH offsets: `wasmRtcOffset` (Z-up, what the
+// WASM mesh pass removes for a georeferenced model) and `originShift` (Y-up,
+// the JS-side fallback), and performs the axis swap.
+//
+// Do NOT gate this on `hasLargeCoordinates` and add back `originShift` alone:
+// that flag tracks only the JS path and is `false` whenever WASM already
+// re-based the model, which is the usual case. See
+// [Geometry -> Auto Origin Shift](../guide/geometry.md#auto-origin-shift).
+const offset = renderFrameWorldOffset(result.coordinateInfo);
+
+// A point read off a mesh is in the Y-up render frame: convert to IFC Z-up,
+// then add the offset, to get IFC world coordinates.
+function toWorldCoords(renderFramePoint: THREE.Vector3) {
+  const zUp = viewerToIfcAxes({
+    x: renderFramePoint.x,
+    y: renderFramePoint.y,
+    z: renderFramePoint.z,
+  });
+  return { x: zUp.x + offset.x, y: zUp.y + offset.y, z: zUp.z + offset.z };
 }
 ```
 
@@ -375,50 +415,20 @@ if (result.coordinateInfo.hasLargeCoordinates) {
 |----------|------------|---------|
 | **Individual meshes** | Small models, need picking | Simple, per-entity control |
 | **Color batching** | Medium models (1k-10k entities) | Fewer draw calls |
-| **THREE.InstancedMesh** | Repeated elements (columns, furniture) | GPU instancing |
 | **LOD** | Large models | Reduce triangle count at distance |
 | **Frustum culling** | Large scenes | Only render visible geometry |
 
-### Using InstancedMesh for Repeated Elements
-
-```typescript
-import { GeometryProcessor, type InstancedGeometry } from '@ifc-lite/geometry';
-
-const processor = new GeometryProcessor();
-await processor.init();
-
-const buffer = new Uint8Array(await file.arrayBuffer());
-
-for await (const event of processor.processInstancedStreaming(buffer)) {
-  if (event.type === 'batch') {
-    for (const instanced of event.geometries) {
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(instanced.positions, 3));
-      geo.setAttribute('normal', new THREE.BufferAttribute(instanced.normals, 3));
-      geo.setIndex(new THREE.BufferAttribute(instanced.indices, 1));
-
-      const mat = new THREE.MeshStandardMaterial();
-      const mesh = new THREE.InstancedMesh(geo, mat, instanced.instance_count);
-
-      for (let i = 0; i < instanced.instance_count; i++) {
-        const inst = instanced.get_instance(i);
-        if (!inst) continue;
-
-        const matrix = new THREE.Matrix4().fromArray(inst.transform);
-        mesh.setMatrixAt(i, matrix);
-
-        const [r, g, b] = inst.color;
-        mesh.setColorAt(i, new THREE.Color(r, g, b));
-      }
-
-      mesh.instanceMatrix.needsUpdate = true;
-      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-
-      scene.add(mesh);
-    }
-  }
-}
-```
+> **Note on instancing:** on the single-threaded streaming path, mapped and
+> repeated representations arrive as regular per-element `MeshData`. On the
+> parallel worker path (what `processAdaptive` uses for large files when
+> `SharedArrayBuffer` is available), heavily repeated opaque elements are
+> instead packed into per-batch `instancedShards` buffers on the `batch`
+> event and do NOT appear in `event.meshes`. If you consume only
+> `event.meshes`, construct the processor with
+> `new GeometryProcessor({ enableInstancing: false })` so every element stays
+> on the flat path. Alternatively, decode the shards with the exported
+> `decodeInstancedShard()` and build `THREE.InstancedMesh` from the templates
+> and per-instance transforms yourself.
 
 ## Extracting IFC Object Data
 
@@ -452,8 +462,7 @@ The data store scans the raw IFC STEP text once and creates a columnar index for
 
 ```typescript
 import {
-  StepTokenizer,
-  ColumnarParser,
+  IfcParser,
   type IfcDataStore,
   extractEntityAttributesOnDemand,
   extractPropertiesOnDemand,
@@ -461,20 +470,7 @@ import {
 } from '@ifc-lite/parser';
 
 async function buildDataStore(buffer: ArrayBuffer): Promise<IfcDataStore> {
-  const tokenizer = new StepTokenizer(new Uint8Array(buffer));
-
-  const entityRefs = [];
-  for (const ref of tokenizer.scanEntities()) {
-    entityRefs.push({
-      expressId: ref.expressId,
-      type: ref.type,
-      byteOffset: ref.offset,
-      byteLength: ref.length,
-      lineNumber: ref.line,
-    });
-  }
-
-  return new ColumnarParser().parseLite(buffer, entityRefs);
+  return new IfcParser().parseColumnar(buffer);
 }
 ```
 
@@ -535,16 +531,20 @@ const hierarchy = store.spatialHierarchy;
 if (hierarchy) {
   const project = hierarchy.project; // SpatialNode (root)
 
-  // Walk: project.children → sites → buildings → storeys
-  for (const storey of building.children) {
-    console.log(`${storey.name} (${storey.elevation}m) — ${storey.elements.length} elements`);
+  // Walk: project.children -> sites -> buildings -> storeys
+  for (const site of project.children) {
+    for (const building of site.children) {
+      for (const storey of building.children) {
+        console.log(`${storey.name} (${storey.elevation}m) - ${storey.elements.length} elements`);
+      }
+    }
   }
 }
 ```
 
 Each `SpatialNode` has:
 
-- `expressId`, `name`, `type` (IfcProject / IfcSite / IfcBuilding / IfcBuildingStorey / IfcSpace)
+- `expressId`, `name`, `type` (an `IfcTypeEnum` value: IfcProject / IfcSite / IfcBuilding / IfcBuildingStorey / IfcSpace, ...)
 - `elevation` — metres above project base (storeys only)
 - `children` — child spatial containers
 - `elements` — expressIds of directly contained elements
@@ -572,7 +572,7 @@ function onTreeElementClicked(expressId: number) {
 }
 ```
 
-For a full implementation of the spatial tree UI (grouping elements by IFC type, search/filter, expand/collapse), see [`examples/threejs-viewer/src/ifc-data.ts`](https://github.com/louistrue/ifc-lite/tree/main/examples/threejs-viewer/src/ifc-data.ts) and the `renderSpatialPanel()` function in [`src/main.ts`](https://github.com/louistrue/ifc-lite/tree/main/examples/threejs-viewer/src/main.ts).
+For a full implementation of the spatial tree UI (grouping elements by IFC type, search/filter, expand/collapse), see [`examples/threejs-viewer/src/ifc-data.ts`](https://github.com/LTplus-AG/ifc-lite/tree/main/examples/threejs-viewer/src/ifc-data.ts) and the `renderSpatialPanel()` function in [`src/main.ts`](https://github.com/LTplus-AG/ifc-lite/tree/main/examples/threejs-viewer/src/main.ts).
 
 ## Complete Data Flow
 
@@ -590,7 +590,7 @@ sequenceDiagram
         App->>Geometry: processStreaming(buffer)
         Geometry->>Scene: Stream batch meshes
     and Data Pipeline
-        App->>Parser: StepTokenizer + ColumnarParser
+        App->>Parser: new IfcParser().parseColumnar(buffer)
         Parser->>App: IfcDataStore
         App->>App: Build spatial tree UI
     end
@@ -603,13 +603,18 @@ sequenceDiagram
 
 ## Vite Configuration
 
-The WASM module needs these headers for `SharedArrayBuffer`:
+The COOP/COEP headers enable `SharedArrayBuffer`, which the geometry worker
+pool uses to share the IFC bytes across workers. The workers are ES modules,
+so force the ESM worker format for production builds:
 
 ```typescript
 // vite.config.ts
 import { defineConfig } from 'vite';
 
 export default defineConfig({
+  worker: {
+    format: 'es',
+  },
   optimizeDeps: {
     exclude: ['@ifc-lite/wasm'],
   },
@@ -622,9 +627,18 @@ export default defineConfig({
 });
 ```
 
+!!! warning "`server.headers` is dev-only"
+    The `server.headers` block above only applies to Vite's dev server. In
+    production or preview builds these responses come from your hosting layer or
+    CDN, so serve the same `Cross-Origin-Opener-Policy: same-origin` and
+    `Cross-Origin-Embedder-Policy: require-corp` headers there too — otherwise
+    `SharedArrayBuffer` is unavailable, the geometry worker pool does not
+    run, and `processAdaptive` falls back to single-threaded streaming. (Vite's `preview` server also honours a matching
+    `preview.headers` block.)
+
 ## Full Example
 
-See [`examples/threejs-viewer/`](https://github.com/louistrue/ifc-lite/tree/main/examples/threejs-viewer) for a complete, runnable example with geometry streaming, object picking, a properties panel, and a spatial tree — all wired together.
+See [`examples/threejs-viewer/`](https://github.com/LTplus-AG/ifc-lite/tree/main/examples/threejs-viewer) for a complete, runnable example with geometry streaming, object picking, a properties panel, and a spatial tree — all wired together.
 
 ## Next Steps
 

@@ -7,22 +7,91 @@
 //! Handles IfcMapConversion and IfcProjectedCRS for coordinate transformations.
 //! Supports both IFC4 native entities and IFC2X3 ePSet_MapConversion fallback.
 
+#[cfg(test)]
 use crate::decoder::EntityDecoder;
-use crate::error::Result;
+#[cfg(test)]
 use crate::generated::IfcType;
-use crate::schema_gen::DecodedEntity;
+
+mod extractor;
+
+mod projected_crs;
+
+#[path = "georef_parse.rs"]
+mod georef_parse;
+
+#[path = "georef_pset.rs"]
+mod georef_pset;
+
+#[path = "georef_operation.rs"]
+mod georef_operation;
+
+#[path = "georef_details.rs"]
+mod georef_details;
+pub use georef_details::{CoordinateOperationKind, GeoReferenceDetails};
+
+#[path = "georef_candidates.rs"]
+mod georef_candidates;
+
+#[path = "georef_site.rs"]
+mod georef_site;
+pub use georef_site::{model_true_north, site_ref_location, unit_xy, SiteRefLocation};
+
+/// Where the georeferencing data was authored in the file.
+///
+/// Single discriminator shared (string-for-string) with the TS parser's
+/// `GeoreferenceInfo.source`, so server consumers and browser consumers see
+/// the same provenance for the same model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeoRefSource {
+    /// IFC4 `IfcMapConversion` (+ optional `IfcProjectedCRS`).
+    MapConversion,
+    /// Property-set fallback: IFC2x3 `ePSet_MapConversion`, or the
+    /// `ePSet_MapConversionScaled` / `ePSet_RigidOperation` carrying the
+    /// IFC4X3 operations into older schemas.
+    EPSetMapConversion,
+    /// Legacy `IfcSite.RefLatitude`/`RefLongitude` (WGS84 degrees).
+    SiteLocation,
+}
+
+impl GeoRefSource {
+    /// Stable wire label (matches the TS parser's `source` union).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MapConversion => "mapConversion",
+            Self::EPSetMapConversion => "ePSetMapConversion",
+            Self::SiteLocation => "siteLocation",
+        }
+    }
+}
 
 /// Georeferencing information extracted from IFC model
 #[derive(Debug, Clone)]
 pub struct GeoReference {
     /// CRS name (e.g., "EPSG:32632")
     pub crs_name: Option<String>,
+    /// CRS description from `IfcProjectedCRS.Description`.
+    pub crs_description: Option<String>,
     /// Geodetic datum (e.g., "WGS84")
     pub geodetic_datum: Option<String>,
     /// Vertical datum (e.g., "NAVD88")
     pub vertical_datum: Option<String>,
     /// Map projection (e.g., "UTM Zone 32N")
     pub map_projection: Option<String>,
+    /// Map zone (e.g., "32N") from `IfcProjectedCRS.MapZone`.
+    pub map_zone: Option<String>,
+    /// Map unit name resolved from `IfcProjectedCRS.MapUnit`
+    /// (e.g. "METRE", "MILLIMETRE"). `None` when no MapUnit is authored —
+    /// per spec the project length unit then applies.
+    pub map_unit: Option<String>,
+    /// Scale factor converting MapConversion values to metres, derived from
+    /// `MapUnit` (0.001 for millimetres). `None` when no MapUnit is authored.
+    pub map_unit_scale: Option<f64>,
+    /// Where the data was authored (`IfcMapConversion`, ePSet fallback, or
+    /// legacy `IfcSite` lat/long). `None` when only a named
+    /// `IfcProjectedCRS` was found: no conversion was authored, or the one
+    /// authored was refused, so nothing placed the model. The TS twin leaves
+    /// `source` unset in the same case.
+    pub source: Option<GeoRefSource>,
     /// False easting (X offset to map CRS)
     pub eastings: f64,
     /// False northing (Y offset to map CRS)
@@ -35,21 +104,43 @@ pub struct GeoReference {
     pub x_axis_ordinate: f64,
     /// Scale factor (default 1.0)
     pub scale: f64,
+    /// Per-axis factors from `IfcMapConversionScaled.FactorX/Y/Z` (IFC4X3),
+    /// each 1.0 when absent. Per the schema they scale coordinates, not
+    /// units (`scale` converts units): each multiplies its own local axis
+    /// before the rotation, on top of `scale`. Ignoring them applied a
+    /// conversion authored with factors of 0.3048 at 3.28x.
+    pub factor_x: f64,
+    pub factor_y: f64,
+    pub factor_z: f64,
+    /// True once an `IfcMapConversion` (or its `Scaled` subtype) was parsed.
+    /// Presence is then reported even for a conversion whose translations are
+    /// all zero (a rotation- or scale-only conversion), matching the TS
+    /// twin, which sets `hasGeoreference` whenever a conversion parsed.
+    pub has_map_conversion: bool,
 }
 
 impl Default for GeoReference {
     fn default() -> Self {
         Self {
             crs_name: None,
+            crs_description: None,
             geodetic_datum: None,
             vertical_datum: None,
             map_projection: None,
+            map_zone: None,
+            map_unit: None,
+            map_unit_scale: None,
+            source: None,
             eastings: 0.0,
             northings: 0.0,
             orthogonal_height: 0.0,
             x_axis_abscissa: 1.0, // No rotation (cos(0) = 1)
             x_axis_ordinate: 0.0, // No rotation (sin(0) = 0)
             scale: 1.0,
+            factor_x: 1.0,
+            factor_y: 1.0,
+            factor_z: 1.0,
+            has_map_conversion: false,
         }
     }
 }
@@ -60,10 +151,19 @@ impl GeoReference {
         Self::default()
     }
 
-    /// Check if georeferencing is present
+    /// Check if georeferencing is present.
+    ///
+    /// A parsed `IfcMapConversion` is presence on its own: the value test
+    /// alone dropped a rotation-only conversion (zero offsets, 30 degrees to
+    /// grid north) as "no georeferencing" while the browser reported one.
+    /// A parsed `IfcRigidOperation` uses the same placement source, even
+    /// when its translation is zero. WKT-only presence is carried separately
+    /// by [`GeoReferenceDetails`].
     #[inline]
     pub fn has_georef(&self) -> bool {
-        self.crs_name.is_some()
+        self.has_map_conversion
+            || self.source == Some(GeoRefSource::MapConversion)
+            || self.crs_name.is_some()
             || self.eastings != 0.0
             || self.northings != 0.0
             || self.orthogonal_height != 0.0
@@ -75,15 +175,85 @@ impl GeoReference {
         self.x_axis_ordinate.atan2(self.x_axis_abscissa)
     }
 
+    /// Normalize the X-axis direction to a unit vector, and refuse the
+    /// transform components that have no usable value.
+    ///
+    /// `IfcMapConversion.XAxisAbscissa/Ordinate` form a DIRECTION — files may
+    /// author non-unit components. `local_to_map`/`to_matrix` use them
+    /// directly as cos/sin, so without normalization those disagreed with
+    /// [`rotation`](Self::rotation) (which `atan2`-normalizes) within one
+    /// payload, and with the TS parser's matrix (alignment audit). Called at
+    /// parse time by every extraction path.
+    ///
+    /// A direction with no usable length (both components authored `0.`, or
+    /// two finite components whose `hypot` overflows) is reset to
+    /// the identity `(1, 0)`, the angle the TS twin's `atan2(0, 0)` gives.
+    /// Any positive length is a direction, however short: an `f64::EPSILON`
+    /// cut-off dropped the rotation of `(1.E-17, 1.E-17)`, which the TS
+    /// twin's `atan2` reads as 45°.
+    /// Passed through, `(0, 0)` collapsed every map coordinate to
+    /// `(Eastings, Northings)` and an infinite length divided into NaN. An
+    /// `IfcMapConversion` or ePSet with a non-finite placement component never
+    /// gets here: both extractors refuse the placement whole (#7678).
+    ///
+    /// `Scale` and `FactorX/Y/Z` follow the same rule: zero collapses every
+    /// coordinate onto the translation and a non-finite value poisons it, so
+    /// either resets to 1.0 (the TS twin reads a zero `Scale` as 1.0 through
+    /// `scale || 1.0`).
+    fn sanitize_transform(&mut self) {
+        let (mut abscissa, mut ordinate) = (self.x_axis_abscissa, self.x_axis_ordinate);
+        let mut len = abscissa.hypot(ordinate);
+        if len > 0.0 && len < f64::MIN_POSITIVE {
+            // A subnormal length is rounded to the subnormal grid:
+            // `hypot(5.E-324, 5.E-324)` is `5.E-324`, so dividing by it gave
+            // `(1, 1)`, not a unit vector. Scale up by an exact power of two
+            // first; normal lengths are untouched.
+            let up = 2f64.powi(1000);
+            (abscissa, ordinate) = (abscissa * up, ordinate * up);
+            len = abscissa.hypot(ordinate);
+        }
+        if !(len.is_finite() && len > 0.0) {
+            self.x_axis_abscissa = 1.0;
+            self.x_axis_ordinate = 0.0;
+        } else if (len - 1.0).abs() > f64::EPSILON {
+            self.x_axis_abscissa = abscissa / len;
+            self.x_axis_ordinate = ordinate / len;
+        }
+        for s in [&mut self.scale, &mut self.factor_x, &mut self.factor_y, &mut self.factor_z] {
+            if !(s.is_finite() && *s != 0.0) {
+                *s = 1.0;
+            }
+        }
+    }
+
+    /// Effective per-axis scale: the uniform `Scale` times the
+    /// `IfcMapConversionScaled` factor for that axis.
+    #[inline]
+    fn axis_scales(&self) -> (f64, f64, f64) {
+        (
+            self.scale * self.factor_x,
+            self.scale * self.factor_y,
+            self.scale * self.factor_z,
+        )
+    }
+
     /// Transform local coordinates to map coordinates
+    ///
+    /// Per IFC4x3 `IfcMapConversion`: "a scaling of the three axes (x,y,z),
+    /// by the same Scale, followed by an anti-clockwise rotation about the
+    /// z-axis [...] and then a translation in (x,y,z) of Eastings,
+    /// Northings, OrthogonalHeight" — note the Scale applies to z as well
+    /// ("one scale is applied equally to x, y and z, to convert units").
+    /// `IfcMapConversionScaled` adds a per-axis factor on top of that.
     #[inline]
     pub fn local_to_map(&self, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
         let cos_r = self.x_axis_abscissa;
         let sin_r = self.x_axis_ordinate;
-        let s = self.scale;
+        let (sx, sy, sz) = self.axis_scales();
+        let (x, y, z) = (sx * x, sy * y, sz * z);
 
-        let e = s * (cos_r * x - sin_r * y) + self.eastings;
-        let n = s * (sin_r * x + cos_r * y) + self.northings;
+        let e = cos_r * x - sin_r * y + self.eastings;
+        let n = sin_r * x + cos_r * y + self.northings;
         let h = z + self.orthogonal_height;
 
         (e, n, h)
@@ -94,20 +264,22 @@ impl GeoReference {
     pub fn map_to_local(&self, e: f64, n: f64, h: f64) -> (f64, f64, f64) {
         let cos_r = self.x_axis_abscissa;
         let sin_r = self.x_axis_ordinate;
-        // Guard against division by zero
-        let inv_scale = if self.scale.abs() < f64::EPSILON {
-            1.0
-        } else {
-            1.0 / self.scale
-        };
+        // Divide by `local_to_map`'s per-axis scale, leaving the axis
+        // unscaled only where that scale has no inverse (zero, or a product
+        // that overflowed or underflowed). An `f64::EPSILON` cut-off left a
+        // small but valid scale (`1.E-9 * 1.E-9`) unapplied, and a reciprocal
+        // overflows for a subnormal one (`1.E-310`); the TS twin divides.
+        let unscale = |v: f64, s: f64| if s.is_finite() && s != 0.0 { v / s } else { v };
+        let (sx, sy, sz) = self.axis_scales();
 
         let dx = e - self.eastings;
         let dy = n - self.northings;
 
-        // Inverse rotation: transpose of rotation matrix
-        let x = inv_scale * (cos_r * dx + sin_r * dy);
-        let y = inv_scale * (-sin_r * dx + cos_r * dy);
-        let z = h - self.orthogonal_height;
+        // Inverse rotation (transpose), then undo the per-axis scale.
+        let x = unscale(cos_r * dx + sin_r * dy, sx);
+        let y = unscale(-sin_r * dx + cos_r * dy, sy);
+        // Scale applies to z too (IfcMapConversion scales all three axes).
+        let z = unscale(h - self.orthogonal_height, sz);
 
         (x, y, z)
     }
@@ -116,21 +288,22 @@ impl GeoReference {
     pub fn to_matrix(&self) -> [f64; 16] {
         let cos_r = self.x_axis_abscissa;
         let sin_r = self.x_axis_ordinate;
-        let s = self.scale;
+        let (sx, sy, sz) = self.axis_scales();
 
-        // Column-major 4x4 matrix
+        // Column-major 4x4 matrix: scale each local axis, then rotate.
         [
-            s * cos_r,
-            s * sin_r,
+            sx * cos_r,
+            sx * sin_r,
             0.0,
             0.0,
-            -s * sin_r,
-            s * cos_r,
+            -sy * sin_r,
+            sy * cos_r,
             0.0,
             0.0,
             0.0,
             0.0,
-            1.0,
+            // Scale applies to z as well (IfcMapConversion scales all three axes).
+            sz,
             0.0,
             self.eastings,
             self.northings,
@@ -143,317 +316,6 @@ impl GeoReference {
 /// Extract georeferencing from IFC content
 pub struct GeoRefExtractor;
 
-impl GeoRefExtractor {
-    /// Extract georeferencing from decoder
-    pub fn extract(
-        decoder: &mut EntityDecoder,
-        entity_types: &[(u32, IfcType)],
-    ) -> Result<Option<GeoReference>> {
-        // Find IfcMapConversion and IfcProjectedCRS entities
-        let mut map_conversion_id: Option<u32> = None;
-        let mut projected_crs_id: Option<u32> = None;
-
-        for (id, ifc_type) in entity_types {
-            match ifc_type {
-                IfcType::IfcMapConversion => {
-                    map_conversion_id = Some(*id);
-                }
-                IfcType::IfcProjectedCRS => {
-                    projected_crs_id = Some(*id);
-                }
-                _ => {}
-            }
-        }
-
-        // If no map conversion, try IFC2X3 property set fallback
-        if map_conversion_id.is_none() {
-            return Self::extract_from_pset(decoder, entity_types);
-        }
-
-        let mut georef = GeoReference::new();
-
-        // Parse IfcMapConversion
-        // Attributes: SourceCRS, TargetCRS, Eastings, Northings, OrthogonalHeight,
-        //             XAxisAbscissa, XAxisOrdinate, Scale
-        if let Some(id) = map_conversion_id {
-            let entity = decoder.decode_by_id(id)?;
-            Self::parse_map_conversion(&entity, &mut georef);
-        }
-
-        // Parse IfcProjectedCRS
-        // Attributes: Name, Description, GeodeticDatum, VerticalDatum,
-        //             MapProjection, MapZone, MapUnit
-        if let Some(id) = projected_crs_id {
-            let entity = decoder.decode_by_id(id)?;
-            Self::parse_projected_crs(&entity, &mut georef);
-        }
-
-        if georef.has_georef() {
-            Ok(Some(georef))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Parse IfcMapConversion entity
-    fn parse_map_conversion(entity: &DecodedEntity, georef: &mut GeoReference) {
-        // Index 2: Eastings
-        if let Some(e) = entity.get_float(2) {
-            georef.eastings = e;
-        }
-        // Index 3: Northings
-        if let Some(n) = entity.get_float(3) {
-            georef.northings = n;
-        }
-        // Index 4: OrthogonalHeight
-        if let Some(h) = entity.get_float(4) {
-            georef.orthogonal_height = h;
-        }
-        // Index 5: XAxisAbscissa (optional)
-        if let Some(xa) = entity.get_float(5) {
-            georef.x_axis_abscissa = xa;
-        }
-        // Index 6: XAxisOrdinate (optional)
-        if let Some(xo) = entity.get_float(6) {
-            georef.x_axis_ordinate = xo;
-        }
-        // Index 7: Scale (optional, default 1.0)
-        if let Some(s) = entity.get_float(7) {
-            georef.scale = s;
-        }
-    }
-
-    /// Parse IfcProjectedCRS entity
-    fn parse_projected_crs(entity: &DecodedEntity, georef: &mut GeoReference) {
-        // Index 0: Name (e.g., "EPSG:32632")
-        if let Some(name) = entity.get_string(0) {
-            georef.crs_name = Some(name.to_string());
-        }
-        // Index 2: GeodeticDatum
-        if let Some(datum) = entity.get_string(2) {
-            georef.geodetic_datum = Some(datum.to_string());
-        }
-        // Index 3: VerticalDatum
-        if let Some(vdatum) = entity.get_string(3) {
-            georef.vertical_datum = Some(vdatum.to_string());
-        }
-        // Index 4: MapProjection
-        if let Some(proj) = entity.get_string(4) {
-            georef.map_projection = Some(proj.to_string());
-        }
-    }
-
-    /// Extract from IFC2X3 property sets (fallback)
-    fn extract_from_pset(
-        decoder: &mut EntityDecoder,
-        entity_types: &[(u32, IfcType)],
-    ) -> Result<Option<GeoReference>> {
-        // Find IfcPropertySet with name ePSet_MapConversion
-        for (id, ifc_type) in entity_types {
-            if *ifc_type == IfcType::IfcPropertySet {
-                let entity = decoder.decode_by_id(*id)?;
-                if let Some(name) = entity.get_string(0) {
-                    if name == "ePSet_MapConversion" || name == "EPset_MapConversion" {
-                        return Self::parse_pset_map_conversion(decoder, &entity);
-                    }
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// Parse ePSet_MapConversion property set
-    fn parse_pset_map_conversion(
-        decoder: &mut EntityDecoder,
-        pset: &DecodedEntity,
-    ) -> Result<Option<GeoReference>> {
-        let mut georef = GeoReference::new();
-
-        // HasProperties is typically at index 4
-        if let Some(props_list) = pset.get_list(4) {
-            for prop_attr in props_list {
-                if let Some(prop_id) = prop_attr.as_entity_ref() {
-                    let prop = decoder.decode_by_id(prop_id)?;
-                    // IfcPropertySingleValue: Name (0), Description (1), NominalValue (2)
-                    if let Some(name) = prop.get_string(0) {
-                        let value = prop.get_float(2);
-                        match name {
-                            "Eastings" => {
-                                if let Some(v) = value {
-                                    georef.eastings = v;
-                                }
-                            }
-                            "Northings" => {
-                                if let Some(v) = value {
-                                    georef.northings = v;
-                                }
-                            }
-                            "OrthogonalHeight" => {
-                                if let Some(v) = value {
-                                    georef.orthogonal_height = v;
-                                }
-                            }
-                            "XAxisAbscissa" => {
-                                if let Some(v) = value {
-                                    georef.x_axis_abscissa = v;
-                                }
-                            }
-                            "XAxisOrdinate" => {
-                                if let Some(v) = value {
-                                    georef.x_axis_ordinate = v;
-                                }
-                            }
-                            "Scale" => {
-                                if let Some(v) = value {
-                                    georef.scale = v;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-
-        if georef.has_georef() {
-            Ok(Some(georef))
-        } else {
-            Ok(None)
-        }
-    }
-}
-
-/// RTC (Relative-To-Center) coordinate handler for large coordinates
-#[derive(Debug, Clone, Default)]
-pub struct RtcOffset {
-    /// Center offset (subtracted from all coordinates)
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-}
-
-impl RtcOffset {
-    /// Create from centroid of positions
-    #[inline]
-    pub fn from_positions(positions: &[f32]) -> Self {
-        if positions.is_empty() {
-            return Self::default();
-        }
-
-        let count = positions.len() / 3;
-        let mut sum = (0.0f64, 0.0f64, 0.0f64);
-
-        for chunk in positions.chunks_exact(3) {
-            sum.0 += chunk[0] as f64;
-            sum.1 += chunk[1] as f64;
-            sum.2 += chunk[2] as f64;
-        }
-
-        Self {
-            x: sum.0 / count as f64,
-            y: sum.1 / count as f64,
-            z: sum.2 / count as f64,
-        }
-    }
-
-    /// Check if offset is significant (>10km from origin)
-    #[inline]
-    pub fn is_significant(&self) -> bool {
-        const THRESHOLD: f64 = 10000.0; // 10km
-        self.x.abs() > THRESHOLD || self.y.abs() > THRESHOLD || self.z.abs() > THRESHOLD
-    }
-
-    /// Apply offset to positions in-place
-    #[inline]
-    pub fn apply(&self, positions: &mut [f32]) {
-        for chunk in positions.chunks_exact_mut(3) {
-            chunk[0] = (chunk[0] as f64 - self.x) as f32;
-            chunk[1] = (chunk[1] as f64 - self.y) as f32;
-            chunk[2] = (chunk[2] as f64 - self.z) as f32;
-        }
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_georef_local_to_map() {
-        let mut georef = GeoReference::new();
-        georef.eastings = 500000.0;
-        georef.northings = 5000000.0;
-        georef.orthogonal_height = 100.0;
-
-        let (e, n, h) = georef.local_to_map(10.0, 20.0, 5.0);
-        assert!((e - 500010.0).abs() < 1e-10);
-        assert!((n - 5000020.0).abs() < 1e-10);
-        assert!((h - 105.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_georef_map_to_local() {
-        let mut georef = GeoReference::new();
-        georef.eastings = 500000.0;
-        georef.northings = 5000000.0;
-        georef.orthogonal_height = 100.0;
-
-        let (x, y, z) = georef.map_to_local(500010.0, 5000020.0, 105.0);
-        assert!((x - 10.0).abs() < 1e-10);
-        assert!((y - 20.0).abs() < 1e-10);
-        assert!((z - 5.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_georef_with_rotation() {
-        let mut georef = GeoReference::new();
-        georef.eastings = 0.0;
-        georef.northings = 0.0;
-        // 90 degree rotation
-        georef.x_axis_abscissa = 0.0;
-        georef.x_axis_ordinate = 1.0;
-
-        let (e, n, _) = georef.local_to_map(10.0, 0.0, 0.0);
-        // After 90 degree rotation: (10, 0) -> (0, 10)
-        assert!(e.abs() < 1e-10);
-        assert!((n - 10.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_rtc_offset() {
-        let positions = vec![
-            500000.0f32,
-            5000000.0,
-            0.0,
-            500010.0,
-            5000010.0,
-            10.0,
-            500020.0,
-            5000020.0,
-            20.0,
-        ];
-
-        let offset = RtcOffset::from_positions(&positions);
-        assert!(offset.is_significant());
-        assert!((offset.x - 500010.0).abs() < 1.0);
-        assert!((offset.y - 5000010.0).abs() < 1.0);
-    }
-
-    #[test]
-    fn test_rtc_apply() {
-        let mut positions = vec![500000.0f32, 5000000.0, 0.0, 500010.0, 5000010.0, 10.0];
-
-        let offset = RtcOffset {
-            x: 500000.0,
-            y: 5000000.0,
-            z: 0.0,
-        };
-
-        offset.apply(&mut positions);
-
-        assert!((positions[0] - 0.0).abs() < 1e-5);
-        assert!((positions[1] - 0.0).abs() < 1e-5);
-        assert!((positions[3] - 10.0).abs() < 1e-5);
-        assert!((positions[4] - 10.0).abs() < 1e-5);
-    }
-}
+#[path = "georef_tests.rs"]
+mod georef_tests;

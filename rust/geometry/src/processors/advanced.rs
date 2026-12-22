@@ -7,11 +7,10 @@
 //! Handles IfcAdvancedBrep and IfcAdvancedBrepWithVoids.
 //! Delegates per-face processing to shared advanced_face module.
 
-use crate::{Error, Mesh, Result};
+use crate::{Mesh, Result, TessellationQuality};
 use ifc_lite_core::{DecodedEntity, EntityDecoder, IfcSchema, IfcType};
 
 use crate::router::GeometryProcessor;
-use super::advanced_face::process_advanced_face;
 
 /// AdvancedBrep processor
 /// Handles IfcAdvancedBrep and IfcAdvancedBrepWithVoids - NURBS/B-spline surfaces
@@ -24,61 +23,46 @@ impl AdvancedBrepProcessor {
     }
 }
 
+impl AdvancedBrepProcessor {
+    /// Mesh the Brep; `rtc_file_units` is removed from every face in f64
+    /// before f32 narrowing (#5698).
+    fn process_rebased(
+        entity: &DecodedEntity,
+        decoder: &mut EntityDecoder,
+        quality: TessellationQuality,
+        rtc_file_units: Option<(f64, f64, f64)>,
+    ) -> Result<Mesh> {
+        super::advanced_plan::lower_brep(entity, decoder, quality, rtc_file_units)?.evaluate()
+    }
+}
+
 impl GeometryProcessor for AdvancedBrepProcessor {
+    fn lower_owned(&self, entity: &DecodedEntity, decoder: &mut EntityDecoder,
+        quality: crate::TessellationQuality, rtc_file_units: Option<(f64, f64, f64)>)
+        -> Option<crate::Result<crate::program::OwnedConstructor>> {
+        use crate::program::constructor::Constructor;
+        Some(super::advanced_plan::lower_brep(entity, decoder, quality, rtc_file_units).map(|plan| crate::program::OwnedConstructor::new(Constructor::AdvancedBrep(plan))))
+    }
+
     fn process(
         &self,
         entity: &DecodedEntity,
         decoder: &mut EntityDecoder,
         _schema: &IfcSchema,
+        quality: TessellationQuality,
     ) -> Result<Mesh> {
-        // IfcAdvancedBrep attributes:
-        // 0: Outer (IfcClosedShell)
+        Self::process_rebased(entity, decoder, quality, None)
+    }
 
-        // Get the outer shell
-        let shell_attr = entity
-            .get(0)
-            .ok_or_else(|| Error::geometry("AdvancedBrep missing Outer shell".to_string()))?;
-
-        let shell = decoder
-            .resolve_ref(shell_attr)?
-            .ok_or_else(|| Error::geometry("Failed to resolve Outer shell".to_string()))?;
-
-        // Get faces from the shell (IfcClosedShell.CfsFaces)
-        let faces_attr = shell
-            .get(0)
-            .ok_or_else(|| Error::geometry("ClosedShell missing CfsFaces".to_string()))?;
-
-        let faces = faces_attr
-            .as_list()
-            .ok_or_else(|| Error::geometry("Expected face list".to_string()))?;
-
-        let mut all_positions = Vec::new();
-        let mut all_indices = Vec::new();
-
-        for face_ref in faces {
-            if let Some(face_id) = face_ref.as_entity_ref() {
-                let face = decoder.decode_by_id(face_id)?;
-
-                // Delegate to shared advanced face processing
-                let (positions, indices) = process_advanced_face(&face, decoder)?;
-
-                if !positions.is_empty() {
-                    // Merge into combined mesh
-                    let base_idx = (all_positions.len() / 3) as u32;
-                    all_positions.extend(positions);
-                    for idx in indices {
-                        all_indices.push(base_idx + idx);
-                    }
-                }
-            }
-        }
-
-        Ok(Mesh {
-            positions: all_positions,
-            normals: Vec::new(),
-            indices: all_indices,
-            rtc_applied: false,
-        })
+    fn process_in_rtc_frame(
+        &self,
+        entity: &DecodedEntity,
+        decoder: &mut EntityDecoder,
+        _schema: &IfcSchema,
+        quality: TessellationQuality,
+        rtc_file_units: (f64, f64, f64),
+    ) -> Option<Result<Mesh>> {
+        Some(Self::process_rebased(entity, decoder, quality, Some(rtc_file_units)))
     }
 
     fn supported_types(&self) -> Vec<IfcType> {
@@ -89,5 +73,73 @@ impl GeometryProcessor for AdvancedBrepProcessor {
 impl Default for AdvancedBrepProcessor {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Standalone B-spline surface processor.
+///
+/// Handles `IfcBSplineSurfaceWithKnots` and `IfcRationalBSplineSurfaceWithKnots`
+/// when they appear directly as items inside an `IfcShapeRepresentation` (e.g.
+/// a `Surface3D` rep), without being wrapped in an `IfcAdvancedFace`.
+pub struct BSplineSurfaceProcessor;
+
+impl BSplineSurfaceProcessor {
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Mesh the surface; `rtc_file_units` shifts the control net in f64
+    /// before f32 narrowing (#5698).
+    fn process_rebased(
+        entity: &DecodedEntity,
+        decoder: &mut EntityDecoder,
+        quality: TessellationQuality,
+        rtc_file_units: Option<(f64, f64, f64)>,
+    ) -> Result<Mesh> {
+        super::advanced_plan::lower_bspline_surface(entity, decoder, quality, rtc_file_units)?
+            .evaluate()
+    }
+}
+
+impl Default for BSplineSurfaceProcessor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GeometryProcessor for BSplineSurfaceProcessor {
+    fn lower_owned(&self, entity: &DecodedEntity, decoder: &mut EntityDecoder,
+        quality: crate::TessellationQuality, rtc_file_units: Option<(f64, f64, f64)>)
+        -> Option<crate::Result<crate::program::OwnedConstructor>> {
+        use crate::program::constructor::Constructor;
+        Some(super::advanced_plan::lower_bspline_surface(entity, decoder, quality, rtc_file_units).map(|plan| crate::program::OwnedConstructor::new(Constructor::BSplineSurface(plan))))
+    }
+
+    fn process(
+        &self,
+        entity: &DecodedEntity,
+        decoder: &mut EntityDecoder,
+        _schema: &IfcSchema,
+        quality: TessellationQuality,
+    ) -> Result<Mesh> {
+        Self::process_rebased(entity, decoder, quality, None)
+    }
+
+    fn process_in_rtc_frame(
+        &self,
+        entity: &DecodedEntity,
+        decoder: &mut EntityDecoder,
+        _schema: &IfcSchema,
+        quality: TessellationQuality,
+        rtc_file_units: (f64, f64, f64),
+    ) -> Option<Result<Mesh>> {
+        Some(Self::process_rebased(entity, decoder, quality, Some(rtc_file_units)))
+    }
+
+    fn supported_types(&self) -> Vec<IfcType> {
+        vec![
+            IfcType::IfcBSplineSurfaceWithKnots,
+            IfcType::IfcRationalBSplineSurfaceWithKnots,
+        ]
     }
 }

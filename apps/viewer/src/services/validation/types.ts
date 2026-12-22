@@ -14,6 +14,7 @@ export interface RuleContext {
   /** byType keys are normalized UPPERCASE (e.g. "IFCSITE"). */
   entitiesByType: Map<string, number[]>;
   getEntity: (expressId: number) => IfcEntity | undefined;
+  getTypeName: (expressId: number) => string;
   /** Returns expressIds for an entity type. Accepts any case. */
   getIdsOfType: (typeName: string) => number[];
   getAttr: (entity: IfcEntity, index: number) => IfcAttributeValue | undefined;

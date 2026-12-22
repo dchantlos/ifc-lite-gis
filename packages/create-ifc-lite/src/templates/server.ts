@@ -4,13 +4,14 @@
 
 import { mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import { getPackageVersion } from '../utils/config-fixers.js';
+import { writeServerClientFiles } from './server-client-files.js';
+import { getPinnedPackageVersion } from '../utils/config-fixers.js';
 
 /**
  * Scaffold a Docker-based IFC processing server with TypeScript client examples.
  */
 export function createServerTemplate(targetDir: string, projectName: string) {
-  const serverClientVersion = getPackageVersion('@ifc-lite/server-client');
+  const serverClientVersion = getPinnedPackageVersion('@ifc-lite/server-client');
 
   // docker-compose.yml - Production configuration
   writeFileSync(join(targetDir, 'docker-compose.yml'), `# IFC-Lite Server - Production Configuration
@@ -18,7 +19,7 @@ export function createServerTemplate(targetDir: string, projectName: string) {
 
 services:
   ifc-server:
-    image: ghcr.io/louistrue/ifc-lite-server:latest
+    image: ghcr.io/ltplus-ag/ifc-lite-server:latest
     container_name: ${projectName}-server
     ports:
       - "\${PORT:-3001}:8080"
@@ -51,7 +52,7 @@ volumes:
 
 services:
   ifc-server:
-    image: ghcr.io/louistrue/ifc-lite-server:latest
+    image: ghcr.io/ltplus-ag/ifc-lite-server:latest
     container_name: ${projectName}-server-dev
     ports:
       - "\${PORT:-3001}:8080"
@@ -176,6 +177,7 @@ cache
   writeFileSync(join(targetDir, 'package.json'), JSON.stringify({
     name: projectName,
     version: '0.1.0',
+    private: true,
     type: 'module',
     description: 'IFC processing server with TypeScript client',
     scripts: {
@@ -197,7 +199,7 @@ cache
       '@types/node': '^20.0.0',
     },
     optionalDependencies: {
-      'parquet-wasm': '^0.6.0',
+      'parquet-wasm': '^0.7.2',
       'apache-arrow': '^17.0.0',
     },
   }, null, 2));
@@ -222,274 +224,12 @@ cache
   // Create src directory
   mkdirSync(join(targetDir, 'src'));
 
-  // src/example.ts - Basic client example
-  writeFileSync(join(targetDir, 'src', 'example.ts'), `/**
- * IFC-Lite Server Client Example
- *
- * This example demonstrates how to use the IFC-Lite server to parse IFC files.
- * The server handles heavy geometry processing, caching, and streaming.
- *
- * Prerequisites:
- *   1. Start the server: docker compose up -d
- *   2. Run this example: npm run example
- */
-
-import { IfcServerClient } from '@ifc-lite/server-client';
-import { readFileSync, existsSync } from 'fs';
-
-// Server URL - matches docker-compose.yml port mapping
-const SERVER_URL = process.env.SERVER_URL || 'http://localhost:3001';
-
-async function main() {
-  // Initialize client
-  const client = new IfcServerClient({
-    baseUrl: SERVER_URL,
-    timeout: 300000, // 5 minutes for large files
-  });
-
-  // Check server health
-  console.log('Checking server health...');
-  try {
-    const health = await client.health();
-    console.log(\`Server status: \${health.status}\`);
-    console.log(\`Server version: \${health.version || 'unknown'}\`);
-  } catch (error) {
-    console.error('Failed to connect to server. Is it running?');
-    console.error('Start it with: docker compose up -d');
-    process.exit(1);
-  }
-
-  // Get IFC file path from command line or use default
-  const ifcPath = process.argv[2];
-
-  if (!ifcPath) {
-    console.log(\`
-Usage: npm run example <path-to-ifc-file>
-
-Example:
-  npm run example ./model.ifc
-
-The server will:
-  1. Check if the file is already cached (instant response)
-  2. If not cached, parse and process geometry
-  3. Cache the result for future requests
-  4. Return geometry data ready for rendering
-\`);
-    return;
-  }
-
-  if (!existsSync(ifcPath)) {
-    console.error(\`File not found: \${ifcPath}\`);
-    process.exit(1);
-  }
-
-  // Read IFC file
-  console.log(\`\\nParsing: \${ifcPath}\`);
-  const nodeBuffer = readFileSync(ifcPath);
-  const buffer = nodeBuffer.buffer.slice(
-    nodeBuffer.byteOffset,
-    nodeBuffer.byteOffset + nodeBuffer.byteLength,
-  ) as ArrayBuffer;
-  console.log(\`File size: \${(nodeBuffer.length / 1024 / 1024).toFixed(2)} MB\`);
-
-  // Parse with Parquet format (most efficient)
-  console.log('\\nSending to server...');
-  const startTime = performance.now();
-
-  try {
-    // Check if Parquet is available (optional dependency)
-    const parquetAvailable = await client.isParquetSupported();
-
-    if (parquetAvailable) {
-      console.log('Using Parquet format (15x smaller than JSON)');
-      const result = await client.parseParquet(buffer);
-
-      const elapsed = performance.now() - startTime;
-      console.log(\`\\nParsing complete in \${elapsed.toFixed(0)}ms\`);
-      console.log(\`  Cache key: \${result.cache_key.substring(0, 16)}...\`);
-      console.log(\`  Meshes: \${result.meshes.length}\`);
-      console.log(\`  Payload size: \${(result.parquet_stats.payload_size / 1024).toFixed(1)} KB\`);
-      console.log(\`  Decode time: \${result.parquet_stats.decode_time_ms}ms\`);
-
-      if (result.stats) {
-        console.log(\`\\nServer stats:\`);
-        console.log(\`  Parse time: \${result.stats.parse_time_ms}ms\`);
-        console.log(\`  Geometry time: \${result.stats.geometry_time_ms}ms\`);
-        console.log(\`  Total triangles: \${result.stats.total_triangles}\`);
-      }
-
-      // Show sample mesh data
-      if (result.meshes.length > 0) {
-        const mesh = result.meshes[0];
-        console.log(\`\\nSample mesh:\`);
-        console.log(\`  Express ID: \${mesh.express_id}\`);
-        console.log(\`  Vertices: \${mesh.positions.length / 3}\`);
-        console.log(\`  Triangles: \${mesh.indices.length / 3}\`);
-        console.log(\`  Color: rgba(\${mesh.color.join(', ')})\`);
-      }
-    } else {
-      // Fallback to JSON format
-      console.log('Parquet not available, using JSON format');
-      console.log('Install optional deps for smaller payloads: npm install parquet-wasm apache-arrow');
-
-      const result = await client.parse(buffer);
-
-      const elapsed = performance.now() - startTime;
-      console.log(\`\\nParsing complete in \${elapsed.toFixed(0)}ms\`);
-      console.log(\`  Cache key: \${result.cache_key.substring(0, 16)}...\`);
-      console.log(\`  Meshes: \${result.meshes.length}\`);
-    }
-  } catch (error) {
-    console.error('Parse failed:', error);
-    process.exit(1);
-  }
-}
-
-main().catch(console.error);
-`);
-
-  // src/example-stream.ts - Streaming example for large files
-  writeFileSync(join(targetDir, 'src', 'example-stream.ts'), `/**
- * IFC-Lite Server Streaming Example
- *
- * This example demonstrates streaming parsing for large IFC files.
- * Geometry batches are received progressively, enabling immediate rendering
- * while the server continues processing.
- *
- * Best for: Files > 50MB where you want progressive rendering
- *
- * Prerequisites:
- *   1. Start the server: docker compose up -d
- *   2. Install optional deps: npm install parquet-wasm apache-arrow
- *   3. Run: npm run example:stream <path-to-ifc>
- */
-
-import { IfcServerClient } from '@ifc-lite/server-client';
-import { readFileSync, existsSync } from 'fs';
-
-const SERVER_URL = process.env.SERVER_URL || 'http://localhost:3001';
-
-async function main() {
-  const client = new IfcServerClient({
-    baseUrl: SERVER_URL,
-    timeout: 600000, // 10 minutes for very large files
-  });
-
-  // Check server
-  try {
-    await client.health();
-    console.log('Server connected');
-  } catch {
-    console.error('Server not available. Start with: docker compose up -d');
-    process.exit(1);
-  }
-
-  const ifcPath = process.argv[2];
-  if (!ifcPath || !existsSync(ifcPath)) {
-    console.log('Usage: npm run example:stream <path-to-ifc-file>');
-    process.exit(1);
-  }
-
-  const nodeBuffer = readFileSync(ifcPath);
-  const buffer = nodeBuffer.buffer.slice(
-    nodeBuffer.byteOffset,
-    nodeBuffer.byteOffset + nodeBuffer.byteLength,
-  ) as ArrayBuffer;
-  console.log(\`\\nStreaming: \${ifcPath} (\${(nodeBuffer.length / 1024 / 1024).toFixed(1)} MB)\`);
-
-  // Check Parquet support
-  const parquetAvailable = await client.isParquetSupported();
-  if (!parquetAvailable) {
-    console.error('Streaming requires parquet-wasm and apache-arrow.');
-    console.error('Install with: npm install parquet-wasm apache-arrow');
-    process.exit(1);
-  }
-
-  const startTime = performance.now();
-  let totalMeshes = 0;
-  let batchCount = 0;
-
-  try {
-    // Stream with batch callback
-    const result = await client.parseParquetStream(buffer, (batch) => {
-      batchCount++;
-      totalMeshes += batch.meshes.length;
-
-      // In a real app, you would render each batch immediately
-      console.log(
-        \`  Batch #\${batch.batch_number}: +\${batch.meshes.length} meshes \` +
-        \`(decode: \${batch.decode_time_ms.toFixed(0)}ms) - Total: \${totalMeshes}\`
-      );
-    });
-
-    const elapsed = performance.now() - startTime;
-    console.log(\`\\nStreaming complete!\`);
-    console.log(\`  Total time: \${elapsed.toFixed(0)}ms\`);
-    console.log(\`  Batches received: \${batchCount}\`);
-    console.log(\`  Total meshes: \${result.total_meshes}\`);
-    console.log(\`  Cache key: \${result.cache_key.substring(0, 16)}...\`);
-
-    if (result.stats) {
-      console.log(\`\\nServer processing:\`);
-      console.log(\`  Parse: \${result.stats.parse_time_ms}ms\`);
-      console.log(\`  Geometry: \${result.stats.geometry_time_ms}ms\`);
-      console.log(\`  Triangles: \${result.stats.total_triangles}\`);
-    }
-
-    // Optionally fetch full data model for properties panel
-    console.log(\`\\nFetching data model for properties...\`);
-    const dataModel = await client.fetchDataModel(result.cache_key);
-    if (dataModel) {
-      console.log(\`  Data model size: \${(dataModel.byteLength / 1024).toFixed(1)} KB\`);
-    }
-
-  } catch (error) {
-    console.error('Streaming failed:', error);
-    process.exit(1);
-  }
-}
-
-main().catch(console.error);
-`);
-
-  // src/index.ts - Library re-export for custom integrations
-  writeFileSync(join(targetDir, 'src', 'index.ts'), `/**
- * ${projectName} - IFC Processing Server Client
- *
- * Re-exports the IFC-Lite server client for custom integrations.
- * See example.ts and example-stream.ts for usage examples.
- */
-
-import { IfcServerClient } from '@ifc-lite/server-client';
-
-export { IfcServerClient } from '@ifc-lite/server-client';
-export type {
-  ServerConfig,
-  ParseResponse,
-  ParquetParseResponse,
-  StreamEvent,
-  HealthResponse,
-  MetadataResponse,
-} from '@ifc-lite/server-client';
-
-// Default server URL
-export const DEFAULT_SERVER_URL = 'http://localhost:3001';
-
-/**
- * Create a pre-configured client for the local Docker server.
- */
-export function createLocalClient(options?: { timeout?: number }) {
-  return new IfcServerClient({
-    baseUrl: process.env.SERVER_URL || DEFAULT_SERVER_URL,
-    timeout: options?.timeout ?? 300000,
-  });
-}
-`);
+  writeServerClientFiles(targetDir, projectName);
 
   // README.md
   writeFileSync(join(targetDir, 'README.md'), `# ${projectName}
 
-IFC processing server using [IFC-Lite](https://github.com/louistrue/ifc-lite).
+IFC processing server using [IFC-Lite](https://github.com/LTplus-AG/ifc-lite).
 
 ## Quick Start
 
@@ -498,7 +238,7 @@ IFC processing server using [IFC-Lite](https://github.com/louistrue/ifc-lite).
 docker compose up -d
 
 # 2. Install client dependencies
-npm install
+npm ci
 
 # 3. Run the example (replace with your IFC file)
 npm run example ./your-model.ifc
@@ -600,8 +340,8 @@ The Docker image works on any container platform:
 
 \`\`\`bash
 # Pull and run
-docker pull ghcr.io/louistrue/ifc-lite-server:latest
-docker run -p 8080:8080 -v ifc-cache:/app/cache ghcr.io/louistrue/ifc-lite-server
+docker pull ghcr.io/ltplus-ag/ifc-lite-server:latest
+docker run -p 8080:8080 -v ifc-cache:/app/cache ghcr.io/ltplus-ag/ifc-lite-server
 \`\`\`
 
 ### Environment Variables
@@ -618,9 +358,9 @@ RUST_LOG=info
 
 ## Learn More
 
-- [IFC-Lite Documentation](https://louistrue.github.io/ifc-lite/)
-- [Server API Reference](https://louistrue.github.io/ifc-lite/api/server/)
-- [GitHub Repository](https://github.com/louistrue/ifc-lite)
+- [IFC-Lite Documentation](https://ifclite.dev/docs/)
+- [Server Guide](https://ifclite.dev/docs/guide/server/)
+- [GitHub Repository](https://github.com/LTplus-AG/ifc-lite)
 `);
 
   console.log('  Created docker-compose.yml');

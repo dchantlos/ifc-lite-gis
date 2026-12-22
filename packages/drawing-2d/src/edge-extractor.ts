@@ -12,26 +12,59 @@
  */
 
 import type { MeshData } from '@ifc-lite/geometry';
-import type { Vec3, EdgeData, Point2D, DrawingLine, LineCategory } from './types.js';
+import type { Vec3, EdgeData, DrawingLine, SectionPlaneConfig } from './types.js';
+import { weldVertices, computeFaceNormal } from './edge-weld.js';
+import { smoothOutlineCorner } from './smooth-silhouette.js';
+import { meshWindingSign } from './mesh-winding.js';
 import {
   vec3,
-  vec3Sub,
-  vec3Cross,
   vec3Normalize,
   vec3Dot,
-  vec3Length,
+  vec3Lerp,
   EPSILON,
-  projectTo2D,
 } from './math.js';
+
+/**
+ * Clip a segment to the depth window `[lo, hi]` in flip-adjusted depth.
+ * `d0`/`d1` are the endpoint depths; returns the `[t0, t1]` parameter range
+ * (0 = start, 1 = end) inside the window, or `null` if the segment is entirely
+ * outside it. A segment parallel to the plane is in-or-out as a whole.
+ */
+function clipSegmentDepth(d0: number, d1: number, lo: number, hi: number): [number, number] | null {
+  const dd = d1 - d0;
+  if (Math.abs(dd) < 1e-12) {
+    return d0 >= lo && d0 <= hi ? [0, 1] : null;
+  }
+  const ta = (lo - d0) / dd;
+  const tb = (hi - d0) / dd;
+  const t0 = Math.max(0, Math.min(ta, tb));
+  const t1 = Math.min(1, Math.max(ta, tb));
+  return t0 <= t1 ? [t0, t1] : null;
+}
+import { type ProjectionBandDepths, classifySegmentBand, bandVisibility } from './projection-bands.js';
+import { projectPointForPlane, signedDepth } from './projection-depth.js';
+
+/**
+ * Dot-product deadband for the silhouette test (issue #979).
+ *
+ * A silhouette edge separates a face that is front-facing (normal points
+ * toward the viewer, `dot < -ε`) from one that is NOT front-facing. For an
+ * axis-aligned box viewed straight down — the common floor-plan case — the top
+ * face is front-facing while the four side faces are exactly perpendicular
+ * (`dot ≈ 0`); the footprint outline is precisely the top-vs-side edges, so
+ * "not front-facing" must include the perpendicular (deadband) faces, not just
+ * strictly-back ones.
+ *
+ * The deadband must be larger than f32 normal noise so two perpendicular side
+ * faces (`dot ≈ 0`) are classified identically and their shared vertical edge
+ * doesn't flicker as a spurious silhouette. 1e-4 (~0.006°) absorbs the noise
+ * without excluding any genuinely tilted face (e.g. a pitched roof).
+ */
+const SILHOUETTE_EPSILON = 1e-4;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // TYPES
 // ═══════════════════════════════════════════════════════════════════════════
-
-interface EdgeKey {
-  minIdx: number;
-  maxIdx: number;
-}
 
 interface EdgeInfo {
   v0Idx: number;
@@ -52,44 +85,74 @@ export class EdgeExtractor {
   }
 
   /**
-   * Extract all feature edges from a mesh
+   * Extract all feature edges from a mesh; with `options.outlineView`, also smooth edges on a curved outline seen along it.
    */
-  extractEdges(mesh: MeshData): EdgeData[] {
-    const { positions, indices, expressId, ifcType, modelIndex } = mesh;
+  extractEdges(mesh: MeshData, options?: { outlineView?: Vec3; preserveNormals?: boolean }): EdgeData[] {
+    const { positions, indices, expressId, ifcType, modelIndex, origin } = mesh;
+
+    // Weld coincident vertices first (issue #8161): adjacency is keyed by the
+    // weld representative, so per-face duplicates share their edges.
+    const { rep, tolerance } = weldVertices(positions);
 
     // Build edge-to-face adjacency map
-    const edgeMap = new Map<string, EdgeInfo>();
+    const edgeMap = new Map<number, EdgeInfo>();
     const faceNormals: Vec3[] = [];
+    const faceVertices: number[] = [];
+    const vertexCount = positions.length / 3;
 
-    const triangleCount = indices.length / 3;
+    const triangleCount = Math.floor(indices.length / 3);
 
     // First pass: compute face normals and build edge adjacency
     for (let t = 0; t < triangleCount; t++) {
-      const i0 = indices[t * 3];
-      const i1 = indices[t * 3 + 1];
-      const i2 = indices[t * 3 + 2];
+      const r0 = rep[indices[t * 3]];
+      const r1 = rep[indices[t * 3 + 1]];
+      const r2 = rep[indices[t * 3 + 2]];
 
-      // Get vertices
-      const v0 = this.getVertex(positions, i0);
-      const v1 = this.getVertex(positions, i1);
-      const v2 = this.getVertex(positions, i2);
+      // A triangle that welds down to a segment or a point has no face.
+      if (r0 === r1 || r1 === r2 || r2 === r0) continue;
 
-      // Compute face normal
-      const faceNormal = this.computeFaceNormal(v0, v1, v2);
+      // Face normal from the triangle's own (welded) corners, in the LOCAL
+      // frame: `origin` is a translation and cannot change a normal.
+      const faceNormal = computeFaceNormal(positions, r0, r1, r2, tolerance);
+      // Zero-area (collinear within tolerance) triangle: skip it rather than
+      // let it register as a second face with a meaningless normal.
+      if (!faceNormal) continue;
+
+      const face = faceNormals.length;
       faceNormals.push(faceNormal);
+      faceVertices.push(r0, r1, r2);
 
-      // Register edges
-      this.registerEdge(edgeMap, i0, i1, t);
-      this.registerEdge(edgeMap, i1, i2, t);
-      this.registerEdge(edgeMap, i2, i0, t);
+      this.registerEdge(edgeMap, vertexCount, r0, r1, face);
+      this.registerEdge(edgeMap, vertexCount, r1, r2, face);
+      this.registerEdge(edgeMap, vertexCount, r2, r0, face);
+    }
+
+    // Orient solids outward before classification (issue #2682). The silhouette
+    // test is NOT symmetric under a global winding flip: it keeps an edge whose
+    // faces differ in "is front-facing", and the deadband lumps perpendicular
+    // faces in with back-facing ones. For an outward-wound box in plan that
+    // yields the TOP rim; flip the winding and the same test yields the BOTTOM
+    // rim instead — the far side of the solid. Both project to the same square,
+    // so the defect hides until the far rim falls outside the projection band,
+    // at which point the line work is simply GONE (a blank sheet, produced
+    // successfully). Callers that already oriented a mesh (such as pre-oriented
+    // roof plans) opt out via `preserveNormals: true` so an open shell's
+    // `indices[0]`-dependent volume sum cannot undo their orientation.
+    if (!options?.preserveNormals && meshWindingSign(positions, indices) < 0) {
+      for (let f = 0; f < faceNormals.length; f++) {
+        const n = faceNormals[f];
+        faceNormals[f] = vec3(-n.x, -n.y, -n.z);
+      }
     }
 
     // Second pass: classify edges
     const edges: EdgeData[] = [];
+    const fold = options?.outlineView && { view: vec3Normalize(options.outlineView), epsilon: SILHOUETTE_EPSILON, positions, faceVertices,
+      normals: faceNormals, creaseCos: Math.cos(this.creaseAngle), edges: edgeMap, vertexCount };
 
     for (const [, edgeInfo] of edgeMap) {
-      const v0 = this.getVertex(positions, edgeInfo.v0Idx);
-      const v1 = this.getVertex(positions, edgeInfo.v1Idx);
+      const v0 = this.getVertex(positions, edgeInfo.v0Idx, origin);
+      const v1 = this.getVertex(positions, edgeInfo.v1Idx, origin);
 
       let face0Normal: Vec3 | null = null;
       let face1Normal: Vec3 | null = null;
@@ -114,35 +177,15 @@ export class EdgeExtractor {
         }
       }
 
-      // Only include non-smooth edges
-      if (type !== 'smooth') {
+      if (type !== 'smooth' || (fold && smoothOutlineCorner(fold, edgeInfo, dihedralAngle) >= 0)) {
         edges.push({
-          v0,
-          v1,
-          face0Normal,
-          face1Normal,
-          dihedralAngle,
-          type,
-          entityId: expressId,
-          ifcType: ifcType || 'Unknown',
-          modelIndex: modelIndex || 0,
+          v0, v1, face0Normal, face1Normal, dihedralAngle, type,
+          entityId: expressId, ifcType: ifcType || 'Unknown', modelIndex: modelIndex || 0,
         });
       }
     }
 
     return edges;
-  }
-
-  /**
-   * Extract edges from multiple meshes
-   */
-  extractEdgesFromMeshes(meshes: MeshData[]): EdgeData[] {
-    const allEdges: EdgeData[] = [];
-    for (const mesh of meshes) {
-      const edges = this.extractEdges(mesh);
-      allEdges.push(...edges);
-    }
-    return allEdges;
   }
 
   /**
@@ -153,8 +196,8 @@ export class EdgeExtractor {
     const normalizedView = vec3Normalize(viewDirection);
 
     return edges.filter((edge) => {
-      // Boundary edges are always silhouettes
-      if (edge.type === 'boundary') {
+      // Boundary edges are always silhouettes, smooth ones only come on the outline (`extractEdges`).
+      if (edge.type === 'boundary' || edge.type === 'smooth') {
         return true;
       }
 
@@ -166,132 +209,126 @@ export class EdgeExtractor {
       const dot0 = vec3Dot(edge.face0Normal, normalizedView);
       const dot1 = vec3Dot(edge.face1Normal, normalizedView);
 
-      // Silhouette: one face toward viewer (dot < 0), one away (dot > 0)
-      return (dot0 < 0) !== (dot1 < 0);
+      // Silhouette: exactly one adjacent face is front-facing (normal toward
+      // the viewer). "Not front-facing" deliberately includes perpendicular
+      // (deadband) faces so the top-vs-side outline edges of an axis-aligned
+      // box survive, while two perpendicular side faces (both not-front) don't
+      // flicker into a spurious silhouette under f32 noise. See
+      // SILHOUETTE_EPSILON.
+      const front0 = dot0 < -SILHOUETTE_EPSILON;
+      const front1 = dot1 < -SILHOUETTE_EPSILON;
+      return front0 !== front1;
     });
   }
 
   /**
-   * Convert edges to 2D drawing lines
+   * Convert silhouette edges into band-classified construction-projection
+   * lines (issue #979). Each edge is classified by its own endpoints:
+   *  - below the cut → `visibility: 'visible'` (thin solid)
+   *  - above the cut → `visibility: 'hidden'`  (dashed)
+   *  - outside both bands → dropped
+   *
+   * Projection uses the SAME basis as the section cutter
+   * (`projectPointForPlane`), so silhouette lines coincide with cut polygons.
+   * Emitted as `category: 'projection'` (the issue's "thin solid projected
+   * edge"), not the heavier `silhouette` weight.
    */
-  edgesToDrawingLines(
+  edgesToProjectionLines(
     edges: EdgeData[],
-    axis: 'x' | 'y' | 'z',
-    flipped: boolean,
-    category: LineCategory,
-    sectionPosition: number
+    plane: SectionPlaneConfig,
+    depths: ProjectionBandDepths,
   ): DrawingLine[] {
-    return edges.map((edge) => {
-      const start = projectTo2D(edge.v0, axis, flipped);
-      const end = projectTo2D(edge.v1, axis, flipped);
+    const lines: DrawingLine[] = [];
+    // Band window in flip-adjusted depth: visible [-below, 0] ∪ overhead [0, above].
+    const windowLo = -depths.below;
+    const windowHi = depths.above;
 
-      // Compute depth as distance from section plane
-      const depthAxis = axis;
-      const depth = Math.min(
-        Math.abs(edge.v0[depthAxis] - sectionPosition),
-        Math.abs(edge.v1[depthAxis] - sectionPosition)
-      );
+    for (const edge of edges) {
+      const d0 = signedDepth(edge.v0, plane);
+      const d1 = signedDepth(edge.v1, plane);
 
-      return {
+      // Clip the 3D segment to the band window first, so a long sloped roof /
+      // stair / ramp edge with only a small in-band overlap doesn't get
+      // projected full-length outside the configured projection window.
+      const clip = clipSegmentDepth(d0, d1, windowLo, windowHi);
+      if (!clip) continue;
+
+      const a = vec3Lerp(edge.v0, edge.v1, clip[0]);
+      const b = vec3Lerp(edge.v0, edge.v1, clip[1]);
+
+      const visibility = bandVisibility(classifySegmentBand(a, b, plane, depths));
+      if (visibility === null) continue;
+
+      const start = projectPointForPlane(a, plane);
+      const end = projectPointForPlane(b, plane);
+
+      // Skip degenerate (zero-length) projected segments.
+      if (Math.abs(start.x - end.x) < EPSILON && Math.abs(start.y - end.y) < EPSILON) {
+        continue;
+      }
+
+      // Flip-adjusted depths at the clipped endpoints: signedDepth is affine
+      // along the segment, so lerp d0/d1 by the clip parameters.
+      const dA = d0 + (d1 - d0) * clip[0];
+      const dB = d0 + (d1 - d0) * clip[1];
+
+      lines.push({
+        // A curved outline: its own mesh's occluders are added by `addOwnOccluders` (`smooth-silhouette.ts`).
+        ...(edge.type === 'smooth' && { ownOccluders: [] }),
         line: { start, end },
-        category,
-        visibility: 'visible' as const,
+        category: 'projection',
+        visibility,
         entityId: edge.entityId,
         ifcType: edge.ifcType,
         modelIndex: edge.modelIndex,
-        depth,
-      };
-    });
-  }
+        // Per-endpoint VIEW depth (issue #2639, see projection-bands.ts):
+        // negated flip-adjusted depth, clamped at the cut plane. The
+        // classifier lerps depth..depthEnd along the line.
+        depth: Math.max(0, -dA),
+        depthEnd: Math.max(0, -dB),
+      });
+    }
 
-  /**
-   * Filter edges that are within a depth range from the section plane.
-   * Includes edges where:
-   * - Either endpoint is within range
-   * - The edge crosses through the depth band (one endpoint before, one after)
-   */
-  filterEdgesByDepth(
-    edges: EdgeData[],
-    axis: 'x' | 'y' | 'z',
-    sectionPosition: number,
-    maxDepth: number,
-    flipped: boolean
-  ): EdgeData[] {
-    return edges.filter((edge) => {
-      const d0 = edge.v0[axis] - sectionPosition;
-      const d1 = edge.v1[axis] - sectionPosition;
-
-      // Define the valid depth range
-      // When not flipped: [0, maxDepth] (positive direction from plane)
-      // When flipped: [-maxDepth, 0] (negative direction from plane)
-      const rangeMin = flipped ? -maxDepth : 0;
-      const rangeMax = flipped ? 0 : maxDepth;
-
-      // Check if endpoints are within range
-      const inRange0 = d0 >= rangeMin && d0 <= rangeMax;
-      const inRange1 = d1 >= rangeMin && d1 <= rangeMax;
-
-      // Check if edge crosses the depth band
-      // This happens when one endpoint is before rangeMin and the other is after rangeMax
-      const crossesBand = (d0 < rangeMin && d1 > rangeMax) || (d1 < rangeMin && d0 > rangeMax);
-
-      return inRange0 || inRange1 || crossesBand;
-    });
+    return lines;
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
   // PRIVATE HELPERS
   // ═══════════════════════════════════════════════════════════════════════════
 
-  private getVertex(positions: Float32Array, index: number): Vec3 {
+  private getVertex(
+    positions: Float32Array,
+    index: number,
+    origin?: [number, number, number],
+  ): Vec3 {
     const base = index * 3;
-    return vec3(positions[base], positions[base + 1], positions[base + 2]);
-  }
-
-  private computeFaceNormal(v0: Vec3, v1: Vec3, v2: Vec3): Vec3 {
-    const edge1 = vec3Sub(v1, v0);
-    const edge2 = vec3Sub(v2, v0);
-    const cross = vec3Cross(edge1, edge2);
-    return vec3Normalize(cross);
+    return origin
+      ? vec3(
+          positions[base] + origin[0],
+          positions[base + 1] + origin[1],
+          positions[base + 2] + origin[2],
+        )
+      : vec3(positions[base], positions[base + 1], positions[base + 2]);
   }
 
   private registerEdge(
-    edgeMap: Map<string, EdgeInfo>,
-    idx0: number,
-    idx1: number,
+    edgeMap: Map<number, EdgeInfo>,
+    vertexCount: number,
+    rep0: number,
+    rep1: number,
     faceIndex: number
   ): void {
-    // Use canonical edge key (smaller index first)
-    const minIdx = Math.min(idx0, idx1);
-    const maxIdx = Math.max(idx0, idx1);
-    const key = `${minIdx}:${maxIdx}`;
+    // Canonical key over weld representatives (smaller first). Exact for any
+    // vertex count below 2^26.5, far beyond a single element's mesh.
+    const minIdx = Math.min(rep0, rep1);
+    const maxIdx = Math.max(rep0, rep1);
+    const key = minIdx * vertexCount + maxIdx;
 
-    if (!edgeMap.has(key)) {
-      edgeMap.set(key, {
-        v0Idx: minIdx,
-        v1Idx: maxIdx,
-        faceIndices: [],
-      });
+    let info = edgeMap.get(key);
+    if (!info) {
+      info = { v0Idx: minIdx, v1Idx: maxIdx, faceIndices: [] };
+      edgeMap.set(key, info);
     }
-    edgeMap.get(key)!.faceIndices.push(faceIndex);
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// UTILITY FUNCTIONS
-// ═══════════════════════════════════════════════════════════════════════════
-
-/**
- * Get view direction from section axis
- */
-export function getViewDirection(axis: 'x' | 'y' | 'z', flipped: boolean): Vec3 {
-  const sign = flipped ? 1 : -1;
-  switch (axis) {
-    case 'x':
-      return { x: sign, y: 0, z: 0 };
-    case 'y':
-      return { x: 0, y: sign, z: 0 };
-    case 'z':
-      return { x: 0, y: 0, z: sign };
+    info.faceIndices.push(faceIndex);
   }
 }

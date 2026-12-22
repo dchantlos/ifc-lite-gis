@@ -11,7 +11,7 @@ The fastest way to get started is using the `create-ifc-lite` CLI:
     ```bash
     npx create-ifc-lite my-app
     cd my-app
-    npm install
+    npm ci
     npm run parse sample.ifc
     ```
 
@@ -20,7 +20,7 @@ The fastest way to get started is using the `create-ifc-lite` CLI:
     ```bash
     npx create-ifc-lite my-viewer --template react
     cd my-viewer
-    npm install
+    npm ci
     npm run dev
     ```
 
@@ -29,7 +29,7 @@ The fastest way to get started is using the `create-ifc-lite` CLI:
     ```bash
     npx create-ifc-lite my-viewer --template threejs
     cd my-viewer
-    npm install
+    npm ci
     npm run dev
     ```
 
@@ -38,7 +38,7 @@ The fastest way to get started is using the `create-ifc-lite` CLI:
     ```bash
     npx create-ifc-lite my-viewer --template babylonjs
     cd my-viewer
-    npm install
+    npm ci
     npm run dev
     ```
 
@@ -47,6 +47,7 @@ The fastest way to get started is using the `create-ifc-lite` CLI:
     ```bash
     npx create-ifc-lite my-backend --template server
     cd my-backend
+    npm ci
     npm run server:start
     npm run example sample.ifc
     ```
@@ -56,7 +57,7 @@ The fastest way to get started is using the `create-ifc-lite` CLI:
     ```bash
     npx create-ifc-lite my-backend --template server-native
     cd my-backend
-    npm install
+    npm ci
     npm run server:start
     ```
 
@@ -125,31 +126,42 @@ The fastest way to get started is using the `create-ifc-lite` CLI:
 
 ### Available Packages
 
+IFClite is published as many small packages under the `@ifc-lite/*` scope; install only what you need. The most commonly used:
+
 #### Core Packages
 
-| Package | Description | Size |
-|---------|-------------|------|
-| `@ifc-lite/parser` | IFC4 parsing, entity extraction, schema registry | ~45 KB |
-| `@ifc-lite/ifcx` | IFC5 (IFCX) JSON format parser | ~20 KB |
-| `@ifc-lite/geometry` | Geometry processing (WASM bridge) | ~30 KB |
-| `@ifc-lite/renderer` | WebGPU rendering pipeline | ~25 KB |
-| `@ifc-lite/data` | Columnar data structures | ~10 KB |
+| Package | Description |
+|---------|-------------|
+| `@ifc-lite/parser` | IFC STEP parsing (IFC2X3 / IFC4 / IFC4X3), entity extraction, schema registry |
+| `@ifc-lite/ifcx` | IFC5 (IFCX) JSON format parser |
+| `@ifc-lite/geometry` | Geometry processing (WASM bridge) |
+| `@ifc-lite/renderer` | WebGPU rendering pipeline |
+| `@ifc-lite/data` | Columnar data structures |
 
 #### Server Packages
 
-| Package | Description | Size |
-|---------|-------------|------|
-| `@ifc-lite/server-client` | Server SDK with caching & streaming | ~15 KB |
-| `@ifc-lite/server-bin` | Native server binary wrapper | ~5 KB |
+| Package | Description |
+|---------|-------------|
+| `@ifc-lite/server-client` | Server SDK with caching and streaming |
+| `@ifc-lite/server-bin` | Native server binary wrapper |
 
 #### Additional Packages
 
-| Package | Description | Size |
-|---------|-------------|------|
-| `@ifc-lite/query` | Fluent API & SQL queries | ~15 KB |
-| `@ifc-lite/cache` | Binary cache format (.ifc-lite) | ~12 KB |
-| `@ifc-lite/spatial` | Spatial indexing & culling | ~8 KB |
-| `@ifc-lite/export` | Export (glTF, Parquet, CSV) | ~20 KB |
+| Package | Description |
+|---------|-------------|
+| `@ifc-lite/query` | Fluent query API |
+| `@ifc-lite/cache` | Binary cache format (.ifc-lite) |
+| `@ifc-lite/spatial` | Spatial indexing and culling |
+| `@ifc-lite/export` | Export (glTF, IFC STEP, Parquet, CSV) |
+| `@ifc-lite/cli` | `ifc-lite` terminal toolkit (see the [CLI guide](cli.md)) |
+| `@ifc-lite/sdk` | High-level `bim` scripting SDK used by the CLI |
+| `@ifc-lite/ids` | IDS validation |
+| `@ifc-lite/bcf` | BCF collaboration files |
+| `@ifc-lite/mutations` | Property/attribute editing |
+| `@ifc-lite/clash` | Clash detection engine |
+| `@ifc-lite/drawing-2d` | 2D drawing generation |
+
+See the [TypeScript API Reference](../api/typescript.md) for the documented API surface.
 
 ## Server Installation
 
@@ -157,17 +169,17 @@ The fastest way to get started is using the `create-ifc-lite` CLI:
 
 ```bash
 # Run the official container
-docker run -p 3001:8080 ghcr.io/louistrue/ifc-lite-server
+docker run -p 3001:8080 ghcr.io/ltplus-ag/ifc-lite-server
 
 # With persistent cache
-docker run -p 3001:8080 -v ifc-cache:/app/cache ghcr.io/louistrue/ifc-lite-server
+docker run -p 3001:8080 -v ifc-cache:/app/cache ghcr.io/ltplus-ag/ifc-lite-server
 
 # With environment configuration
 docker run -p 3001:8080 \
   -e RUST_LOG=info \
   -e MAX_FILE_SIZE_MB=500 \
   -e WORKER_THREADS=8 \
-  ghcr.io/louistrue/ifc-lite-server
+  ghcr.io/ltplus-ag/ifc-lite-server
 ```
 
 ### Option 2: Native Binary
@@ -183,77 +195,65 @@ ifc-lite-server
 npx @ifc-lite/server-bin
 ```
 
-**Environment Variables:**
+**Environment Variables** (the most common ones; the full list, including
+`CORS_ORIGINS`, `IFC_SERVER_API_TOKEN` and the memory/admission knobs, is in the
+[Server guide](server.md#environment-variables)):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | 8080 | Server port |
 | `RUST_LOG` | info | Log level (error, warn, info, debug) |
 | `MAX_FILE_SIZE_MB` | 500 | Maximum upload size |
-| `WORKER_THREADS` | CPU cores | Parallel processing threads |
-| `CACHE_DIR` | ./.cache | Cache directory |
+| `WORKER_THREADS` | CPU cores (4 in the Docker image) | Parallel processing threads |
+| `CACHE_DIR` | `./.cache` (`/app/cache` in Docker) | Cache directory |
 | `REQUEST_TIMEOUT_SECS` | 300 | Request timeout |
 | `INITIAL_BATCH_SIZE` | 100 | Streaming initial batch |
 | `MAX_BATCH_SIZE` | 1000 | Streaming max batch |
-| `CACHE_MAX_AGE_DAYS` | 7 | Cache retention |
+| `CACHE_MAX_AGE_DAYS` | 7 | Days until a cache entry expires (`0` = never) |
 
 ### Option 3: Build from Source
 
+From the repository root (the server is a workspace member, so the binary lands in the root `target/` directory):
+
 ```bash
-cd apps/server
-cargo build --release
+cargo build --release -p ifc-lite-server
 ./target/release/ifc-lite-server
 ```
 
 ## Rust Installation
 
-Add to your `Cargo.toml`:
-
-```toml
-[dependencies]
-ifc-lite-core = "1.2"
-ifc-lite-geometry = "1.2"
-```
-
-Or install via cargo:
+Use Cargo to add the crates to your project's `Cargo.toml`:
 
 ```bash
 cargo add ifc-lite-core ifc-lite-geometry
 ```
 
-## Desktop App (Tauri)
+Additional crates: `ifc-lite-processing` (streaming/entity scan), `ifc-lite-export` (glTF/IFC5 export), and `ifc-lite-clash` (clash detection).
 
-Build and run the native desktop application:
+The `ifc-build-cache` CLI, which builds the `.ifclite` cache natively, installs from the repository instead of crates.io: see [Native Cache Builder](native-cache.md#installation).
+
+## Python Installation
+
+Native geometry tessellation for Python (no Node, no WASM) is published as [`ifclite-geom`](https://pypi.org/project/ifclite-geom/):
 
 ```bash
-# Clone the repository
-GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/louistrue/ifc-lite.git
-cd ifc-lite
-
-# Install dependencies
-pnpm install
-
-# Development mode
-cd apps/desktop
-pnpm dev
-
-# Build for current platform
-pnpm build
-
-# Build for specific platforms
-pnpm build:windows   # Windows (.exe, .msi)
-pnpm build:macos     # macOS (.app, .dmg)
-pnpm build:linux     # Linux (.deb, .AppImage)
+pip install ifclite-geom
 ```
+
+Prebuilt wheels ship for CPython 3.9+ on Linux (x86_64, aarch64), macOS (Apple silicon and Intel), and Windows (x64). See `rust/python/README.md` in the repository for the API.
+
+## Desktop App (Tauri)
+
+ifc-lite no longer ships its own desktop app. The published `@ifc-lite/*` packages still support native desktop targets (via the platform bridge in `@ifc-lite/geometry`), so you can build your own native Tauri app on top of them. See the [Building for Desktop](desktop.md) guide for a step-by-step walkthrough.
 
 If you need large IFC benchmark fixtures, fetch only the specific files you plan to use:
 
 ```bash
-git lfs pull --include="tests/models/ara3d/AC20-FZK-Haus.ifc"
+pnpm fixtures tests/models/ara3d/AC20-FZK-Haus.ifc
 ```
 
-!!! note "Prerequisites for Desktop Build"
-    Building the desktop app requires the Rust toolchain. See [Tauri Prerequisites](https://v2.tauri.app/start/prerequisites/).
+!!! note "Prerequisites for a Desktop Build"
+    Building a desktop app on the packages requires the Rust toolchain. See [Tauri Prerequisites](https://v2.tauri.app/start/prerequisites/).
 
 ### Desktop vs Web Comparison
 
@@ -269,44 +269,45 @@ git lfs pull --include="tests/models/ara3d/AC20-FZK-Haus.ifc"
 
 ### Prerequisites
 
-- **Node.js** 18.0 or higher
-- **pnpm** 8.0 or higher
-- **Rust** toolchain (stable) - only for WASM/desktop builds
+- **Node.js** 22.13+ or 24.x (`engines` in `package.json`)
+- **pnpm** 10 (pinned via `packageManager: pnpm@10.8.1`; `corepack enable` picks it up)
+- **Rust** toolchain (the pinned nightly in `rust-toolchain.toml`, installed automatically by `rustup`) - only for WASM builds (and your own desktop builds, if any)
 
 ### Clone and Build
 
 ```bash
-# Clone the repository
-GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/louistrue/ifc-lite.git
+# Clone the repository (no Git LFS: fixtures are fetched on demand)
+git clone https://github.com/LTplus-AG/ifc-lite.git
 cd ifc-lite
 
 # Install dependencies
 pnpm install
 
-# Build all packages (uses pre-built WASM)
+# Build all packages (rebuilds WASM when wasm-pack is installed)
 pnpm build
 
 # Start the viewer
 pnpm dev
 ```
 
-!!! tip "No Rust Required for Development"
-    WASM binaries are pre-built and committed to the repository. You only need Rust if you're modifying the core parsing/geometry code.
+!!! tip "Type-checking without Rust"
+    The generated WASM type declarations are committed, so type-checking does
+    not require Rust. The WASM runtime itself is gitignored: a fresh checkout
+    must either build it with the pinned Rust toolchain and `wasm-pack` or run
+    `pnpm build:wasm:fetch` to download the published bundle before the viewer
+    can run or bundle. `pnpm build` rebuilds the runtime automatically when the
+    Rust tools are installed.
 
 ### Rebuilding WASM
 
 If you modify Rust code:
 
 ```bash
-# Install wasm-pack
+# Install wasm-pack (if not already installed)
 cargo install wasm-pack
 
-# Rebuild WASM
-cd rust
-wasm-pack build --target web --release
-
-# Copy to packages/wasm
-cp -r pkg/* ../packages/wasm/
+# Rebuild WASM (outputs to packages/wasm/pkg)
+pnpm build:wasm
 ```
 
 ## CDN Usage
@@ -315,7 +316,7 @@ For quick prototyping without a build step:
 
 ```html
 <script type="module">
-  import { IfcParser } from 'https://cdn.jsdelivr.net/npm/@ifc-lite/parser@1.2.1/+esm';
+  import { IfcParser } from 'https://cdn.jsdelivr.net/npm/@ifc-lite/parser/+esm';
 
   const parser = new IfcParser();
   const response = await fetch('model.ifc');
@@ -329,11 +330,11 @@ For geometry processing with WASM, you must initialize the WASM module explicitl
 
 ```html
 <script type="module">
-  import { GeometryProcessor } from 'https://cdn.jsdelivr.net/npm/@ifc-lite/geometry@1.2.1/+esm';
-  import initWasm from 'https://cdn.jsdelivr.net/npm/@ifc-lite/wasm@1.2.1/+esm';
+  import { GeometryProcessor } from 'https://cdn.jsdelivr.net/npm/@ifc-lite/geometry/+esm';
+  import initWasm from 'https://cdn.jsdelivr.net/npm/@ifc-lite/wasm/+esm';
 
   // Initialize WASM with explicit path (required for CDN)
-  const wasmUrl = 'https://cdn.jsdelivr.net/npm/@ifc-lite/wasm@1.2.1/pkg/ifc-lite_bg.wasm';
+  const wasmUrl = 'https://cdn.jsdelivr.net/npm/@ifc-lite/wasm/pkg/ifc-lite_bg.wasm';
   await initWasm({ module_or_path: wasmUrl });
 
   const processor = new GeometryProcessor();
@@ -368,7 +369,7 @@ console.log('Entities:', store.entityCount);
 ```typescript
 import { IfcServerClient } from '@ifc-lite/server-client';
 
-const client = new IfcServerClient({ baseUrl: 'http://localhost:8080' });
+const client = new IfcServerClient({ baseUrl: 'http://localhost:3001' });
 const health = await client.health();
 
 console.log('Server status:', health.status);
@@ -379,7 +380,7 @@ console.log('Server status:', health.status);
 ```typescript
 import { parseIfcx, detectFormat } from '@ifc-lite/ifcx';
 
-const format = detectFormat(buffer); // 'ifc', 'ifcx', or 'unknown'
+const format = detectFormat(buffer); // 'ifc', 'ifcx', 'glb', '3dm', or 'unknown'
 if (format === 'ifcx') {
   const result = await parseIfcx(buffer);
   console.log('IFC5 entities:', result.entityCount);
@@ -395,26 +396,35 @@ ifc-lite/
 ├── rust/                      # Rust/WASM backend
 │   ├── core/                  # IFC/STEP parsing
 │   ├── geometry/              # Geometry processing
-│   └── wasm-bindings/         # JavaScript API
+│   ├── processing/            # Streaming / entity scan
+│   ├── export/                # glTF / IFC5 export
+│   ├── clash/                 # Clash detection
+│   ├── ffi/                   # C FFI bindings
+│   ├── python/                # Python wheel (ifclite-geom)
+│   ├── wasm-bindings/         # JavaScript API
+│   └── ...                    # cache, diff, landxml, cloud-import, ...
 │
-├── packages/                  # TypeScript packages
+├── packages/                  # TypeScript packages (@ifc-lite/*)
 │   ├── parser/                # High-level IFC parser
 │   ├── ifcx/                  # IFC5 (IFCX) parser
 │   ├── geometry/              # Geometry bridge (WASM)
 │   ├── renderer/              # WebGPU rendering
-│   ├── cache/                 # Binary cache format
+│   ├── cli/                   # Terminal toolkit
+│   ├── sdk/                   # Scripting SDK
+│   ├── viewer/                # @ifc-lite/viewer-core (CLI 3D viewer)
 │   ├── server-client/         # Server SDK
-│   ├── server-bin/            # Native server binary
-│   ├── query/                 # Query system
-│   ├── data/                  # Columnar data structures
-│   ├── spatial/               # Spatial indexing
-│   ├── export/                # Export formats
-│   └── create-ifc-lite/       # Project scaffolding CLI
+│   ├── create-ifc-lite/       # Project scaffolding CLI
+│   └── ...                    # query, data, spatial, export, ids, bcf, ...
 │
 ├── apps/
 │   ├── viewer/                # React web application
+│   ├── viewer-embed/          # Embeddable viewer
+│   ├── landing/               # Landing page
 │   ├── server/                # Rust HTTP server
-│   └── desktop/               # Tauri desktop application
+│   ├── cloud-service/         # Hosted Dropbox and Microsoft read gateway
+│   ├── autodesk-service/      # Autodesk cloud API gateway
+│   ├── autodesk-exchange-worker/ # Windows .NET Autodesk Data Exchange worker
+│   └── report-service/        # Private model reports and GitHub issue submission
 │
 └── docs/                      # Documentation (MkDocs)
 ```

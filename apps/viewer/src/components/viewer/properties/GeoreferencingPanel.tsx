@@ -5,325 +5,60 @@
 /**
  * Georeferencing panel - displays and allows editing of IfcProjectedCRS
  * and IfcMapConversion entities with field-specific editing assistance.
+ *
+ * Rows (`./georef-rows`, #5812), `TerrainHeightButton`, the georef-check diagnosis, the IfcSite location rows
+ * (`./georef-diagnosis-gate`, #10608, #10659), and the collapsible CRS/conversion sections (`./georef-sections`)
+ * live in their own modules so this file stays within the 400-line budget.
  */
 
+import { PlainButton } from '@/components/ui/plain-button';
+import { newMutationBatchId } from '@/store/slices/mutation-batch-tags';
 import { useState, useCallback, useMemo } from 'react';
-import * as React from 'react';
-import { Globe, MapPin, MapPinOff, PenLine, Check, X, Search, ChevronRight, Mountain } from 'lucide-react';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { Badge } from '@/components/ui/badge';
+import { Globe, Search } from 'lucide-react';
+import { TEXT_LINK_CLASS } from '@/components/ui/text-link';
 import { computeAngleToGridNorth, type GeoreferenceInfo, type MapConversion, type ProjectedCRS } from '@ifc-lite/parser';
-
-/** Optional site-anchor fallback (synthesised from IfcSite RefLat/RefLon). */
-export interface SiteAnchorLite {
-  lat: number;
-  lon: number;
-  elevation: number;
-}
 import { useViewerStore } from '@/store';
+import { posthog } from '@/lib/analytics';
 import type { CoordinateInfo, GeometryResult } from '@ifc-lite/geometry';
 import { EpsgLookupDialog, type EpsgResult } from './EpsgLookupDialog';
-import { ArcgisLocationMap as LocationMap, type PickedPosition } from './ArcgisLocationMap';
-import { PanelErrorBoundary } from './PanelErrorBoundary';
-import { mergeMapConversion, mergeProjectedCRS } from '@/lib/geo/effective-georef';
+import { FederationAlignmentControls } from './FederationAlignmentControls';
+import { PrecisionGridBadge } from './PrecisionGridBadge';
+import { LocationMap, type PickedPosition } from './location-map-gate';
+import { computeOrthogonalHeightForBaseAltitude } from '@/lib/geo/cesium-placement';
+import {
+  detectScaleUnitMismatch,
+  mergeMapConversion,
+  mapUnitDisplaySuffix,
+  mergeProjectedCRS,
+  resolveEpsetMapUnitScale,
+  supportsStandardGeoreferencing,
+} from '@/lib/geo/effective-georef';
+import { detectDoubleGeoreference } from '@/lib/geo/double-georeference';
+import { reloadModelsForAlignment } from './georef-realign';
 import { useIfc } from '@/hooks/useIfc';
-import { toast } from '@/components/ui/toast';
-
-// ── Field-specific assistance data ─────────────────────────────────────
-
-const COMMON_DATUMS = ['WGS84', 'ETRS89', 'NAD83', 'NAD27', 'GRS80', 'Bessel 1841', 'Clarke 1866'];
-const COMMON_PROJECTIONS = ['Transverse Mercator', 'UTM', 'Lambert Conformal Conic', 'Mercator', 'Stereographic', 'Oblique Mercator'];
-const MAP_UNITS = ['METRE', 'FOOT', 'US SURVEY FOOT'];
-const COMMON_VERTICAL_DATUMS = ['MSL', 'NAVD88', 'EVRF2007', 'EVRF2019', 'AHD', 'ODN', 'LN02'];
-
-type FieldHint = {
-  placeholder?: string;
-  suggestions?: string[];
-  isSelect?: boolean;
-  helpText?: string;
-};
-
-function getFieldHint(entity: string, field: string): FieldHint {
-  if (entity === 'projectedCRS') {
-    switch (field) {
-      case 'name': return { placeholder: 'e.g. EPSG:4326', helpText: 'Use EPSG lookup to search' };
-      case 'description': return { placeholder: 'e.g. WGS 84 / UTM zone 32N' };
-      case 'geodeticDatum': return { placeholder: 'e.g. WGS84', suggestions: COMMON_DATUMS };
-      case 'verticalDatum': return { placeholder: 'e.g. MSL', suggestions: COMMON_VERTICAL_DATUMS };
-      case 'mapProjection': return { placeholder: 'e.g. Transverse Mercator', suggestions: COMMON_PROJECTIONS };
-      case 'mapZone': return { placeholder: 'e.g. 32N' };
-      case 'mapUnit': return { isSelect: true, suggestions: MAP_UNITS };
-      default: return {};
-    }
-  }
-  if (entity === 'mapConversion') {
-    switch (field) {
-      case 'eastings': return { placeholder: '0.0', helpText: 'X offset in map units' };
-      case 'northings': return { placeholder: '0.0', helpText: 'Y offset in map units' };
-      case 'orthogonalHeight': return { placeholder: '0.0', helpText: 'Z offset in metres' };
-      case 'xAxisAbscissa': return { placeholder: '1.0', helpText: 'cos(angle to grid north)' };
-      case 'xAxisOrdinate': return { placeholder: '0.0', helpText: 'sin(angle to grid north)' };
-      case 'scale': return { placeholder: '1.0', helpText: 'Usually 1.0 or close to it' };
-      default: return {};
-    }
-  }
-  return {};
-}
-
-// ── GeorefRow: a single editable field ─────────────────────────────────
-
-interface GeorefRowProps {
-  label: string;
-  value: string | number | undefined | null;
-  suffix?: string;
-  isComputed?: boolean;
-  isNumber?: boolean;
-  editable?: boolean;
-  isMutated?: boolean;
-  fieldEntity?: string;
-  fieldName?: string;
-  onSave?: (value: string | number) => void;
-  /** Extra inline content rendered after the value (e.g. terrain height button) */
-  children?: React.ReactNode;
-}
-
-function GeorefRow({ label, value, suffix, isComputed, isNumber, editable, isMutated, fieldEntity, fieldName, onSave, children }: GeorefRowProps) {
-  const [editing, setEditing] = useState(false);
-  const [editValue, setEditValue] = useState('');
-
-  const hint = useMemo(() => getFieldHint(fieldEntity ?? '', fieldName ?? ''), [fieldEntity, fieldName]);
-
-  const startEdit = useCallback(() => {
-    if (!editable || isComputed) return;
-    setEditValue(value != null ? String(value) : '');
-    setEditing(true);
-  }, [value, editable, isComputed]);
-
-  const commitEdit = useCallback((overrideValue?: string) => {
-    if (!onSave) { setEditing(false); return; }
-    const trimmed = (overrideValue ?? editValue).trim();
-    if (!trimmed && !hint.isSelect) { setEditing(false); return; }
-    if (isNumber) {
-      const num = parseFloat(trimmed);
-      if (!Number.isFinite(num)) { setEditing(false); return; }
-      onSave(num);
-    } else {
-      onSave(trimmed);
-    }
-    setEditing(false);
-  }, [editValue, isNumber, onSave, hint.isSelect]);
-
-  const cancelEdit = useCallback(() => {
-    setEditing(false);
-  }, []);
-
-  const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
-    if (e.key === 'Enter') commitEdit();
-    if (e.key === 'Escape') cancelEdit();
-  }, [commitEdit, cancelEdit]);
-
-  const selectSuggestion = useCallback((s: string) => {
-    if (!onSave) return;
-    if (isNumber) {
-      const num = parseFloat(s);
-      if (Number.isFinite(num)) onSave(num);
-    } else {
-      onSave(s);
-    }
-    setEditing(false);
-  }, [onSave, isNumber]);
-
-  const displayValue = value != null ? String(value) : '-';
-
-  return (
-    <div
-      className={`flex items-start gap-2 px-3 py-1.5 min-w-0 ${
-        isMutated ? 'bg-purple-50/50 dark:bg-purple-950/30' : ''
-      } ${editable && !isComputed ? 'cursor-pointer hover:bg-zinc-50 dark:hover:bg-zinc-900/50 group/row' : ''}`}
-      onClick={!editing ? startEdit : undefined}
-    >
-      <span className="text-[11px] text-zinc-500 dark:text-zinc-400 shrink-0 pt-0.5 flex items-center gap-0.5 min-w-[110px]">
-        {isComputed && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span className="text-[10px] text-teal-500">*</span>
-            </TooltipTrigger>
-            <TooltipContent>Computed from XAxisAbscissa and XAxisOrdinate</TooltipContent>
-          </Tooltip>
-        )}
-        {label}
-      </span>
-      <div className="flex-1 flex flex-col items-end gap-0.5 min-w-0">
-        <div className="flex items-start gap-1 w-full justify-end">
-          {isMutated && !editing && (
-            <Badge variant="secondary" className="h-4 px-1 text-[9px] bg-purple-100 dark:bg-purple-900 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-purple-700 shrink-0 mt-0.5">
-              edited
-            </Badge>
-          )}
-          {editing ? (
-            <div className="flex flex-col gap-1 w-full" onClick={e => e.stopPropagation()}>
-              <div className="flex items-center gap-1">
-                {hint.isSelect ? (
-                  <select
-                    value={editValue}
-                    onChange={e => { setEditValue(e.target.value); }}
-                    className="flex-1 text-[11px] font-mono px-1.5 py-1 border border-teal-400 dark:border-teal-600 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 outline-none focus:ring-1 focus:ring-teal-400"
-                    autoFocus
-                  >
-                    <option value="">-- select --</option>
-                    {hint.suggestions?.map(s => <option key={s} value={s}>{s}</option>)}
-                  </select>
-                ) : (
-                  <input
-                    value={editValue}
-                    onChange={e => setEditValue(e.target.value)}
-                    onKeyDown={handleKeyDown}
-                    placeholder={hint.placeholder}
-                    className="flex-1 min-w-0 text-[11px] font-mono px-1.5 py-0.5 border border-teal-400 dark:border-teal-600 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 outline-none focus:ring-1 focus:ring-teal-400 placeholder:text-zinc-400/50"
-                    autoFocus
-                  />
-                )}
-                <button onClick={() => commitEdit()} className="p-0.5 text-green-600 hover:text-green-700 dark:text-green-400 shrink-0">
-                  <Check className="h-3 w-3" />
-                </button>
-                <button onClick={cancelEdit} className="p-0.5 text-red-500 hover:text-red-600 dark:text-red-400 shrink-0">
-                  <X className="h-3 w-3" />
-                </button>
-              </div>
-              {/* Suggestion chips for fields with common values */}
-              {hint.suggestions && !hint.isSelect && (
-                <div className="flex flex-wrap gap-1">
-                  {hint.suggestions.map(s => (
-                    <button
-                      key={s}
-                      onClick={() => selectSuggestion(s)}
-                      className="text-[9px] font-mono px-1.5 py-0.5 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-400 hover:border-teal-400 hover:text-teal-700 dark:hover:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/50 transition-colors"
-                    >
-                      {s}
-                    </button>
-                  ))}
-                </div>
-              )}
-              {/* Help text */}
-              {hint.helpText && (
-                <span className="text-[9px] text-zinc-400 dark:text-zinc-500">{hint.helpText}</span>
-              )}
-            </div>
-          ) : (
-            <>
-              <span
-                className={`text-[11px] font-mono tabular-nums break-all text-right ${
-                  isMutated
-                    ? 'text-purple-700 dark:text-purple-300 font-semibold'
-                    : 'text-teal-700 dark:text-teal-400'
-                }`}
-                title={displayValue}
-              >
-                {displayValue}
-                {suffix && <span className="text-zinc-400 dark:text-zinc-500 ml-0.5">{suffix}</span>}
-              </span>
-              {editable && !isComputed && (
-                <PenLine className="h-3 w-3 opacity-0 group-hover/row:opacity-100 transition-opacity text-zinc-400 shrink-0 mt-0.5" />
-              )}
-            </>
-          )}
-        </div>
-        {children}
-      </div>
-    </div>
-  );
-}
-
-// ── AngleRow: edit angle and auto-compute XAxisAbscissa/XAxisOrdinate ───
-
-interface AngleRowProps {
-  angle: number | null;
-  editable?: boolean;
-  onAngleChange?: (abscissa: number, ordinate: number) => void;
-}
-
-function AngleRow({ angle, editable, onAngleChange }: AngleRowProps) {
-  const [editing, setEditing] = useState(false);
-  const [editValue, setEditValue] = useState('');
-
-  const startEdit = useCallback(() => {
-    if (!editable) return;
-    setEditValue(angle != null ? angle.toFixed(6) : '');
-    setEditing(true);
-  }, [angle, editable]);
-
-  const commitEdit = useCallback(() => {
-    if (!onAngleChange) return;
-    const deg = parseFloat(editValue.trim());
-    if (!Number.isFinite(deg)) return;
-    const rad = deg * (Math.PI / 180);
-    onAngleChange(Math.cos(rad), Math.sin(rad));
-    setEditing(false);
-  }, [editValue, onAngleChange]);
-
-  const cancelEdit = useCallback(() => setEditing(false), []);
-
-  const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
-    if (e.key === 'Enter') commitEdit();
-    if (e.key === 'Escape') cancelEdit();
-  }, [commitEdit, cancelEdit]);
-
-  return (
-    <div
-      className={`flex items-start gap-2 px-3 py-1.5 min-w-0 ${editable ? 'cursor-pointer hover:bg-zinc-50 dark:hover:bg-zinc-900/50 group/row' : ''}`}
-      onClick={!editing ? startEdit : undefined}
-    >
-      <span className="text-[11px] text-zinc-500 dark:text-zinc-400 shrink-0 pt-0.5 flex items-center gap-0.5 min-w-[110px]">
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span className="text-[10px] text-teal-500">*</span>
-          </TooltipTrigger>
-          <TooltipContent>{editable ? 'Edit angle to auto-compute XAxisAbscissa/XAxisOrdinate' : 'Computed from XAxisAbscissa and XAxisOrdinate'}</TooltipContent>
-        </Tooltip>
-        Angle to Grid North
-      </span>
-      <div className="flex-1 flex items-start gap-1 min-w-0 justify-end">
-        {editing ? (
-          <div className="flex flex-col gap-1" onClick={e => e.stopPropagation()}>
-            <div className="flex items-center gap-1">
-              <input
-                value={editValue}
-                onChange={e => setEditValue(e.target.value)}
-                onKeyDown={handleKeyDown}
-                placeholder="0.0"
-                className="w-28 text-[11px] font-mono px-1.5 py-0.5 border border-teal-400 dark:border-teal-600 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 outline-none focus:ring-1 focus:ring-teal-400 placeholder:text-zinc-400/50"
-                autoFocus
-              />
-              <span className="text-[10px] text-zinc-400">deg</span>
-              <button onClick={commitEdit} className="p-0.5 text-green-600 hover:text-green-700 dark:text-green-400 shrink-0">
-                <Check className="h-3 w-3" />
-              </button>
-              <button onClick={cancelEdit} className="p-0.5 text-red-500 hover:text-red-600 dark:text-red-400 shrink-0">
-                <X className="h-3 w-3" />
-              </button>
-            </div>
-            <span className="text-[9px] text-zinc-400 dark:text-zinc-500">Sets XAxisAbscissa = cos(angle), XAxisOrdinate = sin(angle)</span>
-          </div>
-        ) : (
-          <>
-            <span className="text-[11px] font-mono tabular-nums text-teal-700 dark:text-teal-400">
-              {angle != null ? parseFloat(angle.toFixed(6)) : '-'}
-              <span className="text-zinc-400 dark:text-zinc-500 ml-0.5">deg</span>
-            </span>
-            {editable && (
-              <PenLine className="h-3 w-3 opacity-0 group-hover/row:opacity-100 transition-opacity text-zinc-400 shrink-0 mt-0.5" />
-            )}
-          </>
-        )}
-      </div>
-    </div>
-  );
-}
+import { resolveInstancedExportGate } from '@/utils/instancedExport';
+import { useTranslation } from '@/i18n';
+import { GeorefReadOnlyNotices, isReadOnlyCoordinateOperation } from './georef-notices';
+import { WorldViewSettings } from './world-view-settings';
+import { SiteContextSection } from '../site-context/SiteContextSection';
+import { FloodCheckSection } from '../site-context/FloodCheckSection';
+import { CrsAssumedBadge } from './crs-assumed-badge';
+import { VisualPlacement } from './VisualPlacement';
+import { beginGeorefEdit, epsgFields } from './georef-authoring';
+import { GeorefEmptyState } from './georef-empty-state';
+import { GeorefCompleteRow } from './georef-complete-row';
+import { GeorefDiagnosis, GeorefSiteLocation } from './georef-diagnosis-gate';
+import {
+  DoubleGeorefNotice,
+  GeorefReloadBanner,
+  MapConversionSection,
+  ProjectedCrsSection,
+} from './georef-sections';
 
 // ── Main Panel ─────────────────────────────────────────────────────────
 
 export interface GeoreferencingPanelProps {
-  georef: (GeoreferenceInfo & { siteAnchor?: SiteAnchorLite }) | null;
+  georef: GeoreferenceInfo | null;
   modelId?: string;
   enableEditing?: boolean;
   schemaVersion?: string;
@@ -333,20 +68,33 @@ export interface GeoreferencingPanelProps {
   geometryResult?: GeometryResult | null;
   /** IFC project length unit → metres (e.g. 0.001 for mm models). Default 1. */
   lengthUnitScale?: number;
+  /** IfcBuildingStorey elevations (express id → metres, viewer-Y aligned).
+   *  Used to anchor the model's ground floor to terrain. */
+  storeyElevations?: Map<number, number>;
 }
 
-export function GeoreferencingPanel({ georef, modelId, enableEditing, schemaVersion, coordinateInfo, geometryResult, lengthUnitScale }: GeoreferencingPanelProps) {
+export function GeoreferencingPanel({ georef, modelId, enableEditing, schemaVersion, coordinateInfo, geometryResult, lengthUnitScale, storeyElevations }: GeoreferencingPanelProps) {
+  const { t, locale } = useTranslation();
   const georefMutations = useViewerStore(s => s.georefMutations);
   const setGeorefField = useViewerStore(s => s.setGeorefField);
   const setGeorefFields = useViewerStore(s => s.setGeorefFields);
   const cesiumEnabled = useViewerStore(s => s.cesiumEnabled);
-  const terrainClamp = useViewerStore(s => s.cesiumTerrainClamp);
-  const setCesiumTerrainClamp = useViewerStore(s => s.setCesiumTerrainClamp);
-  const cesiumTerrainHeight = useViewerStore(s => s.cesiumTerrainHeight);
   const cesiumSourceModelId = useViewerStore(s => s.cesiumSourceModelId);
   const models = useViewerStore(s => s.models);
   const loading = useViewerStore(s => s.loading);
-  const { addModel, clearAllModels } = useIfc();
+  const { addModel } = useIfc();
+  // This model's global-id bracket, scoping `LocationMap`'s KMZ export
+  // (`withInstancedMeshes`) to just its own GPU-instanced occurrences — without
+  // it, a federation of more than one loaded model leaks every OTHER model's
+  // instanced geometry into this model's export (PR #2878 review). See
+  // `resolveInstancedExportGate`'s doc for why `canExportKmz` must withhold
+  // the export, rather than fall through to `instancedModelRange: null`
+  // (no filter), when this panel's model id didn't resolve and more than
+  // one model is loaded.
+  const { instancedModelRange, canExport: canExportKmz } = useMemo(
+    () => resolveInstancedExportGate(modelId, models),
+    [modelId, models],
+  );
   // Only show terrain actions when this panel's model is the one backing the Cesium overlay
   const isActiveCesiumModel = !!modelId && modelId === cesiumSourceModelId;
   const [crsOpen, setCrsOpen] = useState(false);
@@ -356,11 +104,25 @@ export function GeoreferencingPanel({ georef, modelId, enableEditing, schemaVers
   useViewerStore(s => s.mutationVersion);
 
   const mutations = modelId ? georefMutations?.get(modelId) : undefined;
-  const supportsStandardGeoreferencing = !schemaVersion?.toUpperCase().includes('2X3');
+  const canUseStandardGeoreferencing = supportsStandardGeoreferencing(schemaVersion, georef);
 
   const mergedCRS = useMemo((): ProjectedCRS | undefined => {
-    return mergeProjectedCRS(georef?.projectedCRS, mutations?.projectedCRS, lengthUnitScale ?? 1);
-  }, [georef?.projectedCRS, mutations?.projectedCRS, lengthUnitScale]);
+    const merged = mergeProjectedCRS(georef?.projectedCRS, mutations?.projectedCRS, lengthUnitScale ?? 1);
+    if (!merged) return merged;
+    // `mergeProjectedCRS` alone doesn't know the georeference's `source`, so an
+    // IFC2x3 `ePSet_MapConversion` file with no explicit ePset MapUnit leaves
+    // `mapUnitScale` undefined here -- which `resolveMapUnitToMetreScale` then
+    // reads as "treat offsets as metres" instead of the buildingSMART
+    // convention (project length unit). Every other consumer routes through
+    // `getEffectiveGeoreference`, which applies this same correction; this
+    // panel built its own `georef` via `extractGeoreferencingOnDemand` and
+    // never did, so `detectDoubleGeoreference` below was scaling a millimetre
+    // project's eastings/northings by 1 instead of 0.001 -- 1000x off.
+    return {
+      ...merged,
+      mapUnitScale: resolveEpsetMapUnitScale(georef?.source, merged.mapUnitScale, lengthUnitScale ?? 1),
+    };
+  }, [georef?.projectedCRS, georef?.source, mutations?.projectedCRS, lengthUnitScale]);
 
   const mergedConversion = useMemo((): MapConversion | undefined => {
     return mergeMapConversion(georef?.mapConversion, mutations?.mapConversion);
@@ -370,20 +132,46 @@ export function GeoreferencingPanel({ georef, modelId, enableEditing, schemaVers
     return computeAngleToGridNorth(mergedConversion?.xAxisAbscissa, mergedConversion?.xAxisOrdinate);
   }, [mergedConversion]);
 
-  const mapUnitSuffix = useMemo(() => {
-    const mapUnit = mergedCRS?.mapUnit?.toUpperCase();
-    if (!mapUnit) return 'm';
-    if (mapUnit.includes('US') && mapUnit.includes('FOOT')) return 'ftUS';
-    if (mapUnit.includes('FOOT') || mapUnit.includes('FEET')) return 'ft';
-    return 'm';
-  }, [mergedCRS?.mapUnit]);
+  const scaleMismatch = useMemo(() => {
+    if (!mergedConversion) return null;
+    return detectScaleUnitMismatch(mergedConversion, mergedCRS?.mapUnitScale, lengthUnitScale);
+  }, [mergedConversion, mergedCRS?.mapUnitScale, lengthUnitScale]);
 
-  // Convert meters to map units (Cesium always returns meters)
-  const metersToMapUnit = useCallback((meters: number): number => {
-    if (mapUnitSuffix === 'ftUS') return meters / 0.3048006096;
-    if (mapUnitSuffix === 'ft') return meters / 0.3048;
-    return meters; // already meters
-  }, [mapUnitSuffix]);
+  // Geometry already at absolute map coordinates AND a MapConversion repeating
+  // the same offset (#2526). `effectiveMapConversionForGeometry` has ALREADY
+  // neutralised the duplicate for every geometry consumer by the time this
+  // runs — this is the note that says so, and it fires on exactly the same
+  // predicate, so the panel can never disagree with the model on screen.
+  const doubleGeoref = useMemo(() => {
+    return detectDoubleGeoreference(
+      mergedConversion,
+      mergedCRS,
+      coordinateInfo,
+      lengthUnitScale ?? 1,
+    );
+  }, [mergedConversion, mergedCRS, coordinateInfo, lengthUnitScale]);
+
+  const mapUnitSuffix = mapUnitDisplaySuffix(mergedCRS?.mapUnit);
+
+  /**
+   * Given a target world altitude (metres) for the model's ground floor
+   * (the storey nearest elevation 0, falling back to bounds.min.y when
+   * no storeys are present), return the IfcMapConversion.OrthogonalHeight
+   * value (in map units, rounded to 0.01) that puts the ground floor there,
+   * inverting the Cesium read path (RTC offset, Scale x FactorZ) so the
+   * "Set OrthogonalHeight to Cesium terrain elevation" button lands where
+   * the model is drawn.
+   */
+  const oHeightForBaseAltitude = useCallback((targetBaseAltitude: number): number => {
+    return computeOrthogonalHeightForBaseAltitude({
+      coordinateInfo,
+      projectedCRS: mergedCRS,
+      mapConversion: mergedConversion,
+      lengthUnitScale: lengthUnitScale ?? 1,
+      storeyElevations,
+      targetBaseAltitude,
+    });
+  }, [coordinateInfo, mergedCRS, mergedConversion, lengthUnitScale, storeyElevations]);
 
   const isMutated = useCallback((entity: 'projectedCRS' | 'mapConversion', field: string): boolean => {
     if (!mutations) return false;
@@ -398,85 +186,59 @@ export function GeoreferencingPanel({ georef, modelId, enableEditing, schemaVers
     }
   }, [models.size]);
 
-  const reloadModelsForAlignment = useCallback(async () => {
-    const state = useViewerStore.getState();
-    const snapshot = Array.from(state.models.values()).sort((a, b) => (a.loadedAt ?? 0) - (b.loadedAt ?? 0));
-    const missingSource = snapshot.find(model => !model.sourceFile);
-    if (snapshot.length < 2) {
-      setShowReloadPrompt(false);
-      return;
-    }
-    if (missingSource) {
-      toast.error(`Cannot reload ${missingSource.name}: source file is not available`);
-      return;
-    }
-
-    try {
-      clearAllModels();
-      for (const model of snapshot) {
-        const sourceFile = model.sourceFile;
-        if (!sourceFile) continue;
-        const reloadedModelId = await addModel(sourceFile, {
-          name: model.name,
-          modelId: model.id,
-          loadedAt: model.loadedAt,
-          visible: model.visible,
-          collapsed: model.collapsed,
-        });
-        if (!reloadedModelId) {
-          throw new Error(`Failed to reload ${model.name}`);
-        }
-        if (model.visible === false) {
-          useViewerStore.getState().setModelVisibility(model.id, false);
-        }
-      }
-      setShowReloadPrompt(false);
-      toast.success('Reloaded models for edited georeferencing');
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Reload failed');
-    }
-  }, [addModel, clearAllModels]);
+  const reloadForAlignment = useCallback(async () => {
+    if (await reloadModelsForAlignment(addModel, { t, locale })) setShowReloadPrompt(false);
+  }, [addModel, locale, t]);
 
   const handleSave = useCallback((entity: 'projectedCRS' | 'mapConversion', field: string, value: string | number) => {
-    if (!modelId || !setGeorefField) return;
+    if (!modelId || !setGeorefField || !beginGeorefEdit(modelId, t)) return;
     const oldValue = entity === 'projectedCRS'
       ? mergedCRS?.[field as keyof ProjectedCRS]
       : mergedConversion?.[field as keyof MapConversion];
     setGeorefField(modelId, entity, field, value, oldValue as string | number | undefined);
+    posthog.capture('georeference_set', { method: 'crs_field', entity, field });
     requestAlignmentReload();
-  }, [modelId, setGeorefField, mergedCRS, mergedConversion, requestAlignmentReload]);
+  }, [t, modelId, setGeorefField, mergedCRS, mergedConversion, requestAlignmentReload]);
 
   // Handle angle edit: compute and set both XAxisAbscissa and XAxisOrdinate
   const handleAngleChange = useCallback((abscissa: number, ordinate: number) => {
-    if (!modelId || !setGeorefFields) return;
+    if (!modelId || !setGeorefFields || !beginGeorefEdit(modelId, t)) return;
     setGeorefFields(modelId, 'mapConversion', [
       { field: 'xAxisAbscissa', value: abscissa, oldValue: mergedConversion?.xAxisAbscissa },
       { field: 'xAxisOrdinate', value: ordinate, oldValue: mergedConversion?.xAxisOrdinate },
     ]);
+    posthog.capture('georeference_set', { method: 'true_north' });
     requestAlignmentReload();
-  }, [modelId, setGeorefFields, mergedConversion, requestAlignmentReload]);
+  }, [t, modelId, setGeorefFields, mergedConversion, requestAlignmentReload]);
 
   // Handle position picked from the map (reverse-projected easting/northing + optional terrain height)
   const handleApplyPosition = useCallback((position: PickedPosition) => {
-    if (!modelId || !setGeorefFields) return;
+    if (!modelId || !setGeorefFields || !beginGeorefEdit(modelId, t)) return;
     const fields: Array<{ field: string; value: number; oldValue?: number }> = [
       { field: 'eastings', value: position.easting, oldValue: mergedConversion?.eastings },
       { field: 'northings', value: position.northing, oldValue: mergedConversion?.northings },
     ];
     if (position.terrainHeight !== null) {
+      // position.terrainHeight is the world altitude where the user wants the
+      // base of the model — translate to OrthogonalHeight using the same
+      // bounds/shift accounting as the auto-clamp path.
       fields.push({
         field: 'orthogonalHeight',
-        value: Math.round(position.terrainHeight * 10) / 10,
+        value: oHeightForBaseAltitude(position.terrainHeight),
         oldValue: mergedConversion?.orthogonalHeight,
       });
     }
     setGeorefFields(modelId, 'mapConversion', fields);
+    posthog.capture('georeference_set', {
+      method: 'map_pick',
+      has_terrain_height: position.terrainHeight !== null,
+    });
     setConversionOpen(true);
     requestAlignmentReload();
-  }, [modelId, setGeorefFields, mergedConversion, requestAlignmentReload]);
+  }, [t, modelId, setGeorefFields, mergedConversion, requestAlignmentReload, oHeightForBaseAltitude]);
 
-  const initializeMapConversionDefaults = useCallback(() => {
-    if (!modelId || !setGeorefFields) return;
+  const initializeMapConversionDefaults = useCallback((batch?: string) => {
+    if (!modelId || !setGeorefFields || !beginGeorefEdit(modelId, t)) return;
     setGeorefFields(modelId, 'mapConversion', [
       { field: 'eastings', value: mergedConversion?.eastings ?? 0, oldValue: mergedConversion?.eastings },
       { field: 'northings', value: mergedConversion?.northings ?? 0, oldValue: mergedConversion?.northings },
@@ -484,371 +246,136 @@ export function GeoreferencingPanel({ georef, modelId, enableEditing, schemaVers
       { field: 'xAxisAbscissa', value: mergedConversion?.xAxisAbscissa ?? 1, oldValue: mergedConversion?.xAxisAbscissa },
       { field: 'xAxisOrdinate', value: mergedConversion?.xAxisOrdinate ?? 0, oldValue: mergedConversion?.xAxisOrdinate },
       { field: 'scale', value: mergedConversion?.scale ?? 1, oldValue: mergedConversion?.scale },
-    ]);
+    ], batch);
     setConversionOpen(true);
     requestAlignmentReload();
-  }, [modelId, setGeorefFields, mergedConversion, requestAlignmentReload]);
+  }, [t, modelId, setGeorefFields, mergedConversion, requestAlignmentReload]);
 
   const handleEpsgSelect = useCallback((result: EpsgResult) => {
-    if (!modelId || !setGeorefFields) return;
-    const epsgName = `EPSG:${result.code}`;
-    const fieldUpdates: Array<{ field: string; value: string | number; oldValue?: string | number }> = [
-      { field: 'name', value: epsgName, oldValue: mergedCRS?.name },
-    ];
-    if (result.name) {
-      fieldUpdates.push({ field: 'description', value: result.name, oldValue: mergedCRS?.description });
-    }
-    if (result.datum) {
-      fieldUpdates.push({ field: 'geodeticDatum', value: result.datum, oldValue: mergedCRS?.geodeticDatum });
-    }
-    if (result.projection) {
-      fieldUpdates.push({ field: 'mapProjection', value: result.projection, oldValue: mergedCRS?.mapProjection });
-    }
-    if (result.unit) {
-      const unitUpper = result.unit.toUpperCase();
-      const mapUnit = unitUpper.includes('US') && (unitUpper.includes('SURVEY') || unitUpper.includes('FTUS'))
-        ? 'US SURVEY FOOT'
-        : unitUpper.includes('METRE') || unitUpper.includes('METER')
-          ? 'METRE'
-          : unitUpper.includes('FOOT') || unitUpper.includes('FEET')
-            ? 'FOOT'
-            : result.unit;
-      fieldUpdates.push({ field: 'mapUnit', value: mapUnit, oldValue: mergedCRS?.mapUnit });
-    }
-    setGeorefFields(modelId, 'projectedCRS', fieldUpdates);
+    if (!modelId || !setGeorefFields || !beginGeorefEdit(modelId, t)) return;
+    const fieldUpdates = epsgFields(result, mergedCRS);
+    // The CRS and its default conversion are one undo step: undoing only the conversion would leave a CRS with no position.
+    const batch = newMutationBatchId();
+    setGeorefFields(modelId, 'projectedCRS', fieldUpdates, batch);
     if (!mergedConversion && !mutations?.mapConversion) {
-      initializeMapConversionDefaults();
+      initializeMapConversionDefaults(batch);
     }
     setCrsOpen(true);
     requestAlignmentReload();
-  }, [modelId, setGeorefFields, mergedCRS, mergedConversion, mutations, initializeMapConversionDefaults, requestAlignmentReload]);
+  }, [t, modelId, setGeorefFields, mergedCRS, mergedConversion, mutations, initializeMapConversionDefaults, requestAlignmentReload]);
 
   const hasData = mergedCRS || mergedConversion;
-  const editable = enableEditing && !!modelId && supportsStandardGeoreferencing;
+  const editable = enableEditing && !!modelId && canUseStandardGeoreferencing && !isReadOnlyCoordinateOperation(georef);
 
-  // eslint-disable-next-line no-console
-  console.log('[GeorefPanel]', {
-    modelId,
-    schemaVersion,
-    enableEditing,
-    supportsStandardGeoreferencing,
-    hasMergedCRS: !!mergedCRS,
-    hasMergedConversion: !!mergedConversion,
-    hasGeoreference: georef?.hasGeoreference,
-    hasData: !!hasData,
-    editable,
-  });
-
-  if (enableEditing && !supportsStandardGeoreferencing && !hasData) {
-    return (
-      <div className="mx-2 my-2 border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900/40 px-3 py-2.5">
-        <div className="flex items-start gap-2">
-          <MapPinOff className="h-3.5 w-3.5 text-zinc-500 shrink-0 mt-0.5" />
-          <div className="min-w-0 flex-1">
-            <p className="text-[11px] font-medium text-zinc-700 dark:text-zinc-200">
-              This IFC is not georeferenced
-            </p>
-            <p className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5">
-              No <code className="font-mono">IfcMapConversion</code>, <code className="font-mono">IfcProjectedCRS</code>, or <code className="font-mono">IfcSite</code> coordinates were found.
-              Georeferencing editing requires IFC4 or newer; this file is IFC2X3.
-            </p>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // When no georef data exists, show a clear "not georeferenced" notice (and
-  // an "Add Georeferencing" button in edit mode for IFC4+).
+  // No georeferencing: the add row (or why it cannot be added) and the sections that need it (#10603).
   if (!hasData && !georef?.hasGeoreference) {
-    return (
-      <div className="mx-2 my-2 border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900/40 px-3 py-2.5">
-        <div className="flex items-start gap-2">
-          <MapPinOff className="h-3.5 w-3.5 text-zinc-500 shrink-0 mt-0.5" />
-          <div className="min-w-0 flex-1">
-            <p className="text-[11px] font-medium text-zinc-700 dark:text-zinc-200">
-              This IFC is not georeferenced
-            </p>
-            <p className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5">
-              No <code className="font-mono">IfcMapConversion</code>, <code className="font-mono">IfcProjectedCRS</code>, or <code className="font-mono">IfcSite</code> coordinates were found.
-              {editable
-                ? ' Add a coordinate reference system to place the model on a map.'
-                : ' The model cannot be placed on a map.'}
-            </p>
-            {editable && (
-              <div className="mt-2">
-                <EpsgLookupDialog onSelect={handleEpsgSelect}>
-                  <button className="flex items-center gap-1 text-[10px] text-teal-600 dark:text-teal-400 hover:text-teal-800 dark:hover:text-teal-300 transition-colors px-1.5 py-0.5 border border-teal-300/50 dark:border-teal-700/50 hover:bg-teal-50 dark:hover:bg-teal-950/50">
-                    <Globe className="h-2.5 w-2.5" />
-                    Add Georeferencing
-                  </button>
-                </EpsgLookupDialog>
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-    );
+    return <GeorefEmptyState key={modelId} storeyElevations={storeyElevations} coordinateInfo={coordinateInfo} lengthUnitScale={lengthUnitScale} onPlaced={requestAlignmentReload} georef={georef} modelId={modelId} editable={editable === true} schemaNotice={!canUseStandardGeoreferencing} />;
   }
 
   return (
     <div>
       {showReloadPrompt && (
-        <div className="mx-2 my-2 border border-teal-300 dark:border-teal-700 bg-teal-50 dark:bg-teal-950/40 px-2.5 py-2">
-          <div className="flex items-start gap-2">
-            <MapPin className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400 shrink-0 mt-0.5" />
-            <div className="min-w-0 flex-1">
-              <p className="text-[10px] text-zinc-700 dark:text-zinc-300">
-                Georeference saved. Reload loaded models to recompute 3D alignment?
-              </p>
-              <div className="mt-1.5 flex items-center gap-2">
-                <button
-                  onClick={reloadModelsForAlignment}
-                  disabled={loading}
-                  className="px-2 py-0.5 text-[10px] font-medium text-white bg-teal-600 hover:bg-teal-700 disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  Reload models
-                </button>
-                <button
-                  onClick={() => setShowReloadPrompt(false)}
-                  className="px-2 py-0.5 text-[10px] text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/60 dark:hover:bg-zinc-800"
-                >
-                  Later
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+        <GeorefReloadBanner
+          loading={loading}
+          onReload={reloadForAlignment}
+          onDismiss={() => setShowReloadPrompt(false)}
+        />
       )}
-      {/* Site-anchor fallback notice */}
-      {!mergedCRS && !mergedConversion && georef?.siteAnchor && (
-        <div className="mx-2 my-2 border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 px-2.5 py-1.5">
-          <div className="flex items-start gap-2">
-            <Globe className="h-3 w-3 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-            <div className="min-w-0 flex-1">
-              <p className="text-[10px] font-medium text-amber-700 dark:text-amber-300">
-                Auto-located from IfcSite
-              </p>
-              <p className="text-[10px] text-zinc-600 dark:text-zinc-400 font-mono mt-0.5">
-                {georef.siteAnchor.lat.toFixed(6)}°, {georef.siteAnchor.lon.toFixed(6)}°
-                {georef.siteAnchor.elevation !== 0 && ` · ${georef.siteAnchor.elevation.toFixed(1)} m`}
-              </p>
-              <p className="text-[9px] text-zinc-500 dark:text-zinc-400 mt-0.5">
-                No IfcMapConversion. Position derived from <code className="font-mono">IfcSite.RefLatitude/RefLongitude</code>.
-              </p>
-            </div>
-          </div>
-        </div>
-      )}
+      <GeorefReadOnlyNotices georef={georef} schemaNotice={!canUseStandardGeoreferencing && !mergedCRS && !mergedConversion} />
+      {/* Federation alignment badge + anchor / re-align controls; hidden for one model (alignment is a federation concept). */}
+      {modelId && models.size > 1 && <FederationAlignmentControls modelId={modelId} />}
       {/* CRS summary — always visible */}
-      <div className="px-2 py-1.5 flex items-center gap-2">
-        <Globe className="h-3 w-3 text-teal-500 shrink-0" />
+      <div className="px-3 py-1.5 flex items-center gap-2">
+        <Globe className="h-3 w-3 text-muted-foreground shrink-0" />
         {mergedCRS?.name && (
-          <span className="text-[10px] font-mono font-semibold text-teal-600 dark:text-teal-400">{mergedCRS.name}</span>
+          <span className="text-xs font-mono font-medium text-foreground">{mergedCRS.name}</span>
         )}
         {!mergedCRS?.name && (
-          <span className="text-[10px] text-zinc-500 dark:text-zinc-400">No projected CRS</span>
+          <span className="text-xs text-muted-foreground">{t('properties.georef.noProjectedCrs')}</span>
         )}
         {mergedCRS?.description && (
-          <span className="text-[10px] font-mono text-teal-500/60 truncate">{mergedCRS.description}</span>
+          <span className="text-xs font-mono text-muted-foreground truncate">{mergedCRS.description}</span>
         )}
+        {mergedCRS?.name && <><PrecisionGridBadge crsName={mergedCRS.name} /><CrsAssumedBadge crsName={mergedCRS.name} /></>}
         {editable && (
           <EpsgLookupDialog onSelect={handleEpsgSelect}>
-            <button className="flex items-center gap-1 text-[9px] text-teal-500 hover:text-teal-700 dark:hover:text-teal-300 transition-colors ml-auto shrink-0">
+            <PlainButton className={`relative ml-auto flex shrink-0 items-center gap-1 text-xs ${TEXT_LINK_CLASS} after:absolute after:inset-x-0 after:-top-1.5 after:-bottom-1.5 after:content-['']`}>
               <Search className="h-2.5 w-2.5" />
-              EPSG
-            </button>
+              {t('properties.georef.epsgButton')}
+            </PlainButton>
           </EpsgLookupDialog>
         )}
       </div>
+      {editable && modelId && mergedConversion && <VisualPlacement modelId={modelId} />}
+      <LocationMap
+        siteLocation={georef?.source === 'siteLocation' && !mutations?.projectedCRS && !mutations?.mapConversion}
+        dataStore={modelId ? models.get(modelId)?.ifcDataStore ?? undefined : undefined}
+        mapConversion={mergedConversion}
+        projectedCRS={mergedCRS}
+        coordinateInfo={coordinateInfo}
+        // Withhold geometry (rather than fall through to an unfiltered, leaky export) when this
+        // panel's model id hasn't resolved and more than one model is loaded — see `canExportKmz`.
+        geometryResult={canExportKmz ? geometryResult : null}
+        instancedModelRange={instancedModelRange}
+        modelName={modelId ? models.get(modelId)?.name : undefined} lengthUnitScale={lengthUnitScale} editable={editable}
+        onApplyPosition={editable ? handleApplyPosition : undefined} />
+      {modelId && <SiteContextSection modelId={modelId} editable={editable === true} />}
+      {modelId && <GeorefDiagnosis modelId={modelId} editable={editable} mapUnitScale={mergedCRS?.mapUnitScale} shownInPanel={{ doubleGeoref: !!doubleGeoref, scaleMismatch: !!scaleMismatch }} />}
+
+      {/* Doubly-georeferenced model (#2526). Informational, not a warning, and
+          deliberately without an action: the model on screen is already
+          correct — `effectiveMapConversionForGeometry` neutralised the
+          duplicated conversion before anything was placed. An alarm here would
+          tell the user their model is thousands of km out while they are
+          looking at it in the right place, and a "fix it" button would only
+          bake OUR substituted rotation into their authored data. Sits above the
+          collapsibles because it explains a difference between the file and the
+          view, which must not be hidden behind a collapsed section. */}
+      {doubleGeoref && <DoubleGeorefNotice doubleGeoref={doubleGeoref} />}
 
       {/* IfcProjectedCRS */}
       {mergedCRS && (
-        <div>
-          <button
-            onClick={() => setCrsOpen(!crsOpen)}
-            className="flex items-center gap-2 w-full px-3 py-1.5 hover:bg-zinc-50 dark:hover:bg-zinc-900 text-left transition-colors border-b border-zinc-100 dark:border-zinc-900"
-          >
-            <ChevronRight className={`h-3 w-3 text-teal-500 shrink-0 transition-transform ${crsOpen ? 'rotate-90' : ''}`} />
-            <Globe className="h-3 w-3 text-teal-500 shrink-0" />
-            <span className="font-bold text-[11px] text-zinc-700 dark:text-zinc-300 uppercase tracking-wide flex-1 text-left">Projected CRS</span>
-            {!crsOpen && mergedCRS.name && (
-              <span className="text-[10px] font-mono text-teal-600/70 dark:text-teal-500/60 truncate max-w-[50%]">{mergedCRS.name}</span>
-            )}
-          </button>
-          {crsOpen && (
-            <div className="divide-y divide-zinc-100 dark:divide-zinc-900">
-              <GeorefRow label="Name" value={mergedCRS.name} editable={editable} isMutated={isMutated('projectedCRS', 'name')} fieldEntity="projectedCRS" fieldName="name" onSave={v => handleSave('projectedCRS', 'name', v)} />
-              <GeorefRow label="Description" value={mergedCRS.description} editable={editable} isMutated={isMutated('projectedCRS', 'description')} fieldEntity="projectedCRS" fieldName="description" onSave={v => handleSave('projectedCRS', 'description', v)} />
-              <GeorefRow label="GeodeticDatum" value={mergedCRS.geodeticDatum} editable={editable} isMutated={isMutated('projectedCRS', 'geodeticDatum')} fieldEntity="projectedCRS" fieldName="geodeticDatum" onSave={v => handleSave('projectedCRS', 'geodeticDatum', v)} />
-              <GeorefRow label="VerticalDatum" value={mergedCRS.verticalDatum} editable={editable} isMutated={isMutated('projectedCRS', 'verticalDatum')} fieldEntity="projectedCRS" fieldName="verticalDatum" onSave={v => handleSave('projectedCRS', 'verticalDatum', v)} />
-              <GeorefRow label="MapProjection" value={mergedCRS.mapProjection} editable={editable} isMutated={isMutated('projectedCRS', 'mapProjection')} fieldEntity="projectedCRS" fieldName="mapProjection" onSave={v => handleSave('projectedCRS', 'mapProjection', v)} />
-              <GeorefRow label="MapZone" value={mergedCRS.mapZone} editable={editable} isMutated={isMutated('projectedCRS', 'mapZone')} fieldEntity="projectedCRS" fieldName="mapZone" onSave={v => handleSave('projectedCRS', 'mapZone', v)} />
-              <GeorefRow label="MapUnit" value={mergedCRS.mapUnit} editable={editable} isMutated={isMutated('projectedCRS', 'mapUnit')} fieldEntity="projectedCRS" fieldName="mapUnit" onSave={v => handleSave('projectedCRS', 'mapUnit', v)} />
-            </div>
-          )}
-        </div>
+        <ProjectedCrsSection
+          mergedCRS={mergedCRS}
+          open={crsOpen}
+          onToggle={() => setCrsOpen(!crsOpen)}
+          editable={editable}
+          isMutated={isMutated}
+          onSave={handleSave}
+        />
       )}
 
-      {!mergedCRS && editable && mergedConversion && (
-        <div className="px-3 py-2 border-b border-zinc-100 dark:border-zinc-900 flex items-center gap-2">
-          <span className="text-[10px] text-zinc-500 dark:text-zinc-400 flex-1">Coordinate operation exists, but projected CRS is missing.</span>
-          <EpsgLookupDialog onSelect={handleEpsgSelect}>
-            <button className="flex items-center gap-1 text-[9px] text-teal-500 hover:text-teal-700 dark:hover:text-teal-300 transition-colors shrink-0">
-              <Search className="h-2.5 w-2.5" />
-              Add CRS
-            </button>
-          </EpsgLookupDialog>
-        </div>
-      )}
+      {!mergedCRS && editable && mergedConversion && <GeorefCompleteRow modelId={modelId} missing="crs" onEpsgSelect={handleEpsgSelect} />}
 
       {/* IfcMapConversion */}
       {mergedConversion && (
-        <div>
-          <button
-            onClick={() => setConversionOpen(!conversionOpen)}
-            className="flex items-center gap-2 w-full px-3 py-1.5 hover:bg-zinc-50 dark:hover:bg-zinc-900 text-left transition-colors border-b border-zinc-100 dark:border-zinc-900"
-          >
-            <ChevronRight className={`h-3 w-3 text-teal-500 shrink-0 transition-transform ${conversionOpen ? 'rotate-90' : ''}`} />
-            <MapPin className="h-3 w-3 text-teal-500 shrink-0" />
-            <span className="font-bold text-[11px] text-zinc-700 dark:text-zinc-300 uppercase tracking-wide flex-1 text-left">Coordinate Operation</span>
-            {!conversionOpen && (
-              <span className="text-[10px] font-mono text-teal-600/70 dark:text-teal-500/60">
-                E {mergedConversion.eastings.toFixed(0)} N {mergedConversion.northings.toFixed(0)}
-              </span>
-            )}
-          </button>
-          {conversionOpen && (
-            <div className="divide-y divide-zinc-100 dark:divide-zinc-900">
-              <GeorefRow label="Type" value="IfcMapConversion" />
-              <GeorefRow label="Eastings" value={mergedConversion.eastings} suffix={mapUnitSuffix} isNumber editable={editable} isMutated={isMutated('mapConversion', 'eastings')} fieldEntity="mapConversion" fieldName="eastings" onSave={v => handleSave('mapConversion', 'eastings', v)} />
-              <GeorefRow label="Northings" value={mergedConversion.northings} suffix={mapUnitSuffix} isNumber editable={editable} isMutated={isMutated('mapConversion', 'northings')} fieldEntity="mapConversion" fieldName="northings" onSave={v => handleSave('mapConversion', 'northings', v)} />
-              <GeorefRow label="OrthogonalHeight" value={mergedConversion.orthogonalHeight} suffix={mapUnitSuffix} isNumber editable={editable} isMutated={isMutated('mapConversion', 'orthogonalHeight')} fieldEntity="mapConversion" fieldName="orthogonalHeight" onSave={v => handleSave('mapConversion', 'orthogonalHeight', v)}>
-                <TerrainHeightButton modelId={modelId} editable={editable} onApply={(h) => handleSave('mapConversion', 'orthogonalHeight', Math.round(metersToMapUnit(h) * 100) / 100)} />
-              </GeorefRow>
-              <GeorefRow label="XAxisAbscissa" value={mergedConversion.xAxisAbscissa} isNumber editable={editable} isMutated={isMutated('mapConversion', 'xAxisAbscissa')} fieldEntity="mapConversion" fieldName="xAxisAbscissa" onSave={v => handleSave('mapConversion', 'xAxisAbscissa', v)} />
-              <GeorefRow label="XAxisOrdinate" value={mergedConversion.xAxisOrdinate} isNumber editable={editable} isMutated={isMutated('mapConversion', 'xAxisOrdinate')} fieldEntity="mapConversion" fieldName="xAxisOrdinate" onSave={v => handleSave('mapConversion', 'xAxisOrdinate', v)} />
-              <AngleRow angle={angleToGridNorth} editable={editable} onAngleChange={handleAngleChange} />
-              <GeorefRow label="Scale" value={mergedConversion.scale} isNumber editable={editable} isMutated={isMutated('mapConversion', 'scale')} fieldEntity="mapConversion" fieldName="scale" onSave={v => handleSave('mapConversion', 'scale', v)} />
-            </div>
-          )}
-        </div>
-      )}
-
-      {!mergedConversion && editable && mergedCRS && (
-        <div className="px-3 py-2 border-b border-zinc-100 dark:border-zinc-900 flex items-center gap-2">
-          <span className="text-[10px] text-zinc-500 dark:text-zinc-400 flex-1">No coordinate operation. Add map coordinates, angle to grid north, and scale.</span>
-          <button
-            onClick={initializeMapConversionDefaults}
-            className="flex items-center gap-1 text-[9px] text-teal-500 hover:text-teal-700 dark:hover:text-teal-300 transition-colors shrink-0"
-          >
-            <MapPin className="h-2.5 w-2.5" />
-            Add Coordinates
-          </button>
-        </div>
-      )}
-
-      {/* Terrain clamp toggle — only when Cesium overlay is active */}
-      {cesiumEnabled && isActiveCesiumModel && mergedConversion && (
-        <div className="px-3 py-1.5 border-t border-zinc-100 dark:border-zinc-900 space-y-1">
-          <div className="flex items-center gap-2">
-            <Mountain className="h-3 w-3 text-teal-500 shrink-0" />
-            <label className="flex items-center gap-1.5 cursor-pointer flex-1">
-              <input
-                type="checkbox"
-                checked={terrainClamp}
-                onChange={(e) => setCesiumTerrainClamp(e.target.checked)}
-                className="accent-teal-500 h-3 w-3"
-              />
-              <span className="text-[10px] text-zinc-600 dark:text-zinc-400">Clamp to terrain</span>
-            </label>
-            {cesiumTerrainHeight !== null ? (
-              <span className="text-[9px] font-mono text-teal-500">
-                {cesiumTerrainHeight.toFixed(1)} m
-              </span>
-            ) : (
-              <span className="text-[9px] font-mono text-zinc-400">querying...</span>
-            )}
-          </div>
-          {cesiumTerrainHeight !== null && editable && modelId && (
-            <div className="flex items-center gap-1 ml-5">
-              <button
-                onClick={() => handleSave('mapConversion', 'orthogonalHeight', Math.round(metersToMapUnit(cesiumTerrainHeight) * 100) / 100)}
-                className="text-[9px] text-teal-500 hover:text-teal-700 dark:hover:text-teal-300 transition-colors flex items-center gap-0.5"
-              >
-                <Mountain className="h-2.5 w-2.5" />
-                Set OrthogonalHeight to {cesiumTerrainHeight.toFixed(1)} m
-              </button>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Location minimap */}
-      <PanelErrorBoundary label="ArcGIS Scene Viewer">
-        <LazyLocationMap
-          mapConversion={mergedConversion}
-          projectedCRS={mergedCRS}
-          coordinateInfo={coordinateInfo}
-          geometryResult={geometryResult}
-          lengthUnitScale={lengthUnitScale}
+        <MapConversionSection
+          mergedConversion={mergedConversion}
+          open={conversionOpen}
+          onToggle={() => setConversionOpen(!conversionOpen)}
+          modelId={modelId}
           editable={editable}
-          onApplyPosition={editable ? handleApplyPosition : undefined}
-          siteAnchor={georef?.siteAnchor}
+          mapUnitSuffix={mapUnitSuffix}
+          angleToGridNorth={angleToGridNorth}
+          scaleMismatch={scaleMismatch}
+          isMutated={isMutated}
+          onSave={handleSave}
+          onAngleChange={handleAngleChange}
+          onApplyTerrainHeight={(h) => handleSave('mapConversion', 'orthogonalHeight', oHeightForBaseAltitude(h))}
         />
-      </PanelErrorBoundary>
+      )}
+
+      {modelId && <GeorefSiteLocation modelId={modelId} editable={editable} />}
+      {!mergedConversion && editable && mergedCRS && <GeorefCompleteRow modelId={modelId} missing="conversion" onAddCoordinates={() => initializeMapConversionDefaults()} />}
+
+      {/* World-view settings — only when the Cesium overlay is active */}
+      {cesiumEnabled && isActiveCesiumModel && mergedConversion && (
+        <WorldViewSettings
+          onSetOrthogonalHeight={editable && modelId ? (h) => handleSave('mapConversion', 'orthogonalHeight', oHeightForBaseAltitude(h)) : undefined}
+        />
+      )}
+
+      {modelId && <FloodCheckSection key={modelId} modelId={modelId} />}
     </div>
-  );
-}
-
-/**
- * Wrapper that defers mounting the ArcGIS scene viewer until the user clicks
- * "Show map". This avoids:
- *   - GPU contention with the main 3D viewer's WebGL context (large IFCs can
- *     starve the ArcGIS renderer enough to kill its WebGL context).
- *   - 30+ s of main-thread blocking from heavy IFC parsing tanking ArcGIS's
- *     terrain-tile decoders ("Cannot read properties of null (reading
- *     'decode')" errors).
- * The user opts in once they're ready to see the map.
- */
-function LazyLocationMap(props: React.ComponentProps<typeof LocationMap>) {
-  // Auto-mount the ArcGIS scene as soon as the panel renders. Earlier we
-  // gated this behind a 'Show map' button to avoid starving ArcGIS's
-  // terrain-tile decoders during heavy IFC parsing, but the UX cost
-  // outweighs the rare race — users expect the map to be visible
-  // immediately. The full-screen Scene Viewer remains opt-in via the
-  // 'Open IFC in Scene Viewer' button below the map.
-  return <LocationMap {...props} />;
-}
-
-/** Small button to apply Cesium terrain height to OrthogonalHeight field */
-function TerrainHeightButton({ modelId, editable, onApply }: {
-  modelId?: string;
-  editable?: boolean;
-  onApply: (height: number) => void;
-}) {
-  const cesiumEnabled = useViewerStore(s => s.cesiumEnabled);
-  const terrainHeight = useViewerStore(s => s.cesiumTerrainHeight);
-  const sourceModelId = useViewerStore(s => s.cesiumSourceModelId);
-
-  // Only show when this panel's model is the active Cesium model
-  if (!cesiumEnabled || terrainHeight === null || !editable || !modelId || modelId !== sourceModelId) return null;
-
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            onApply(terrainHeight);
-          }}
-          className="flex items-center gap-0.5 text-[9px] text-teal-500 hover:text-teal-700 dark:hover:text-teal-300 transition-colors mt-0.5"
-        >
-          <Mountain className="h-2.5 w-2.5" />
-          <span>{terrainHeight.toFixed(1)} m</span>
-        </button>
-      </TooltipTrigger>
-      <TooltipContent>Set OrthogonalHeight to Cesium terrain elevation ({terrainHeight.toFixed(1)} m)</TooltipContent>
-    </Tooltip>
   );
 }

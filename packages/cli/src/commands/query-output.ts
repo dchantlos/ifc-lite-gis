@@ -7,8 +7,13 @@
  * aggregation, group-by, table rendering, and JSON serialization.
  */
 
-import { printJson, formatTable, hasFlag, fatal } from '../output.js';
-import { getQuantityValue } from './query-aggregation.js';
+import { findPropertyInSets } from '@ifc-lite/query';
+import { printJson, formatTable, hasFlag, fatal, firstNonBlank } from '../output.js';
+import { getQuantityValue, aggregateFinite } from './query-aggregation.js';
+import {
+  extractFirstMaterialName,
+  type CliDetailBim, type CliEntityLike, type CliGroupBim, type CliPropertyItem, type CliQuantityBim,
+} from './cli-bim-types.js';
 
 /** Valid built-in grouping keys */
 export const VALID_GROUP_BY_KEYS = ['type', 'storey', 'material'];
@@ -21,7 +26,7 @@ export function outputCount(count: number, jsonOutput: boolean): void {
   }
 }
 
-export function outputSum(entities: any[], quantityName: string, bim: any, jsonOutput: boolean): void {
+export function outputSum(entities: readonly CliEntityLike[], quantityName: string, bim: CliQuantityBim, jsonOutput: boolean): void {
   let total = 0;
   let matched = 0;
   // Track all quantity names seen (for disambiguation warning)
@@ -41,7 +46,12 @@ export function outputSum(entities: any[], quantityName: string, bim: any, jsonO
           allQuantityNames.set(key, { qsetName: qset.name, count: 1 });
         }
         if (q.name === quantityName) {
-          total += Number(q.value) || 0;
+          // Mirrors getQuantityValue in query-aggregation.ts: `Number(x) ||
+          // 0` lets a present-but-Infinite value through (Infinity is
+          // truthy), which would poison `total` for every other entity in
+          // the sum. Number.isFinite catches NaN and both infinities.
+          const n = Number(q.value);
+          total += Number.isFinite(n) ? n : 0;
           matched++;
           matchedQsets.add(qset.name);
         }
@@ -122,13 +132,13 @@ export function outputSum(entities: any[], quantityName: string, bim: any, jsonO
 /**
  * B7/F2: --avg, --min, --max aggregation functions.
  */
-export function outputAggregation(entities: any[], quantityName: string, mode: 'avg' | 'min' | 'max', bim: any, jsonOutput: boolean): void {
+export function outputAggregation(entities: readonly CliEntityLike[], quantityName: string, mode: 'avg' | 'min' | 'max', bim: CliQuantityBim, jsonOutput: boolean): void {
   let total = 0;
   let matched = 0;
   let minVal = Infinity;
   let maxVal = -Infinity;
-  let minEntity: any = null;
-  let maxEntity: any = null;
+  let minEntity: CliEntityLike | null = null;
+  let maxEntity: CliEntityLike | null = null;
 
   for (const e of entities) {
     const val = getQuantityValue(bim, e.ref, quantityName);
@@ -180,34 +190,34 @@ export function outputAggregation(entities: any[], quantityName: string, mode: '
   }
 }
 
-export function outputGroupBy(entities: any[], groupByKey: string, sumQuantity: string | undefined, bim: any, jsonOutput: boolean, groupLimit?: number, aggMode?: 'sum' | 'avg' | 'min' | 'max'): void {
+export function outputGroupBy(entities: readonly CliEntityLike[], groupByKey: string, sumQuantity: string | undefined, bim: CliGroupBim, jsonOutput: boolean, groupLimit?: number, aggMode?: 'sum' | 'avg' | 'min' | 'max'): void {
   // B11: Validate group-by key
   if (!VALID_GROUP_BY_KEYS.includes(groupByKey) && !groupByKey.includes('.')) {
     fatal(`Unknown grouping "${groupByKey}". Valid options: ${VALID_GROUP_BY_KEYS.join(', ')}, or PsetName.PropName`);
   }
 
-  const groups = new Map<string, any[]>();
+  const groups = new Map<string, CliEntityLike[]>();
 
   for (const e of entities) {
     let groupValue: string;
 
     if (groupByKey === 'type') {
-      groupValue = e.type;
+      groupValue = e.type ?? '(no type)';
     } else if (groupByKey === 'storey') {
       const storey = bim.storey(e.ref);
-      groupValue = storey?.name ?? '(no storey)';
+      groupValue = firstNonBlank(storey?.name) ?? '(no storey)';
     } else if (groupByKey === 'material') {
       const mat = bim.materials(e.ref);
-      groupValue = mat?.materials?.[0] ?? mat?.name ?? '(no material)';
+      groupValue = firstNonBlank(extractFirstMaterialName(mat), mat?.name) ?? '(no material)';
     } else if (groupByKey.includes('.')) {
       // PsetName.PropName
       const [psetName, propName] = groupByKey.split('.', 2);
       const props = bim.properties(e.ref);
-      const pset = props.find((p: any) => p.name === psetName);
-      const prop = pset?.properties?.find((p: any) => p.name === propName);
+      const prop = findPropertyInSets<CliPropertyItem>(props, psetName, propName);
       groupValue = prop?.value != null ? String(prop.value) : `(no ${propName})`;
     } else {
-      groupValue = e[groupByKey] ?? `(no ${groupByKey})`;
+      const raw: unknown = Reflect.get(e, groupByKey);
+      groupValue = typeof raw === 'string' && raw.length > 0 ? raw : `(no ${groupByKey})`;
     }
 
     const existing = groups.get(groupValue);
@@ -221,25 +231,23 @@ export function outputGroupBy(entities: any[], groupByKey: string, sumQuantity: 
   // Compute per-group aggregation if a quantity is specified alongside --group-by
   const mode = aggMode ?? 'sum';
   const groupAgg = new Map<string, number>();
+  // #4252: how many of the group's entities actually carried `sumQuantity`
+  // (getQuantityValue returned non-null). A group where this is 0 has NO
+  // data for the quantity — its aggregated value below is a fabricated 0,
+  // not a real sum/avg/min/max, and must be told apart from a group whose
+  // real aggregate genuinely computes to 0.
+  const groupMatched = new Map<string, number>();
   if (sumQuantity) {
     for (const [key, groupEntities] of groups) {
-      let sum = 0;
-      let count = 0;
-      let minVal = Infinity;
-      let maxVal = -Infinity;
+      const vals: number[] = [];
       for (const e of groupEntities) {
         const val = getQuantityValue(bim, e.ref, sumQuantity);
-        if (val !== null) {
-          sum += val;
-          count++;
-          if (val < minVal) minVal = val;
-          if (val > maxVal) maxVal = val;
-        }
+        if (val !== null) vals.push(val);
       }
-      if (mode === 'avg') groupAgg.set(key, count > 0 ? sum / count : 0);
-      else if (mode === 'min') groupAgg.set(key, count > 0 ? minVal : 0);
-      else if (mode === 'max') groupAgg.set(key, count > 0 ? maxVal : 0);
-      else groupAgg.set(key, sum);
+      // Shared finite-guarded reduction; an empty group stays 0 here, but
+      // groupMatched (below) records that it is a fabricated 0.
+      groupAgg.set(key, aggregateFinite(vals, mode) ?? 0);
+      groupMatched.set(key, vals.length);
     }
   }
 
@@ -252,7 +260,15 @@ export function outputGroupBy(entities: any[], groupByKey: string, sumQuantity: 
     if (groupLimit) entries = entries.slice(0, groupLimit);
     for (const [key, groupEntities] of entries) {
       const entry: Record<string, unknown> = { count: groupEntities.length };
-      if (sumQuantity) entry[sumQuantity] = groupAgg.get(key) ?? 0;
+      if (sumQuantity) {
+        entry[sumQuantity] = groupAgg.get(key) ?? 0;
+        // #4252: always present alongside sumQuantity (all four aggregation
+        // modes share the same "0 matched" ambiguity, not just avg) so a
+        // JSON consumer can tell a real 0 from a group with no quantity
+        // data at all: matchedEntities === 0 means the number above is
+        // fabricated, not measured.
+        entry.matchedEntities = groupMatched.get(key) ?? 0;
+      }
       if (sumQuantity && mode !== 'sum') entry.aggregation = mode;
       result[key] = entry;
     }
@@ -265,16 +281,28 @@ export function outputGroupBy(entities: any[], groupByKey: string, sumQuantity: 
     for (const [key, groupEntities] of sorted) {
       if (sumQuantity) {
         const agg = groupAgg.get(key) ?? 0;
-        process.stdout.write(`  ${key}:  ${groupEntities.length} elements,  ${sumQuantity} ${modeLabel}: ${mode === 'avg' ? agg.toFixed(4) : agg}\n`);
+        const matchedCount = groupMatched.get(key) ?? 0;
+        // #4252: annotate a group whose aggregate is fabricated (no entity
+        // in the group carried this quantity at all) so the text rendering
+        // agrees with the --json matchedEntities field, instead of printing
+        // a bare 0 indistinguishable from a real zero aggregate.
+        const noData = matchedCount === 0 ? '  (no data)' : '';
+        process.stdout.write(`  ${key}:  ${groupEntities.length} elements,  ${sumQuantity} ${modeLabel}: ${mode === 'avg' ? agg.toFixed(4) : agg}${noData}\n`);
       } else {
         process.stdout.write(`  ${key}: ${groupEntities.length}\n`);
       }
     }
     if (sumQuantity) {
-      const grandTotal = [...groupAgg.values()].reduce((a, b) => a + b, 0);
+      const totalMatched = [...groupMatched.values()].reduce((a, b) => a + b, 0);
       process.stdout.write(`\n  Total: ${entities.length} entities in ${groups.size} groups\n`);
-      if (grandTotal === 0 && entities.length > 0) {
-        process.stderr.write(`\n  Warning: All ${sumQuantity} values are 0. The file may not contain quantity data for this property.\n`);
+      // #4252: warn only when NO group in the result matched any quantity
+      // data — the prior check compared the grand total to 0, which both
+      // missed a mix of real-data and no-data groups (the ones with data
+      // could sum to nonzero and mask a same-run no-data group) and
+      // false-flagged a real aggregate that legitimately cancels to 0
+      // (e.g. sum of [-5, 5]).
+      if (totalMatched === 0 && entities.length > 0) {
+        process.stderr.write(`\n  Warning: No ${sumQuantity} quantity data found for any entity. The values above are 0 because none was found, not because the property genuinely measures 0.\n`);
       }
       process.stdout.write('\n');
     } else {
@@ -283,7 +311,50 @@ export function outputGroupBy(entities: any[], groupByKey: string, sumQuantity: 
   }
 }
 
-export function outputEntities(entities: any[], args: string[], bim: any, jsonOutput: boolean): void {
+/**
+ * B6/F8: `--unique` distinct-value counts for `material`, `storey`, `type`,
+ * or a `PsetName.PropName` path. Pulled out of `queryCommand` so the
+ * blank/whitespace-name handling (`firstNonBlank`) is unit-testable without
+ * a fixture model.
+ */
+export function computeUniqueValues(entities: readonly CliEntityLike[], uniqueProp: string, bim: CliGroupBim): Map<string, number> {
+  const valueCounts = new Map<string, number>();
+
+  if (uniqueProp === 'material') {
+    for (const e of entities) {
+      const mat = bim.materials(e.ref);
+      const val = firstNonBlank(extractFirstMaterialName(mat), mat?.name) ?? '(no material)';
+      valueCounts.set(val, (valueCounts.get(val) ?? 0) + 1);
+    }
+  } else if (uniqueProp === 'storey') {
+    for (const e of entities) {
+      const storey = bim.storey(e.ref);
+      const val = firstNonBlank(storey?.name) ?? '(no storey)';
+      valueCounts.set(val, (valueCounts.get(val) ?? 0) + 1);
+    }
+  } else if (uniqueProp === 'type') {
+    for (const e of entities) {
+      const typeKey = e.type ?? '';
+      valueCounts.set(typeKey, (valueCounts.get(typeKey) ?? 0) + 1);
+    }
+  } else {
+    const dotIdx = uniqueProp.indexOf('.');
+    if (dotIdx <= 0) fatal(`Invalid --unique path: "${uniqueProp}". Expected: PsetName.PropName, or one of: material, storey, type`);
+    const psetName = uniqueProp.slice(0, dotIdx);
+    const propName = uniqueProp.slice(dotIdx + 1);
+
+    for (const e of entities) {
+      const psets = bim.properties(e.ref);
+      const prop = findPropertyInSets<CliPropertyItem>(psets, psetName, propName);
+      const val = prop?.value != null ? String(prop.value) : '(no value)';
+      valueCounts.set(val, (valueCounts.get(val) ?? 0) + 1);
+    }
+  }
+
+  return valueCounts;
+}
+
+export function outputEntities(entities: readonly CliEntityLike[], args: string[], bim: CliDetailBim, jsonOutput: boolean): void {
   const showProps = hasFlag(args, '--props');
   const showQuantities = hasFlag(args, '--quantities');
   const showMaterials = hasFlag(args, '--materials');
@@ -298,7 +369,8 @@ export function outputEntities(entities: any[], args: string[], bim: any, jsonOu
     || showAttributes || showRelationships || showTypeProps || showDocuments || showAll;
 
   if (jsonOutput || needsDetail) {
-    const result = entities.map((e: any) => {
+    const callDetail = <R>(fn: ((ref: CliEntityLike['ref']) => R) | undefined, name: string, ref: CliEntityLike['ref']): R => { if (!fn) throw new Error(`BIM context does not provide ${name}`); return fn.call(bim, ref); };
+    const result = entities.map(e => {
       const entry: Record<string, unknown> = {
         type: e.type,
         name: e.name,
@@ -306,14 +378,14 @@ export function outputEntities(entities: any[], args: string[], bim: any, jsonOu
         description: e.description || undefined,
         objectType: e.objectType || undefined,
       };
-      if (showAttributes || showAll) entry.attributes = bim.attributes(e.ref);
+      if (showAttributes || showAll) entry.attributes = callDetail(bim.attributes, 'attributes', e.ref);
       if (showProps || showAll) entry.properties = bim.properties(e.ref);
       if (showQuantities || showAll) entry.quantities = bim.quantities(e.ref);
       if (showMaterials || showAll) entry.materials = bim.materials(e.ref);
-      if (showClassifications || showAll) entry.classifications = bim.classifications(e.ref);
-      if (showTypeProps || showAll) entry.typeProperties = bim.typeProperties(e.ref);
-      if (showDocuments || showAll) entry.documents = bim.documents(e.ref);
-      if (showRelationships || showAll) entry.relationships = bim.relationships(e.ref);
+      if (showClassifications || showAll) entry.classifications = callDetail(bim.classifications, 'classifications', e.ref);
+      if (showTypeProps || showAll) entry.typeProperties = callDetail(bim.typeProperties, 'typeProperties', e.ref);
+      if (showDocuments || showAll) entry.documents = callDetail(bim.documents, 'documents', e.ref);
+      if (showRelationships || showAll) entry.relationships = callDetail(bim.relationships, 'relationships', e.ref);
       return entry;
     });
     printJson(result);
@@ -321,7 +393,7 @@ export function outputEntities(entities: any[], args: string[], bim: any, jsonOu
   }
 
   // Table output
-  const rows = entities.map((e: any) => [e.type, e.name, e.globalId]);
+  const rows = entities.map(e => [e.type ?? '', e.name ?? '', e.globalId ?? '']);
   process.stdout.write(formatTable(['Type', 'Name', 'GlobalId'], rows) + '\n');
   process.stderr.write(`\n${entities.length} entities\n`);
 }

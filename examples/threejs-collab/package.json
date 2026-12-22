@@ -1,0 +1,25 @@
+{
+  "name": "ifc-lite-collab-3d-demo",
+  "version": "1.0.13",
+  "private": true,
+  "type": "module",
+  "license": "MPL-2.0",
+  "description": "Three.js + @ifc-lite/collab — two-tab live 3D walls",
+  "scripts": {
+    "dev": "vite --port 5175",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "node ../../scripts/tsc7.mjs --noEmit"
+  },
+  "dependencies": {
+    "@ifc-lite/collab": "workspace:*",
+    "three": "^0.187.0",
+    "yjs": "^13.6.33"
+  },
+  "devDependencies": {
+    "@types/three": "^0.187.0",
+    "typescript": "^6.0.3",
+    "vite": "^8.3.8",
+    "vite-plugin-top-level-await": "^1.5.0",
+    "vite-plugin-wasm": "^3.6.0"
+  }
+}

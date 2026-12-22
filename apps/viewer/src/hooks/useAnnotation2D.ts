@@ -11,19 +11,24 @@
  */
 
 import { useCallback, useEffect, useRef } from 'react';
+import { isTextEntryElement } from '@/lib/keyboard-event';
+import { registerKeyboardCommand, registerKeyboardKeyUp } from '@/lib/commands/dispatcher';
 import type { Drawing2D } from '@ifc-lite/drawing-2d';
 import type {
   Annotation2DTool, Point2D, TextAnnotation2D,
   SelectedAnnotation2D, Measure2DResult, PolygonArea2DResult, CloudAnnotation2D,
 } from '@/store/slices/drawing2DSlice';
-import { computePolygonArea, computePolygonPerimeter, computePolygonCentroid } from '@/components/viewer/tools/computePolygonArea';
+import { computePolygonArea, computePolygonPerimeter } from '@/components/viewer/tools/computePolygonArea';
+import { hitTestAnnotations as hitTestAnnotationsPure } from '@/hooks/annotation2DHitTest';
+import { applyShiftConstraint, findSnapPoint as findSnapPointPure } from '@/hooks/annotation2DSnap';
+import type { DrawingViewMapping } from '@/lib/drawing2d-markup/drawing-view-mapping';
 
 // ─── Public interfaces ──────────────────────────────────────────────────────
 
 export interface UseAnnotation2DParams {
   drawing: Drawing2D | null;
-  viewTransform: { x: number; y: number; scale: number };
-  sectionAxis: 'down' | 'front' | 'side';
+  /** Drawing metres to screen, sheet placement included: markup is stored in drawing metres either way (#13212). */
+  mapping: DrawingViewMapping;
   containerRef: React.RefObject<HTMLDivElement | null>;
   activeTool: Annotation2DTool;
   setActiveTool: (tool: Annotation2DTool) => void;
@@ -74,8 +79,7 @@ const HIT_TEST_RADIUS_PX = 10;
 
 export function useAnnotation2D({
   drawing,
-  viewTransform,
-  sectionAxis,
+  mapping,
   containerRef,
   activeTool,
   setActiveTool,
@@ -122,164 +126,29 @@ export function useAnnotation2D({
     selectedAnnotation2D,
   };
 
-  // ── Coordinate conversion (depends on individual primitives, not object) ─
+  // ── Coordinate conversion: the canvas's markup mapping, read through a ref so callbacks never go stale ─
 
-  const scaleRef = useRef(viewTransform.scale);
-  const txRef = useRef(viewTransform.x);
-  const tyRef = useRef(viewTransform.y);
-  const axisRef = useRef(sectionAxis);
-  scaleRef.current = viewTransform.scale;
-  txRef.current = viewTransform.x;
-  tyRef.current = viewTransform.y;
-  axisRef.current = sectionAxis;
-
-  /** Convert screen px to drawing coords. Uses refs so it never goes stale. */
-  const screenToDrawing = useCallback((screenX: number, screenY: number): Point2D => {
-    const axis = axisRef.current;
-    const scaleX = axis === 'side' ? -scaleRef.current : scaleRef.current;
-    const scaleY = axis !== 'down' ? -scaleRef.current : scaleRef.current;
-    return {
-      x: (screenX - txRef.current) / scaleX,
-      y: (screenY - tyRef.current) / scaleY,
-    };
-  }, []); // stable — reads from refs
-
-  /** Convert drawing coords to screen px. */
-  const drawingToScreen = useCallback((pt: Point2D): { x: number; y: number } => {
-    const axis = axisRef.current;
-    const scaleX = axis === 'side' ? -scaleRef.current : scaleRef.current;
-    const scaleY = axis === 'down' ? scaleRef.current : -scaleRef.current;
-    return {
-      x: pt.x * scaleX + txRef.current,
-      y: pt.y * scaleY + tyRef.current,
-    };
-  }, []); // stable
-
-  // ── Orthogonal constraint (shift held) ────────────────────────────────
-
-  const applyShiftConstraint = useCallback((anchor: Point2D, point: Point2D): Point2D => {
-    const dx = Math.abs(point.x - anchor.x);
-    const dy = Math.abs(point.y - anchor.y);
-    return dx > dy ? { x: point.x, y: anchor.y } : { x: anchor.x, y: point.y };
-  }, []);
+  const mappingRef = useRef(mapping);
+  mappingRef.current = mapping;
+  const screenToDrawing = useCallback((x: number, y: number): Point2D => mappingRef.current.toDrawing({ x, y }), []);
+  const drawingToScreen = useCallback((pt: Point2D): Point2D => mappingRef.current.toScreen(pt), []);
 
   // ── Snap point detection ──────────────────────────────────────────────
 
-  const findSnapPoint = useCallback((drawingCoord: Point2D): Point2D | null => {
-    if (!drawing) return null;
-    const snapThreshold = 10 / scaleRef.current;
-    let bestSnap: Point2D | null = null;
-    let bestDist = snapThreshold;
-
-    // Check vertices first (early return on close match)
-    for (const polygon of drawing.cutPolygons) {
-      for (const pt of polygon.polygon.outer) {
-        const dist = Math.sqrt((pt.x - drawingCoord.x) ** 2 + (pt.y - drawingCoord.y) ** 2);
-        if (dist < bestDist * 0.7) return { x: pt.x, y: pt.y };
-      }
-      for (const hole of polygon.polygon.holes) {
-        for (const pt of hole) {
-          const dist = Math.sqrt((pt.x - drawingCoord.x) ** 2 + (pt.y - drawingCoord.y) ** 2);
-          if (dist < bestDist * 0.7) return { x: pt.x, y: pt.y };
-        }
-      }
-    }
-    for (const line of drawing.lines) {
-      for (const pt of [line.line.start, line.line.end]) {
-        const dist = Math.sqrt((pt.x - drawingCoord.x) ** 2 + (pt.y - drawingCoord.y) ** 2);
-        if (dist < bestDist * 0.7) return { x: pt.x, y: pt.y };
-      }
-    }
-
-    // Then check edge proximity
-    for (const polygon of drawing.cutPolygons) {
-      const outer = polygon.polygon.outer;
-      for (let i = 0; i < outer.length; i++) {
-        const { point, dist } = nearestPointOnSegment(drawingCoord, outer[i], outer[(i + 1) % outer.length]);
-        if (dist < bestDist) { bestDist = dist; bestSnap = point; }
-      }
-      for (const hole of polygon.polygon.holes) {
-        for (let i = 0; i < hole.length; i++) {
-          const { point, dist } = nearestPointOnSegment(drawingCoord, hole[i], hole[(i + 1) % hole.length]);
-          if (dist < bestDist) { bestDist = dist; bestSnap = point; }
-        }
-      }
-    }
-    for (const line of drawing.lines) {
-      const { point, dist } = nearestPointOnSegment(drawingCoord, line.line.start, line.line.end);
-      if (dist < bestDist) { bestDist = dist; bestSnap = point; }
-    }
-
-    return bestSnap;
-  }, [drawing]); // only recreated when the drawing changes
+  const findSnapPoint = useCallback(
+    (drawingCoord: Point2D): Point2D | null => findSnapPointPure(drawing, drawingCoord, mappingRef.current.pxPerMetre),
+    [drawing], // only recreated when the drawing changes
+  );
 
   // ── Hit-testing for annotation selection ──────────────────────────────
 
   const hitTestAnnotations = useCallback((screenX: number, screenY: number): SelectedAnnotation2D | null => {
-    const threshold = HIT_TEST_RADIUS_PX;
     const { textAnnotations2D: texts, cloudAnnotations2D: clouds,
       polygonArea2DResults: polys, measure2DResults: measures } = storeRef.current;
-
-    // Text annotations (highest priority — small precise targets)
-    for (const annotation of texts) {
-      if (!annotation.text.trim()) continue;
-      const sp = drawingToScreen(annotation.position);
-      const fontSize = annotation.fontSize;
-      const lines = annotation.text.split('\n');
-      const lineHeight = fontSize * 1.3;
-      const padding = 6;
-      const approxCharWidth = fontSize * 0.6;
-      const maxLineLen = Math.max(...lines.map((l) => l.length));
-      const w = maxLineLen * approxCharWidth + padding * 2;
-      const h = lines.length * lineHeight + padding * 2;
-      if (screenX >= sp.x - 2 && screenX <= sp.x + w + 2 &&
-          screenY >= sp.y - 2 && screenY <= sp.y + h + 2) {
-        return { type: 'text', id: annotation.id };
-      }
-    }
-
-    // Cloud annotations
-    for (const cloud of clouds) {
-      if (cloud.points.length < 2) continue;
-      const sp1 = drawingToScreen(cloud.points[0]);
-      const sp2 = drawingToScreen(cloud.points[1]);
-      const minX = Math.min(sp1.x, sp2.x);
-      const maxX = Math.max(sp1.x, sp2.x);
-      const minY = Math.min(sp1.y, sp2.y);
-      const maxY = Math.max(sp1.y, sp2.y);
-      if (screenX >= minX - threshold && screenX <= maxX + threshold &&
-          screenY >= minY - threshold && screenY <= maxY + threshold) {
-        return { type: 'cloud', id: cloud.id };
-      }
-    }
-
-    // Polygon area results (edge proximity + centroid label)
-    for (const result of polys) {
-      if (result.points.length < 3) continue;
-      for (let i = 0; i < result.points.length; i++) {
-        const a = drawingToScreen(result.points[i]);
-        const b = drawingToScreen(result.points[(i + 1) % result.points.length]);
-        if (nearestPointOnScreenSegment({ x: screenX, y: screenY }, a, b).dist < threshold) {
-          return { type: 'polygon', id: result.id };
-        }
-      }
-      const centroid = computePolygonCentroid(result.points);
-      const sc = drawingToScreen(centroid);
-      if (Math.abs(screenX - sc.x) < 40 && Math.abs(screenY - sc.y) < 20) {
-        return { type: 'polygon', id: result.id };
-      }
-    }
-
-    // Measure results (line proximity)
-    for (const result of measures) {
-      const sa = drawingToScreen(result.start);
-      const sb = drawingToScreen(result.end);
-      if (nearestPointOnScreenSegment({ x: screenX, y: screenY }, sa, sb).dist < threshold) {
-        return { type: 'measure', id: result.id };
-      }
-    }
-
-    return null;
+    return hitTestAnnotationsPure({
+      screenX, screenY, threshold: HIT_TEST_RADIUS_PX, drawingToScreen,
+      texts, clouds, polys, measures,
+    });
   }, [drawingToScreen]); // stable — reads annotation data from storeRef
 
   // ── Get annotation origin (reads latest data from refs) ───────────────
@@ -307,7 +176,7 @@ export function useAnnotation2D({
   const isNearFirstVertex = useCallback((drawingCoord: Point2D): boolean => {
     if (polygonArea2DPoints.length < 3) return false;
     const first = polygonArea2DPoints[0];
-    const threshold = CLOSE_POLYGON_THRESHOLD_PX / scaleRef.current;
+    const threshold = CLOSE_POLYGON_THRESHOLD_PX / mappingRef.current.pxPerMetre;
     const dx = drawingCoord.x - first.x;
     const dy = drawingCoord.y - first.y;
     return Math.sqrt(dx * dx + dy * dy) < threshold;
@@ -316,39 +185,27 @@ export function useAnnotation2D({
   // ── Keyboard shortcuts ────────────────────────────────────────────────
 
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Shift') {
-        shiftHeldRef.current = true;
-      }
-      if (e.key === 'Escape') {
-        // 1. Cancel in-progress work
-        if (activeTool === 'polygon-area') cancelPolygonArea2D();
-        else if (activeTool === 'cloud') cancelCloudAnnotation2D();
-        else if (activeTool === 'text') setTextAnnotation2DEditing(null);
-        // 2. Exit any creation tool back to select/pan
-        if (activeTool !== 'none') {
-          setActiveTool('none');
-        }
-        // 3. Deselect
-        if (storeRef.current.selectedAnnotation2D) setSelectedAnnotation2D(null);
-      }
-      if ((e.key === 'Delete' || e.key === 'Backspace') && storeRef.current.selectedAnnotation2D) {
-        const activeEl = document.activeElement;
-        if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')) return;
-        e.preventDefault();
-        deleteSelectedAnnotation2D();
-      }
-    };
-
-    const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.key === 'Shift') shiftHeldRef.current = false;
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('keyup', handleKeyUp);
+    const removeShift = registerKeyboardCommand('drawing2d.orthogonal', () => {
+      shiftHeldRef.current = true;
+      return false; // Measurement observes the same modifier.
+    }, { ignoreModifiers: true, allowInTextEntry: true });
+    const removeCancel = registerKeyboardCommand('drawing2d.cancel', () => {
+      if (activeTool === 'polygon-area') cancelPolygonArea2D();
+      else if (activeTool === 'cloud') cancelCloudAnnotation2D();
+      else if (activeTool === 'text') setTextAnnotation2DEditing(null);
+      if (activeTool !== 'none') setActiveTool('none');
+      if (storeRef.current.selectedAnnotation2D) setSelectedAnnotation2D(null);
+    }, { active: () => activeTool !== 'none' || Boolean(storeRef.current.selectedAnnotation2D),
+      allowInTextEntry: true, ignoreModifiers: true });
+    const removeDelete = registerKeyboardCommand('drawing2d.delete', () => {
+      if (!storeRef.current.selectedAnnotation2D || isTextEntryElement(document.activeElement)) return false;
+      deleteSelectedAnnotation2D();
+    }, { active: () => Boolean(storeRef.current.selectedAnnotation2D) });
+    const removeKeyUp = registerKeyboardKeyUp((event) => {
+      if (event.key === 'Shift') shiftHeldRef.current = false;
+    });
     return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('keyup', handleKeyUp);
+      removeShift(); removeCancel(); removeDelete(); removeKeyUp();
     };
   }, [activeTool, setActiveTool, cancelPolygonArea2D, cancelCloudAnnotation2D,
     setTextAnnotation2DEditing, setSelectedAnnotation2D, deleteSelectedAnnotation2D]);
@@ -431,7 +288,7 @@ export function useAnnotation2D({
     }
     return false; // not consumed — let panning proceed
   }, [activeTool, containerRef, screenToDrawing, findSnapPoint, isNearFirstVertex,
-    applyShiftConstraint, polygonArea2DPoints, addPolygonArea2DPoint, completePolygonArea2D,
+    polygonArea2DPoints, addPolygonArea2DPoint, completePolygonArea2D,
     addTextAnnotation2D, setTextAnnotation2DEditing,
     cloudAnnotation2DPoints, addCloudAnnotation2DPoint, completeCloudAnnotation2D,
     hitTestAnnotations, getAnnotationOrigin, setSelectedAnnotation2D]);
@@ -480,13 +337,22 @@ export function useAnnotation2D({
 
     setAnnotation2DCursorPos(point);
   }, [activeTool, containerRef, screenToDrawing, findSnapPoint, setMeasure2DSnapPoint,
-    setAnnotation2DCursorPos, applyShiftConstraint, polygonArea2DPoints, cloudAnnotation2DPoints,
+    setAnnotation2DCursorPos, polygonArea2DPoints, cloudAnnotation2DPoints,
     commitDragPosition]);
 
-  const handleMouseUp = useCallback((_e: React.MouseEvent) => {
+  const endDrag = useCallback(() => {
     isDraggingRef.current = false;
     dragOffsetRef.current = null;
   }, []);
+  const handleMouseUp = useCallback((_e: React.MouseEvent) => endDrag(), [endDrag]);
+
+  // A release outside the canvas never reaches its onMouseUp (like useMeasure2D's
+  // global mouseup); a lost pointer or window blur ends the drag too.
+  useEffect(() => {
+    const events = ['mouseup', 'pointercancel', 'blur'] as const;
+    for (const type of events) window.addEventListener(type, endDrag);
+    return () => { for (const type of events) window.removeEventListener(type, endDrag); };
+  }, [endDrag]);
 
   const handleDoubleClick = useCallback((e: React.MouseEvent) => {
     if (activeTool === 'polygon-area' && polygonArea2DPoints.length >= 3) {
@@ -514,38 +380,3 @@ export function useAnnotation2D({
     isDraggingRef,
   };
 }
-
-// ─── Helpers (module-level, zero allocation) ────────────────────────────────
-
-function nearestPointOnSegment(
-  p: Point2D, a: Point2D, b: Point2D
-): { point: Point2D; dist: number } {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq < 0.0001) {
-    return { point: a, dist: Math.sqrt((p.x - a.x) ** 2 + (p.y - a.y) ** 2) };
-  }
-  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
-  const nearest = { x: a.x + t * dx, y: a.y + t * dy };
-  return { point: nearest, dist: Math.sqrt((p.x - nearest.x) ** 2 + (p.y - nearest.y) ** 2) };
-}
-
-function nearestPointOnScreenSegment(
-  p: { x: number; y: number },
-  a: { x: number; y: number },
-  b: { x: number; y: number }
-): { dist: number } {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq < 0.01) {
-    return { dist: Math.sqrt((p.x - a.x) ** 2 + (p.y - a.y) ** 2) };
-  }
-  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
-  const nx = a.x + t * dx;
-  const ny = a.y + t * dy;
-  return { dist: Math.sqrt((p.x - nx) ** 2 + (p.y - ny) ** 2) };
-}
-
-export default useAnnotation2D;

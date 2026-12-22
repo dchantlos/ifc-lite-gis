@@ -2,776 +2,364 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+import { getOrCreateMutationView } from '@/sdk/adapters/mutation-view';
+import type { ExportSurface } from '@/lib/analytics-export-events';
+import { modelDisplayLabels } from '@/lib/model-labels.js';
+import { useSectionExport } from '@/lib/export/section-export';
+import { modelAppearanceAssets } from '@/lib/appearance/model-assets';
+
 /**
  * Export Dialog for IFC export with property mutations
  *
  * Schema drives the output format automatically:
- * - IFC2X3 / IFC4 / IFC4X3 → .ifc (STEP)
+ * - IFC2X3 / IFC4 / IFC4X3 → .ifc (STEP), or .ifczip with image resources
  * - IFC5 → .ifcx (JSON + USD geometry)
  *
- * "Changes Only" exports just mutations:
+ * "Changes only" exports just mutations:
  * - Below IFC5 → .json
  * - IFC5 → .ifcx
+ *
+ * `ExportDialogShell` owns open/busy/result state and guarded chrome (#5848).
+ * This component owns the options and delegates execution to `export-dialog-runner`.
  */
 
 import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
-import {
-  Download,
-  AlertCircle,
-  Check,
-  Loader2,
-  ArrowUp,
-  ArrowDown,
-} from 'lucide-react';
+import { useChanged } from '@/hooks/useChanged';
+import { Download } from 'lucide-react';
+import { Spinner } from '@/components/ui/spinner';
 import { Button } from '@/components/ui/button';
-import { Label } from '@/components/ui/label';
-import { Switch } from '@/components/ui/switch';
-import { Badge } from '@/components/ui/badge';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from '@/components/ui/dialog';
-import {
-  Alert,
-  AlertDescription,
-  AlertTitle,
-} from '@/components/ui/alert';
 import { Progress } from '@/components/ui/progress';
 import { useViewerStore } from '@/store';
-import { configureMutationView } from '@/utils/configureMutationView';
-import { toast } from '@/components/ui/toast';
-import { ensureModelExportReady } from '@/services/desktop-export';
-import { StepExporter, MergedExporter, Ifc5Exporter, IFC5_KNOWN_PROP_NAMES, type MergeModelInput, type ExportProgress, type StepExportProgress } from '@ifc-lite/export';
-import { MutablePropertyView } from '@ifc-lite/mutations';
-import type { IfcDataStore } from '@ifc-lite/parser';
-import { spliceScheduleIntoExport } from '@/sdk/adapters/export-schedule-splice';
-
-type ExportScope = 'single' | 'merged';
-type SchemaVersion = 'IFC2X3' | 'IFC4' | 'IFC4X3' | 'IFC5';
+import { useTranslation } from '@/i18n';
+import { resolveExportVisibility } from '@/store/exportVisibility';
+import { useOptionalExtensionHost } from '@/sdk/extension-host-context';
+import { landXmlDownloadInput } from '@/lib/export/landXmlIfcDownload.js';
+import { landXmlExportPlan } from '@/lib/export/landXmlIfcPlan.js';
+import { landXmlExportExtension } from '@/lib/export/landXmlIfcImagery.js';
+import { preferredExportModelId } from './export-model-default';
+import { canExportRoomAsStep } from '@/lib/collab/room-step-export';
+import { roomSymbolicSource } from '@/lib/collab/room-symbolic-source';
+import { canWriteIfcFromStores, listExportModels, resolveExportModel, stepSkipReason } from './export-model-selection';
+import { mergeSkipNotice, statedMergeSkips } from './export-merge-inputs';
+import { exportOutputInfo } from './export-output-format.js';
+import { ExportDialogShell } from './ExportDialogShell';
+import { ExportDialogScopeOptions } from './export-dialog-scope-options';
+import { ExportDialogSchemaOptions } from './export-dialog-schema-options';
+import { ExportDialogToggleOptions } from './export-dialog-toggle-options';
+import {
+  countExportModifications,
+  executeExportDialog,
+  getSchemaConversionDirection,
+  hasFilterableExportProperties,
+  type ExportProgressState,
+  type ExportScope,
+  type SchemaVersion,
+  type UnitReconciliationMode,
+} from './export-dialog-runner';
 
 interface ExportDialogProps {
-  trigger?: React.ReactNode;
+  surface: ExportSurface; trigger?: React.ReactNode;
+  initialChangesOnly?: boolean;
 }
-
-function toBlobPart(content: string | Uint8Array): BlobPart {
-  if (typeof content === 'string') return content;
-  const bytes = new Uint8Array(content.byteLength);
-  bytes.set(content);
-  return bytes;
-}
-
-export function ExportDialog({ trigger }: ExportDialogProps) {
+export function ExportDialog({ surface, trigger, initialChangesOnly = false }: ExportDialogProps) {
+  const { t } = useTranslation();
   const models = useViewerStore((s) => s.models);
+  const activeModelId = useViewerStore((s) => s.activeModelId);
   const dirtyModels = useViewerStore((s) => s.dirtyModels);
   const getMutationView = useViewerStore((s) => s.getMutationView);
-  const registerMutationView = useViewerStore((s) => s.registerMutationView);
-  const getModifiedEntityCount = useViewerStore((s) => s.getModifiedEntityCount);
+  // Subscribed so the pending-changes count refreshes while the dialog is open
+  // (getMutationView is a stable action ref). Schedule
+  // edits don't bump mutationVersion, so the schedule fields are subscribed too.
+  const mutationVersion = useViewerStore((s) => s.mutationVersion);
+  const scheduleData = useViewerStore((s) => s.scheduleData);
+  const scheduleIsEdited = useViewerStore((s) => s.scheduleIsEdited);
+  const scheduleSourceModelId = useViewerStore((s) => s.scheduleSourceModelId);
+  const georefMutations = useViewerStore((s) => s.georefMutations);
   const hiddenEntities = useViewerStore((s) => s.hiddenEntities);
   const isolatedEntities = useViewerStore((s) => s.isolatedEntities);
-  const hiddenEntitiesByModel = useViewerStore((s) => s.hiddenEntitiesByModel);
-  const isolatedEntitiesByModel = useViewerStore((s) => s.isolatedEntitiesByModel);
+  // Keep visibility subscriptions so the options refresh when Class, storey,
+  // or type filters change; export reads the live store snapshot (#4328).
+  const classFilter = useViewerStore((s) => s.classFilter);
+  const selectedStoreys = useViewerStore((s) => s.selectedStoreys);
+  const typeVisibility = useViewerStore((s) => s.typeVisibility);
+  const structuralViewMode = useViewerStore((s) => s.structuralViewMode);
+  const lensHiddenIds = useViewerStore((s) => s.lensHiddenIds);
   // Also get legacy single-model state for backward compatibility
   const legacyIfcDataStore = useViewerStore((s) => s.ifcDataStore);
   const legacyGeometryResult = useViewerStore((s) => s.geometryResult);
+  // Optional extension host — emits the export.run action when present
+  // so the local pattern miner can spot load → export workflows.
+  const extensionHost = useOptionalExtensionHost();
 
-  const [open, setOpen] = useState(false);
   const [schema, setSchema] = useState<SchemaVersion | ''>('');
   const [selectedModelId, setSelectedModelId] = useState<string>('');
   const [exportScope, setExportScope] = useState<ExportScope>('single');
   const [includeGeometry, setIncludeGeometry] = useState(true);
   const [applyMutations, setApplyMutations] = useState(true);
-  const [changesOnly, setChangesOnly] = useState(false);
+  const [changesOnly, setChangesOnly] = useState(initialChangesOnly);
   const [visibleOnly, setVisibleOnly] = useState(false);
+  // How a merged export reconciles models with different length units.
+  const [unitReconciliation, setUnitReconciliation] = useState<UnitReconciliationMode>('auto');
   const [onlyKnownProperties, setOnlyKnownProperties] = useState(true);
-  const [isExporting, setIsExporting] = useState(false);
-  const [exportResult, setExportResult] = useState<{ success: boolean; message: string } | null>(null);
-  const [exportProgress, setExportProgress] = useState<{
-    phase: string;
-    percent: number;
-    entitiesProcessed: number;
-    entitiesTotal: number;
-    currentModel?: string;
-  } | null>(null);
-  const scrollAreaRef = useRef<HTMLDivElement>(null);
-  const prevProgressRef = useRef<typeof exportProgress>(null);
-
-  const scrollToBottom = useCallback(() => {
-    if (scrollAreaRef.current) {
-      scrollAreaRef.current.scrollTop = scrollAreaRef.current.scrollHeight;
-    }
-  }, []);
+  const [exportProgress, setExportProgress] = useState<ExportProgressState | null>(null);
+  // Scroll progress into the shell's own scrollable container.
+  const progressAnchorRef = useRef<HTMLDivElement>(null);
+  const prevProgressRef = useRef<ExportProgressState | null>(null);
 
   // Auto-scroll when progress first appears
   useEffect(() => {
-    if (exportProgress && !prevProgressRef.current) scrollToBottom();
+    if (exportProgress && !prevProgressRef.current) {
+      progressAnchorRef.current?.scrollIntoView({ block: 'end' });
+    }
     prevProgressRef.current = exportProgress;
-  }, [exportProgress, scrollToBottom]);
+  }, [exportProgress]);
 
-  // Derived: is this an IFC5/IFCX export?
-  const isIfc5 = schema === 'IFC5';
+  const exportModelLabels = useMemo(() => modelDisplayLabels(models, 32), [models]);
+  const modelList = useMemo(
+    () => listExportModels(models, dirtyModels, legacyIfcDataStore),
+    [models, dirtyModels, legacyIfcDataStore],
+  );
 
-  // Get list of models with data stores - includes both federated models and legacy single-model
-  const modelList = useMemo(() => {
-    const list = Array.from(models.values()).map((m) => ({
-      id: m.id,
-      name: m.name,
-      isDirty: dirtyModels.has(m.id),
-      schemaVersion: m.schemaVersion,
-    }));
+  // Keep a removed selection from stranding the dialog. The open handler below
+  // deliberately re-seeds from the active model each time: authoring commands
+  // select their destination, so Export follows the object the user just made.
+  if (selectedModelId && !modelList.some(model => model.id === selectedModelId)) {
+    setSelectedModelId(modelList[0]?.id ?? '');
+  }
 
-    // If no models in Map but legacy data exists, add a synthetic entry
-    if (list.length === 0 && legacyIfcDataStore) {
-      list.push({
-        id: '__legacy__',
-        name: 'Current Model',
-        isDirty: false,
-        schemaVersion: legacyIfcDataStore.schemaVersion,
-      });
+  // #5605 (via the shell): re-seed the model selection every time the dialog
+  // opens, same as the pre-#5848 `onOpen` handler did. The shell clears the
+  // rendered result itself.
+  const handleDialogOpenStateChange = useCallback((open: boolean) => {
+    if (open) {
+      setSelectedModelId(preferredExportModelId(modelList.map(model => model.id), activeModelId));
+      setChangesOnly(initialChangesOnly);
     }
+  }, [modelList, activeModelId, initialChangesOnly]);
 
-    return list;
-  }, [models, dirtyModels, legacyIfcDataStore]);
-
-  // Select first model by default
-  useMemo(() => {
-    if (modelList.length > 0 && !selectedModelId) {
-      setSelectedModelId(modelList[0].id);
-    }
-  }, [modelList, selectedModelId]);
-
-  // Get selected model's data - supports both federated and legacy mode
-  const selectedModel = useMemo(() => {
-    if (selectedModelId === '__legacy__' && legacyIfcDataStore && legacyGeometryResult) {
-      // Return a synthetic FederatedModel-like object for legacy mode
-      return {
-        id: '__legacy__',
-        name: 'Current Model',
-        ifcDataStore: legacyIfcDataStore,
-        geometryResult: legacyGeometryResult,
-        visible: true,
-        collapsed: false,
-        schemaVersion: legacyIfcDataStore.schemaVersion,
-      };
-    }
-    return models.get(selectedModelId);
-  }, [models, selectedModelId, legacyIfcDataStore, legacyGeometryResult]);
+  const selectedModel = useMemo(
+    () => resolveExportModel(models, selectedModelId, legacyIfcDataStore, legacyGeometryResult),
+    [models, selectedModelId, legacyIfcDataStore, legacyGeometryResult],
+  );
+  const selectedMutationView = useViewerStore((s) => (selectedModelId ? s.getMutationView(selectedModelId) : null));
+  const selectedRoomView = selectedMutationView ?? undefined;
+  // #4937: not a blanket refusal any more — "are the loaded records covered by
+  // the mapping?", answered without building the file.
+  const landXmlPlan = useMemo(() => landXmlExportPlan(models, selectedModel, exportScope === 'merged'),
+    [models, selectedModel, exportScope]);
+  const portableRoomStore = selectedModel?.ifcDataStore
+    && canExportRoomAsStep(selectedModel.ifcDataStore, selectedRoomView)
+    ? roomSymbolicSource(selectedModel.ifcDataStore)?.dataStore
+    : undefined;
 
   // Ensure mutation view exists for selected model
   useEffect(() => {
     if (!selectedModel?.ifcDataStore || !selectedModelId) return;
+    getOrCreateMutationView(useViewerStore, selectedModelId);
+  }, [selectedModel?.ifcDataStore, selectedModelId]);
 
-    // Check if mutation view already exists
-    let mutationView = getMutationView(selectedModelId);
-    if (mutationView) return;
+  // A covered LandXML model has only one target: the mapping derives IFC4X3.
+  const modelSchema = (landXmlPlan?.covered ? 'IFC4X3'
+    : portableRoomStore?.schemaVersion ?? selectedModel?.schemaVersion) as SchemaVersion | undefined;
+  if (useChanged([selectedModel?.schemaVersion, portableRoomStore?.schemaVersion, landXmlPlan?.covered]) && modelSchema) {
+    setSchema(modelSchema);
+  }
 
-    // Create new mutation view with on-demand property extractor
-    const dataStore = selectedModel.ifcDataStore;
-    mutationView = new MutablePropertyView(dataStore.properties || null, selectedModelId);
+  const isIfc5 = schema === 'IFC5';
+  if (isIfc5 && exportScope !== 'single') setExportScope('single');
+  const sectionExport = useSectionExport(visibleOnly && includeGeometry && !changesOnly && !isIfc5);
+  const sectionOptions = sectionExport.options;
 
-    configureMutationView(mutationView, dataStore as IfcDataStore);
-
-    // Register the mutation view
-    registerMutationView(selectedModelId, mutationView);
-  }, [selectedModel, selectedModelId, getMutationView, registerMutationView]);
-
-  // Default schema to selected model's schema version
-  useEffect(() => {
-    if (!selectedModel) return;
-    const modelSchema = selectedModel.schemaVersion as SchemaVersion;
-    if (modelSchema) {
-      setSchema(modelSchema);
-    }
-  }, [selectedModel?.schemaVersion]);
+  const canExportIfc = landXmlPlan === null || (landXmlPlan.covered && schema === 'IFC4X3');
+  // Mutation deltas are source-independent JSON; only full IFC synthesis is refused.
+  const exportAllowed = (canExportIfc && canWriteIfcFromStores(models, exportScope, isIfc5)) || (changesOnly && !isIfc5);
 
   // Determine schema conversion direction
-  const sourceSchema = (selectedModel?.schemaVersion as SchemaVersion) || '';
-  const schemaConversion = useMemo(() => {
-    if (!sourceSchema || !schema) return null;
-    const order: Record<string, number> = { IFC2X3: 1, IFC4: 2, IFC4X3: 3, IFC5: 4 };
-    const src = order[sourceSchema] ?? 0;
-    const dst = order[schema] ?? 0;
-    if (src === dst) return null;
-    return src < dst ? 'upgrade' as const : 'downgrade' as const;
-  }, [sourceSchema, schema]);
+  const sourceSchema = ((portableRoomStore?.schemaVersion ?? selectedModel?.schemaVersion) as SchemaVersion) || '';
+  const schemaConversion = useMemo(
+    () => getSchemaConversionDirection(sourceSchema, schema, Boolean(landXmlPlan?.covered)),
+    [sourceSchema, schema, landXmlPlan?.covered],
+  );
 
-  // Reset scope to single when switching to IFC5 (merged not supported)
-  useEffect(() => {
-    if (isIfc5) {
-      setExportScope('single');
-    }
-  }, [isIfc5]);
-
-  const modifiedCount = useMemo(() => {
-    return getModifiedEntityCount();
-  }, [getModifiedEntityCount]);
+  const modifiedCount = useMemo(
+    () => countExportModifications({
+      exportScope,
+      selectedModelId,
+      schema,
+      models,
+      getMutationView,
+      georefMutations,
+      scheduleData: scheduleData ?? null,
+      scheduleIsEdited: scheduleIsEdited === true,
+      scheduleSourceModelId: scheduleSourceModelId ?? null,
+      mutationVersion,
+    }),
+    [exportScope, selectedModelId, schema, models, getMutationView, georefMutations, scheduleData, scheduleIsEdited, scheduleSourceModelId, mutationVersion],
+  );
 
   /**
-   * Convert global visibility state IDs to local expressIds for a given model.
-   * The store uses global IDs (localId + idOffset), but the exporter needs local IDs.
+   * Resolve local (per-model) hidden/isolated expressIds for `modelId` from
+   * EVERY active visibility channel — hidden/isolated entities, the Class
+   * tab filter, storey selection, and type-visibility toggles — through the
+   * single shared resolver (`resolveExportVisibility`) every export path
+   * routes through (#4328). Reading the live store at click time also
+   * includes the structural mode and avoids stale dialog state.
    */
-  const getLocalHiddenIds = useCallback((modelId: string): Set<number> => {
-    // Legacy single-model path: no federation offset, global IDs = local IDs
-    if (modelId === '__legacy__') {
-      return hiddenEntities;
-    }
+  const getExportVisibility = useCallback(
+    (modelId: string) => resolveExportVisibility(useViewerStore.getState(), modelId),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [models, hiddenEntities, isolatedEntities, classFilter, selectedStoreys, typeVisibility, structuralViewMode, lensHiddenIds],
+  );
 
-    const model = models.get(modelId);
-    if (!model) return new Set();
-    const offset = model.idOffset ?? 0;
+  const getLocalHiddenIds = useCallback(
+    (modelId: string): Set<number> => getExportVisibility(modelId).hiddenLocalIds,
+    [getExportVisibility],
+  );
 
-    // Prefer per-model visibility state, fall back to legacy global state
-    const modelHidden = hiddenEntitiesByModel.get(modelId);
-    if (modelHidden && modelHidden.size > 0) {
-      return modelHidden; // Already local expressIds
-    }
+  const getLocalIsolatedIds = useCallback(
+    (modelId: string): Set<number> | null => getExportVisibility(modelId).isolatedLocalIds,
+    [getExportVisibility],
+  );
 
-    // Federated model: convert global IDs to local
-    const localIds = new Set<number>();
-    for (const globalId of hiddenEntities) {
-      const localId = globalId - offset;
-      if (localId > 0 && localId <= model.maxExpressId) {
-        localIds.add(localId);
-      }
-    }
-    return localIds;
-  }, [models, hiddenEntities, hiddenEntitiesByModel]);
+  const hasFilterableProperties = useMemo(
+    () => hasFilterableExportProperties({
+      isIfc5,
+      dataStore: selectedModel?.ifcDataStore,
+      mutationView: selectedMutationView,
+      mutationVersion,
+    }),
+    [isIfc5, selectedModel?.ifcDataStore, selectedMutationView, mutationVersion],
+  );
+  const landXmlSource = useMemo(() => landXmlDownloadInput(landXmlPlan, schema, selectedModel), [landXmlPlan, schema, selectedModel]);
+  // Merged scope has no per-model list, so the description is where the dialog
+  // says which models the merge will leave out, before the file is written.
+  // A LandXML source takes its own single-file branch, so nothing is merged.
+  const mergeSkipNote = !isIfc5 && !changesOnly && exportScope === 'merged' && !landXmlSource
+    ? mergeSkipNotice(statedMergeSkips(models), t) : '';
+  // Still offered (`exportModelStep` refuses it by name, #10099); said before the click.
+  const noRecordsNote = !isIfc5 && !changesOnly && exportScope === 'single' && !landXmlSource && selectedModel && stepSkipReason(selectedModel.ifcDataStore) === 'noRecords' ? t('exportDialog.stepRecords.noRecords', { model: selectedModel.name }) : '';
+  const stepContainer = landXmlSource ? landXmlExportExtension(landXmlSource.document, landXmlSource.imagery)
+    : exportScope === 'single' && modelAppearanceAssets.hasResources(selectedModelId) ? '.ifczip' : '.ifc';
+  const outputInfo = useMemo(() => exportOutputInfo(isIfc5, changesOnly, stepContainer), [isIfc5, changesOnly, stepContainer]);
 
-  const getLocalIsolatedIds = useCallback((modelId: string): Set<number> | null => {
-    // Legacy single-model path: no federation offset, global IDs = local IDs
-    if (modelId === '__legacy__') {
-      return isolatedEntities;
-    }
-
-    const model = models.get(modelId);
-    if (!model) return null;
-    const offset = model.idOffset ?? 0;
-
-    // Prefer per-model isolation state
-    const modelIsolated = isolatedEntitiesByModel.get(modelId);
-    if (modelIsolated && modelIsolated.size > 0) {
-      return modelIsolated; // Already local expressIds
-    }
-
-    // Federated model: convert global IDs to local
-    if (!isolatedEntities) return null;
-    const localIds = new Set<number>();
-    for (const globalId of isolatedEntities) {
-      const localId = globalId - offset;
-      if (localId > 0 && localId <= model.maxExpressId) {
-        localIds.add(localId);
-      }
-    }
-    return localIds.size > 0 ? localIds : null;
-  }, [models, isolatedEntities, isolatedEntitiesByModel]);
-
-  // Detect if the model has properties that would be filtered by onlyKnownProperties.
-  // Only relevant for IFC5 exports — show the toggle only when there's something to filter.
-  const hasFilterableProperties = useMemo(() => {
-    if (!isIfc5 || !selectedModel?.ifcDataStore) return false;
-    const mutationView = getMutationView(selectedModelId);
-    const propSource = mutationView || selectedModel.ifcDataStore.properties;
-    if (!propSource) return false;
-
-    // Sample a few entities to check for unknown property names
-    const entities = selectedModel.ifcDataStore.entities;
-    const limit = Math.min(entities.count, 50);
-    for (let i = 0; i < limit; i++) {
-      const id = entities.expressId[i];
-      const psets = propSource.getForEntity(id);
-      for (const pset of psets) {
-        for (const prop of pset.properties) {
-          if (!IFC5_KNOWN_PROP_NAMES.has(prop.name)) return true;
-        }
-      }
-    }
-    return false;
-  }, [isIfc5, selectedModel, selectedModelId, getMutationView]);
-
-  // Compute output format description for UI
-  const outputInfo = useMemo(() => {
-    if (changesOnly) {
-      return isIfc5
-        ? { ext: '.ifcx', label: 'IFCX (JSON)' }
-        : { ext: '.json', label: 'JSON' };
-    }
-    return isIfc5
-      ? { ext: '.ifcx', label: 'IFCX (JSON + USD geometry)' }
-      : { ext: '.ifc', label: 'IFC (STEP)' };
-  }, [isIfc5, changesOnly]);
-
-  const handleExport = useCallback(async () => {
-    if (!schema) return;
-    if (exportScope === 'single' && !selectedModel) return;
-
-    setIsExporting(true);
-    setExportResult(null);
-    setExportProgress(null);
-
-    try {
-      // Handle merged export of all models (STEP only, not IFC5)
-      if (!isIfc5 && exportScope === 'merged' && !changesOnly) {
-        const hydratedModels = await Promise.all(Array.from(models.values()).map(async (model) => ({
-          model,
-          dataStore: await ensureModelExportReady(model.id),
-        })));
-        const mergeInputs: MergeModelInput[] = [];
-        for (const entry of hydratedModels) {
-          if (!entry.dataStore) {
-            continue;
-          }
-          mergeInputs.push({
-            id: entry.model.id,
-            name: entry.model.name,
-            dataStore: entry.dataStore,
-          });
-        }
-
-        const mergedExporter = new MergedExporter(mergeInputs);
-
-        // Build per-model visibility maps if visible-only export
-        const hiddenByModel = new Map<string, Set<number>>();
-        const isolatedByModel = new Map<string, Set<number> | null>();
-        if (visibleOnly) {
-          for (const m of models.values()) {
-            hiddenByModel.set(m.id, getLocalHiddenIds(m.id));
-            isolatedByModel.set(m.id, getLocalIsolatedIds(m.id));
-          }
-        }
-
-        const result = await mergedExporter.exportAsync({
-          schema,
-          projectStrategy: 'keep-first',
-          visibleOnly,
-          hiddenEntityIdsByModel: hiddenByModel,
-          isolatedEntityIdsByModel: isolatedByModel,
-          description: `Merged export of ${mergeInputs.length} models from ifc-lite`,
-          application: 'ifc-lite',
-          onProgress: (p: ExportProgress) => setExportProgress({
-            phase: p.phase === 'preparing' ? 'Preparing models...'
-              : p.phase === 'entities' ? `Processing entities${p.currentModel ? ` (${p.currentModel})` : ''}...`
-              : 'Assembling file...',
-            percent: p.percent,
-            entitiesProcessed: p.entitiesProcessed,
-            entitiesTotal: p.entitiesTotal,
-            currentModel: p.currentModel,
-          }),
-        });
-
-        setExportProgress(null);
-
-        const blob = new Blob([toBlobPart(result.content)], { type: 'text/plain' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'merged_export.ifc';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-
-        const msg = `Merged ${result.stats.modelCount} models, ${result.stats.totalEntityCount.toLocaleString()} entities`;
-        setExportResult({ success: true, message: msg });
-        toast.success(msg);
-        return;
-      }
-
-      if (!selectedModel) return;
-      // IFC5 export needs a parsed data store + geometry. Native-metadata
-      // models don't carry these, so bail with a descriptive error rather
-      // than passing nulls through.
-      if (!selectedModel.ifcDataStore) {
-        throw new Error('Selected model has no parsed IFC data store available for export');
-      }
-      const mutationView = getMutationView(selectedModelId);
-      const baseName = selectedModel.name.replace(/\.[^.]+$/, '');
-
-      // ── IFC5 → always IFCX ──────────────────────────────────────────
-      if (isIfc5) {
-        const federatedModel = models.get(selectedModelId);
-        const idOffset = federatedModel?.idOffset ?? 0;
-
-        const exporter = new Ifc5Exporter(
-          selectedModel.ifcDataStore,
-          selectedModel.geometryResult,
-          mutationView || undefined,
-          idOffset,
-        );
-
-        // When changesOnly, restrict to mutated entities and force applyMutations
-        let localHidden: Set<number> | undefined;
-        let localIsolated: Set<number> | undefined;
-        let effectiveVisibleOnly = visibleOnly;
-        let effectiveApplyMutations = applyMutations;
-
-        if (changesOnly && mutationView) {
-          // Compute the set of entity IDs that have mutations
-          const mutations = mutationView.getMutations();
-          const mutatedEntityIds = new Set<number>();
-          for (const m of mutations) {
-            mutatedEntityIds.add(m.entityId);
-          }
-          // Use isolatedEntityIds as an allowlist to export only mutated entities
-          localIsolated = mutatedEntityIds;
-          effectiveVisibleOnly = true;
-          effectiveApplyMutations = true;
-        } else if (visibleOnly) {
-          localHidden = getLocalHiddenIds(selectedModelId);
-          localIsolated = getLocalIsolatedIds(selectedModelId) ?? undefined;
-          effectiveVisibleOnly = true;
-        }
-
-        const result = exporter.export({
-          includeGeometry: changesOnly ? false : includeGeometry,
-          includeProperties: true,
-          applyMutations: effectiveApplyMutations,
-          visibleOnly: effectiveVisibleOnly,
-          hiddenEntityIds: localHidden,
-          isolatedEntityIds: localIsolated,
-          onlyKnownProperties,
-          author: 'ifc-lite',
-        });
-
-        const blob = new Blob([toBlobPart(result.content)], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        const suffix = changesOnly ? '_changes' : (visibleOnly ? '_visible' : '_export');
-        a.download = `${baseName}${suffix}.ifcx`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-
-        const ifcxMsg = `Exported IFCX: ${result.stats.nodeCount} nodes, ${result.stats.meshCount} meshes, ${result.stats.propertyCount} properties`;
-        setExportResult({ success: true, message: ifcxMsg });
-        toast.success(ifcxMsg);
-
-      // ── Changes only (pre-IFC5) → JSON ───────────────────────────────
-      } else if (changesOnly) {
-        const mutations = mutationView?.getMutations() || [];
-        const data = {
-          version: 1,
-          modelId: selectedModelId,
-          modelName: selectedModel.name,
-          mutations,
-          exportedAt: new Date().toISOString(),
-        };
-
-        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${baseName}_changes.json`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-
-        const jsonMsg = `Exported ${mutations.length} changes as JSON`;
-        setExportResult({ success: true, message: jsonMsg });
-        toast.success(jsonMsg);
-
-      // ── Pre-IFC5 full export → STEP ──────────────────────────────────
-      } else {
-        const exportDataStore = await ensureModelExportReady(selectedModelId);
-        if (!exportDataStore) {
-          throw new Error('Model data is unavailable for export');
-        }
-
-        const exporter = new StepExporter(exportDataStore, mutationView || undefined);
-
-        const localHidden = visibleOnly ? getLocalHiddenIds(selectedModelId) : undefined;
-        const localIsolated = visibleOnly ? getLocalIsolatedIds(selectedModelId) : undefined;
-
-        // Include georeferencing mutations if applying mutations
-        const georefMutations = applyMutations
-          ? useViewerStore.getState().georefMutations?.get(selectedModelId) ?? undefined
-          : undefined;
-
-        const result = await exporter.exportAsync({
-          schema,
-          includeGeometry,
-          applyMutations,
-          visibleOnly,
-          hiddenEntityIds: localHidden,
-          isolatedEntityIds: localIsolated,
-          georefMutations,
-          description: `Exported from ifc-lite with ${modifiedCount} modifications`,
-          application: 'ifc-lite',
-          onProgress: (p: StepExportProgress) => setExportProgress({
-            phase: p.phase === 'preparing' ? 'Preparing export...'
-              : p.phase === 'entities' ? 'Processing entities...'
-              : 'Assembling file...',
-            percent: p.percent,
-            entitiesProcessed: p.entitiesProcessed,
-            entitiesTotal: p.entitiesTotal,
-          }),
-        });
-
-        setExportProgress(null);
-
-        // Splice pending schedule tasks into the STEP via the shared
-        // helper. Same contract every export surface uses so bugs
-        // can't differ between the dialog, the quick button, and the
-        // SDK adapter.
-        const state = useViewerStore.getState();
-        const spliced = spliceScheduleIntoExport(result, selectedModelId, selectedModel.ifcDataStore as IfcDataStore, {
-          scheduleData: state.scheduleData ?? null,
-          scheduleIsEdited: state.scheduleIsEdited === true,
-          scheduleSourceModelId: state.scheduleSourceModelId ?? null,
-        });
-
-        const blob = new Blob([toBlobPart(spliced.content)], { type: 'text/plain' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        const suffix = visibleOnly ? '_visible' : '_export';
-        a.download = `${baseName}${suffix}.ifc`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-
-        const stepMsg = `Exported ${result.stats.entityCount} entities (${result.stats.modifiedEntityCount} modified)`;
-        setExportResult({ success: true, message: stepMsg });
-        toast.success(stepMsg);
-      }
-    } catch (error) {
-      console.error('Export failed:', error);
-      const errMsg = `Export failed: ${error instanceof Error ? error.message : 'Unknown error'}`;
-      setExportResult({ success: false, message: errMsg });
-      toast.error(errMsg);
-    } finally {
-      setIsExporting(false);
-    }
-  }, [selectedModel, selectedModelId, schema, isIfc5, exportScope, includeGeometry, applyMutations, changesOnly, visibleOnly, onlyKnownProperties, getMutationView, getLocalHiddenIds, getLocalIsolatedIds, modifiedCount, models]);
+  const handleExport = useCallback(
+    () => executeExportDialog({
+      selectedModel,
+      selectedModelId,
+      schema,
+      isIfc5,
+      exportScope,
+      includeGeometry,
+      applyMutations,
+      changesOnly,
+      visibleOnly,
+      unitReconciliation,
+      onlyKnownProperties,
+      getMutationView,
+      getLocalHiddenIds,
+      getLocalIsolatedIds,
+      modifiedCount,
+      models,
+      extensionHost,
+      outputInfo,
+      exportAllowed,
+      canExportIfc,
+      landXmlSource,
+      t,
+      surface,
+      sectionOptions,
+      setExportProgress,
+    }),
+    [selectedModel, selectedModelId, schema, isIfc5, exportScope, includeGeometry, applyMutations, changesOnly, visibleOnly, unitReconciliation, onlyKnownProperties, getMutationView, getLocalHiddenIds, getLocalIsolatedIds, modifiedCount, models, extensionHost, outputInfo, exportAllowed, canExportIfc, landXmlSource, t, surface, sectionOptions],
+  );
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild>
-        {trigger || (
+    <ExportDialogShell
+      trigger={
+        trigger || (
           <Button variant="outline" size="sm">
             <Download className="h-4 w-4 mr-2" />
-            Export IFC
+            {t('exportDialog.trigger')}
           </Button>
-        )}
-      </DialogTrigger>
-      <DialogContent className="sm:max-w-md overflow-hidden">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <Download className="h-5 w-5" />
-            Export IFC File
-          </DialogTitle>
-          <DialogDescription>
-            Export your model with property modifications applied
-          </DialogDescription>
-        </DialogHeader>
+        )
+      }
+      icon={<Download className="h-5 w-5" />}
+      title={t('exportDialog.title')}
+      description={!exportAllowed && canExportIfc && !changesOnly ? t('exportDialog.noStepRecords.error') : noRecordsNote || mergeSkipNote || (isIfc5 && !changesOnly ? t('exportDialog.description.ifc5') : t('exportDialog.description.default'))}
+      cancelLabel={t('common.cancel')}
+      exportLabel={t('exportDialog.exportButton')}
+      exportingLabel={t('exportDialog.exportingLabel')}
+      exportIcon={<Download className="h-4 w-4 mr-2" />}
+      successTitle={t('exportDialog.resultSuccessTitle')}
+      errorTitle={t('common.error')}
+      exportDisabled={!selectedModel || !schema || !exportAllowed}
+      onExport={handleExport}
+      onOpenStateChange={handleDialogOpenStateChange}
+    >
+      {({ isExporting }) => (
+      <>
+      <ExportDialogScopeOptions
+        isIfc5={isIfc5}
+        changesOnly={changesOnly}
+        modelList={modelList}
+        exportScope={exportScope}
+        setExportScope={setExportScope}
+        unitReconciliation={unitReconciliation}
+        setUnitReconciliation={setUnitReconciliation}
+        selectedModelId={selectedModelId}
+        setSelectedModelId={setSelectedModelId}
+        exportModelLabels={exportModelLabels}
+      />
 
-        <div ref={scrollAreaRef} className="grid gap-4 py-4 max-h-[60vh] overflow-y-auto">
-          {/* Scope selector (only for STEP schemas with multiple models) */}
-          {!isIfc5 && !changesOnly && modelList.length > 1 && (
-            <div className="flex items-center gap-4">
-              <Label className="w-32">Scope</Label>
-              <Select value={exportScope} onValueChange={(v) => setExportScope(v as ExportScope)}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="single">Single Model</SelectItem>
-                  <SelectItem value="merged">Merged (All Models)</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          )}
+      <ExportDialogSchemaOptions
+        landXmlPlan={landXmlPlan}
+        changesOnly={changesOnly}
+        isIfc5={isIfc5}
+        schema={schema}
+        setSchema={setSchema}
+        sourceFile={selectedModel?.sourceFile}
+        sourceSchema={sourceSchema}
+        schemaConversion={schemaConversion}
+        outputInfo={outputInfo}
+      />
 
-          {/* Model selector (only for single-model export) */}
-          {exportScope === 'single' && (
-          <div className="flex items-center gap-4">
-            <Label className="w-32">Model</Label>
-            <Select value={selectedModelId} onValueChange={setSelectedModelId}>
-              <SelectTrigger>
-                <SelectValue placeholder="Select model" />
-              </SelectTrigger>
-              <SelectContent>
-                {modelList.map((m) => {
-                  const maxLen = 24;
-                  const displayName = m.name.length > maxLen ? m.name.slice(0, maxLen) + '\u2026' : m.name;
-                  return (
-                  <SelectItem key={m.id} value={m.id} title={m.name}>
-                    {displayName}{m.isDirty ? ' *' : ''}{m.schemaVersion ? ` (${m.schemaVersion})` : ''}
-                  </SelectItem>
-                  );
-                })}
-              </SelectContent>
-            </Select>
+      <ExportDialogToggleOptions
+        visibleOnly={visibleOnly}
+        setVisibleOnly={setVisibleOnly}
+        changesOnly={changesOnly}
+        setChangesOnly={setChangesOnly}
+        exportScope={exportScope}
+        includeGeometry={includeGeometry}
+        setIncludeGeometry={setIncludeGeometry}
+        applyMutations={applyMutations}
+        setApplyMutations={setApplyMutations}
+        isIfc5={isIfc5}
+        hasFilterableProperties={hasFilterableProperties}
+        onlyKnownProperties={onlyKnownProperties}
+        setOnlyKnownProperties={setOnlyKnownProperties}
+        modifiedCount={modifiedCount}
+      />
+
+      {/* The LandXML-derived IFC download never consumes section options, so it must not offer them. */}
+      {!(landXmlSource && !changesOnly) && sectionExport.control}
+      {/* Export Progress */}
+      {isExporting && exportProgress && (
+        <div className="space-y-2">
+          <div className="flex items-center justify-between text-sm text-muted-foreground">
+            <span className="flex items-center gap-2">
+              <Spinner size="md" />
+              {exportProgress.phase}
+            </span>
+            <span>
+              {t('exportDialog.progressCount', { processed: exportProgress.entitiesProcessed.toLocaleString(), total: exportProgress.entitiesTotal.toLocaleString() })}
+            </span>
           </div>
-          )}
-
-          {/* Schema selector — this drives the output format */}
-          <div className="flex items-center gap-4">
-            <Label className="w-32">Schema</Label>
-            <Select value={schema} onValueChange={(v) => setSchema(v as SchemaVersion)}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {(['IFC2X3', 'IFC4', 'IFC4X3', 'IFC5'] as const).map((v) => (
-                  <SelectItem key={v} value={v}>
-                    {v === 'IFC5' ? 'IFC5 (Alpha)' : v}
-                    {v === sourceSchema ? ' (current)' : ''}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          {/* Schema conversion warning */}
-          {schemaConversion && (
-            <Alert variant={schemaConversion === 'downgrade' ? 'destructive' : 'default'}>
-              {schemaConversion === 'upgrade' ? (
-                <ArrowUp className="h-4 w-4" />
-              ) : (
-                <ArrowDown className="h-4 w-4" />
-              )}
-              <AlertTitle>
-                Schema {schemaConversion === 'upgrade' ? 'Upgrade' : 'Downgrade'}
-              </AlertTitle>
-              <AlertDescription>
-                Converting from {sourceSchema} to {schema}.
-                {schemaConversion === 'downgrade'
-                  ? ' Some data may be lost in the conversion to an older schema.'
-                  : ' Entity types will be mapped to the newer schema.'}
-              </AlertDescription>
-            </Alert>
-          )}
-
-          {/* Output format indicator */}
-          <div className="flex items-center gap-4">
-            <Label className="w-32 text-muted-foreground">Output</Label>
-            <Badge variant="secondary">{outputInfo.label}</Badge>
-            <span className="text-xs text-muted-foreground">{outputInfo.ext}</span>
-          </div>
-
-          {/* Options */}
-          <div className="flex items-center justify-between">
-            <div>
-              <Label>Export Visible Only</Label>
-              <p className="text-xs text-muted-foreground">Only include entities currently visible in the 3D view</p>
-            </div>
-            <Switch checked={visibleOnly} onCheckedChange={setVisibleOnly} />
-          </div>
-
-          {!changesOnly && exportScope === 'single' && (
-            <div className="flex items-center justify-between">
-              <Label>Include Geometry</Label>
-              <Switch checked={includeGeometry} onCheckedChange={setIncludeGeometry} />
-            </div>
-          )}
-
-          {exportScope === 'single' && (
-            <div className="flex items-center justify-between">
-              <Label>Apply Property Changes</Label>
-              <Switch checked={applyMutations} onCheckedChange={setApplyMutations} />
-            </div>
-          )}
-
-          {exportScope === 'single' && (
-            <div className="flex items-center justify-between">
-              <div>
-                <Label>Changes Only</Label>
-                <p className="text-xs text-muted-foreground">
-                  {isIfc5 ? 'Export as IFCX overlay with mutations only' : 'Export mutations as JSON delta'}
-                </p>
-              </div>
-              <Switch checked={changesOnly} onCheckedChange={setChangesOnly} />
-            </div>
-          )}
-
-          {/* IFC5: strict property schema filtering */}
-          {isIfc5 && hasFilterableProperties && (
-            <div className="flex items-center justify-between">
-              <div>
-                <Label>Only Known IFC5 Properties</Label>
-                <p className="text-xs text-muted-foreground">
-                  Skip properties without an official IFC5 schema (avoids viewer warnings)
-                </p>
-              </div>
-              <Switch checked={onlyKnownProperties} onCheckedChange={setOnlyKnownProperties} />
-            </div>
-          )}
-
-          {/* Stats */}
-          {modifiedCount > 0 && (
-            <Alert>
-              <AlertCircle className="h-4 w-4" />
-              <AlertTitle>Pending Changes</AlertTitle>
-              <AlertDescription>
-                {modifiedCount} entities have been modified
-              </AlertDescription>
-            </Alert>
-          )}
-
-          {/* Export Progress */}
-          {isExporting && exportProgress && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-sm text-muted-foreground">
-                <span className="flex items-center gap-2">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  {exportProgress.phase}
-                </span>
-                <span>
-                  {exportProgress.entitiesProcessed.toLocaleString()} / {exportProgress.entitiesTotal.toLocaleString()} entities
-                </span>
-              </div>
-              <Progress value={exportProgress.percent * 100} />
-            </div>
-          )}
-
-          {/* Export result */}
-          {exportResult && (
-            <Alert variant={exportResult.success ? 'default' : 'destructive'}>
-              {exportResult.success ? (
-                <Check className="h-4 w-4" />
-              ) : (
-                <AlertCircle className="h-4 w-4" />
-              )}
-              <AlertTitle>{exportResult.success ? 'Success' : 'Error'}</AlertTitle>
-              <AlertDescription>{exportResult.message}</AlertDescription>
-            </Alert>
-          )}
+          <Progress value={exportProgress.percent * 100} />
         </div>
-
-        <DialogFooter>
-          <Button variant="outline" onClick={() => setOpen(false)}>
-            Cancel
-          </Button>
-          <Button onClick={handleExport} disabled={isExporting || !selectedModel || !schema}>
-            {isExporting ? (
-              <>
-                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                Exporting...
-              </>
-            ) : (
-              <>
-                <Download className="h-4 w-4 mr-2" />
-                Export
-              </>
-            )}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+      )}
+      <div ref={progressAnchorRef} />
+      </>
+      )}
+    </ExportDialogShell>
   );
 }

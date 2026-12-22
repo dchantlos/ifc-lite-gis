@@ -2,291 +2,189 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-/**
- * Global keyboard shortcuts for the viewer
- */
-
-import { useEffect, useCallback, useRef } from 'react';
+/** Live global and tool actions for the canonical keyboard table (#5841). */
+import { useEffect } from 'react';
+import { isPanelAvailable } from '@/lib/panels/availability';
+import { replayWorkspaceHistory } from '@/lib/model-placement/history';
+import { registerKeyboardCommand, type CommandRun } from '@/lib/commands/dispatcher';
+import type { KeyCommandId } from '@/lib/commands/keyboard-commands';
 import { useViewerStore } from '@/store';
-import { resetVisibilityForHomeFromStore } from '@/store/homeView';
+import { ensureMutationAuthoringRuntime, isMutationAuthoringRuntimeLoaded } from '@/store/slices/mutationSlice.entry';
+import { showAllFromStore } from '@/store/homeView';
+import { orderedSectionPlanes } from '@/lib/section/section-plane-set';
+import { hideSelectionFromStore } from '@/store/hideSelection';
+import { finishOpenMeasureSequence } from '@/store/finishMeasureSequence';
+import { isGeometryRestoreHeld } from '@/lib/pick-gating';
+import { workspacePanelForShortcutCode } from '@/lib/panels/registry';
+import { bottomPanelFlags } from '@/lib/panels/bottom-panels';
+import { closeAllPanelWindows } from '@/services/panel-windows';
+import { WALK_MOVEMENT_KEYS, eventKey, isTextEditingElement } from '@/lib/keyboard-event';
+import { bindModelWorkspaceKeys } from '@/lib/commands/modeling/keys-workspace';
+import { disarmWalkStartPick, walkStartStore } from '@/components/viewer/walk/walkStart';
 import {
-  executeBasketIsolate,
-  executeBasketSet,
-  executeBasketAdd,
-  executeBasketRemove,
-  executeBasketSaveView,
+  executeBasketIsolate, executeBasketAdd,
+  executeBasketRemove, executeBasketSaveView,
 } from '@/store/basket/basketCommands';
 
-interface KeyboardShortcutsOptions {
-  enabled?: boolean;
-}
+interface KeyboardShortcutsOptions { enabled?: boolean }
 
-/** Get all selected global IDs — multi-select if available, else single selectedEntityId */
-function getAllSelectedGlobalIds(): number[] {
+function escapeGlobal(closeAll: boolean): void {
   const state = useViewerStore.getState();
-  if (state.selectedEntityIds.size > 0) {
-    return Array.from(state.selectedEntityIds);
+  if (closeAll) {
+    state.showWorkspacePanel('properties');
+    state.resetDockLayout();
+    closeAllPanelWindows();
+    useViewerStore.setState(bottomPanelFlags(null));
+    state.setOverridesPanelVisible(false);
+    state.setChatPanelVisible(false);
+    state.setSheetPanelVisible(false);
+    state.setLeftPanelCollapsed(false);
+    state.setRightPanelCollapsed(false);
   }
-  if (state.selectedEntityId !== null) {
-    return [state.selectedEntityId];
-  }
-  return [];
+  if (state.activeTool !== 'select') state.setActiveTool('select', 'esc');
+  else if (walkStartStore.isArmed()) disarmWalkStartPick();
+  else state.clearEntitySelection();
 }
 
-/** Double-escape threshold in milliseconds */
-const DOUBLE_ESCAPE_MS = 500;
-
-export function useKeyboardShortcuts(options: KeyboardShortcutsOptions = {}) {
-  const { enabled = true } = options;
-
-  const lastEscapeRef = useRef<number>(0);
-
-  const selectedEntityId = useViewerStore((s) => s.selectedEntityId);
-  const setSelectedEntityId = useViewerStore((s) => s.setSelectedEntityId);
-  const activeTool = useViewerStore((s) => s.activeTool);
-  const setActiveTool = useViewerStore((s) => s.setActiveTool);
-  const hideEntities = useViewerStore((s) => s.hideEntities);
-  const toggleTheme = useViewerStore((s) => s.toggleTheme);
-  const toggleBasketPresentationVisible = useViewerStore((s) => s.toggleBasketPresentationVisible);
-
-  // Measure tool specific actions
-  const activeMeasurement = useViewerStore((s) => s.activeMeasurement);
-  const cancelMeasurement = useViewerStore((s) => s.cancelMeasurement);
-  const clearMeasurements = useViewerStore((s) => s.clearMeasurements);
-  const toggleSnap = useViewerStore((s) => s.toggleSnap);
-
-  const handleKeyDown = useCallback((e: KeyboardEvent) => {
-    // Ignore if typing in an input or textarea
-    const target = e.target as HTMLElement;
-    if (
-      target.tagName === 'INPUT' ||
-      target.tagName === 'TEXTAREA' ||
-      target.isContentEditable
-    ) {
-      return;
+function rotateSelected(event: KeyboardEvent): boolean {
+  const state = useViewerStore.getState();
+  if (!state.editEnabled || !state.selectedEntity) return false;
+  const { modelId, expressId } = state.selectedEntity;
+  const angle = ((event.shiftKey ? -15 : 15) * Math.PI) / 180;
+  const run = () => {
+    const live = useViewerStore.getState();
+    if (!live.editEnabled || live.selectedEntity?.modelId !== modelId || live.selectedEntity?.expressId !== expressId) return;
+    const result = live.rotateEntity(modelId, expressId, angle);
+    if (!result.ok) {
+      void import('@/components/ui/toast').then(({ toast }) => toast.error(`Couldn't rotate: ${result.reason}`));
     }
+  };
+  if (isMutationAuthoringRuntimeLoaded()) run();
+  else void ensureMutationAuthoringRuntime().then(run, (err) => console.error('[shortcuts] Failed to load authoring runtime for rotate:', err));
+  return true;
+}
 
-    // Get modifier keys
-    const ctrl = e.ctrlKey || e.metaKey;
-    const shift = e.shiftKey;
-    const key = e.key.toLowerCase();
+function cancelMeasurement(): boolean {
+  const state = useViewerStore.getState();
+  const inProgress = !!(state.activeMeasurement || state.activePolyline || state.activeAngle || state.activeRadius);
+  // Esc is a gesture reset in every mode, even with nothing placed yet: it drops the
+  // lock, the snap glyph and a press still held (#8786). It holds Esc only if it cancelled something.
+  state.resetMeasureGesture();
+  if (inProgress) return true;
+  // The hover preview alone does not hold Esc: it is cursor feedback, like the snap glyph.
+  if (state.measurePointLast) { state.clearMeasurePoint(); return true; }
+  return false;
+}
 
-    // Navigation tools
-    if (key === 'v' && !ctrl && !shift) {
-      e.preventDefault();
-      setActiveTool('select');
-    }
-    if (key === 'c' && !ctrl && !shift) {
-      e.preventDefault();
-      setActiveTool('walk');
-    }
-    if (key === 'm' && !ctrl && !shift) {
-      e.preventDefault();
-      setActiveTool('measure');
-    }
-    if (key === 'x' && !ctrl && !shift) {
-      e.preventDefault();
-      setActiveTool('section');
-    }
-    if (key === 'p' && !ctrl && !shift) {
-      e.preventDefault();
-      setActiveTool('annotate');
-    }
+/** Make the previous or next cutting plane (in the order the chips show) the active one; wraps. */
+function stepSectionPlane(step: 1 | -1): boolean {
+  const state = useViewerStore.getState();
+  const planes = orderedSectionPlanes(state.sectionPlane, state.inactiveSectionPlanes);
+  if (planes.length < 2) return false;
+  const at = planes.findIndex((p) => p.id === state.sectionPlane.id);
+  state.activateSectionPlane(planes[(at + step + planes.length) % planes.length]!.id);
+  return true;
+}
 
-    // Basket controls (automatic context source)
-    // I = Isolate from current context
-    if (key === 'i' && !ctrl && !shift) {
-      e.preventDefault();
-      executeBasketIsolate();
-    }
+function splitSelected(): void {
+  const state = useViewerStore.getState();
+  if (state.session?.activeCommandId === 'element.split') {
+    state.endCommand('cancel');
+    return;
+  }
+  if (state.selectedEntityId === null) return;
+  state.startCommand('element.split');
+}
 
-    // = Set basket from active context
-    if (e.key === '=' && !ctrl && !shift) {
-      e.preventDefault();
-      executeBasketSet();
-    }
+// A focused button keeps Space: the dispatcher yields it before any command runs (#9233).
+function hideSelected(): boolean {
+  return hideSelectionFromStore();
+}
 
-    // + Add active context to basket
-    if ((e.key === '+' || (e.key === '=' && shift)) && !ctrl) {
-      e.preventDefault();
-      executeBasketAdd();
-    }
+/**
+ * The dispatcher yields Enter to a focused button (#9233), so Enter on Cancel
+ * in the Measurements list cancels rather than finishes (#9113); Enter from the
+ * canvas, the list or a row still finishes. A held Enter's repeats finish
+ * nothing: after the first press moves focus off a button (a delete hands it
+ * to the next row), a repeat must not finish the open sequence.
+ */
+function finishMeasurement(event: KeyboardEvent): boolean {
+  if (isGeometryRestoreHeld(useViewerStore.getState())) return true;
+  if (event.repeat) return false;
+  return finishOpenMeasureSequence();
+}
 
-    // - Remove active context from basket
-    if ((e.key === '-' || e.key === '_') && !ctrl) {
-      e.preventDefault();
-      executeBasketRemove();
-    }
+function walkOwns(event: KeyboardEvent): boolean {
+  const key = eventKey(event);
+  return useViewerStore.getState().activeTool === 'walk' && key !== null && WALK_MOVEMENT_KEYS.has(key);
+}
 
-    // D Toggle basket presentation dock
-    if (key === 'd' && !ctrl && !shift) {
-      e.preventDefault();
-      toggleBasketPresentationVisible();
-    }
+/** Each command id below gets its chord and context from KEY_COMMANDS. */
+const RUNNERS: readonly [KeyCommandId, CommandRun][] = [
+  ['edit.undo', () => { replayWorkspaceHistory(useViewerStore.getState(), 'undo'); }],
+  ['edit.redo', () => { replayWorkspaceHistory(useViewerStore.getState(), 'redo'); }],
+  ['tool.select', () => { useViewerStore.getState().setActiveTool('select'); }],
+  ['tool.walk', () => { useViewerStore.getState().setActiveTool('walk'); }],
+  ['tool.measure', () => { useViewerStore.getState().setActiveTool('measure'); }],
+  ['tool.section', () => { useViewerStore.getState().setActiveTool('section'); }],
+  ['tool.annotate', () => { useViewerStore.getState().setActiveTool('annotate'); }],
+  ['ui.openPanel', (event) => {
+    const panel = workspacePanelForShortcutCode(event.code);
+    // A panel the host switched off leaves its Alt+digit to the browser.
+    if (!panel || !isPanelAvailable(panel)) return false;
+    useViewerStore.getState().openPanelInHome(panel, 'shortcut');
+  }],
+  ['ui.toggleSidebar', () => { useViewerStore.getState().cycleSidebarMode(); }],
+  ['edit.toggleEditMode', () => { useViewerStore.getState().toggleEditEnabled(); }],
+  ['tool.split', () => { splitSelected(); }],
+  ['edit.rotate', rotateSelected],
+  ['basket.isolate', () => { executeBasketIsolate(); }],
+  ['basket.add', () => { executeBasketAdd(); }],
+  ['basket.remove', () => { executeBasketRemove(); }],
+  ['basket.toggleDock', (event) => {
+    if (walkOwns(event)) return false;
+    useViewerStore.getState().toggleBottomPanel('presentation', 'shortcut');
+  }],
+  ['basket.saveView', () => {
+    if (useViewerStore.getState().pinboardEntities.size === 0) return false;
+    void executeBasketSaveView().catch((error: unknown) => console.error('[keyboard] Could not save basket view:', error));
+  }],
+  ['visibility.hideSelection', hideSelected],
+  ['visibility.showAll', (event) => {
+    if (walkOwns(event)) return false;
+    showAllFromStore('a');
+  }],
+  ['measure.cancel', cancelMeasurement],
+  ['measure.finish', finishMeasurement],
+  ['measure.toggleSnap', () => { useViewerStore.getState().toggleSnap(); }],
+  ['measure.toggleXray', () => { useViewerStore.getState().toggleSnapXray(); }],
+  ['section.previousPlane', () => stepSectionPlane(-1)],
+  ['section.nextPlane', () => stepSectionPlane(1)],
+  ['selection.escape', () => { escapeGlobal(false); }],
+  ['ui.closeAllPanels', () => { escapeGlobal(true); }],
+  ['ui.toggleTheme', () => { useViewerStore.getState().toggleTheme(); }],
+];
 
-    // B Save current basket as presentation view with thumbnail
-    if (key === 'b' && !ctrl && !shift) {
-      const state = useViewerStore.getState();
-      if (state.pinboardEntities.size > 0) {
-        e.preventDefault();
-        executeBasketSaveView().catch((err) => {
-          console.error('[useKeyboardShortcuts] Failed to save basket view:', err);
-        });
-      }
-    }
+const TOOL_CONTEXT: Partial<Record<KeyCommandId, string>> = {
+  'measure.cancel': 'measure',
+  'measure.finish': 'measure',
+  'measure.toggleSnap': 'measure',
+  'measure.toggleXray': 'measure',
+  'section.previousPlane': 'section',
+  'section.nextPlane': 'section',
+};
 
-    if ((key === 'delete' || key === 'backspace') && !ctrl && !shift && selectedEntityId) {
-      e.preventDefault();
-      const ids = getAllSelectedGlobalIds();
-      hideEntities(ids);
-    }
-    // Space to hide — skip when focused on buttons/selects/links where Space has native behavior
-    if (key === ' ' && !ctrl && !shift && selectedEntityId) {
-      const tag = document.activeElement?.tagName;
-      if (tag !== 'BUTTON' && tag !== 'SELECT' && tag !== 'A') {
-        e.preventDefault();
-        const ids = getAllSelectedGlobalIds();
-        hideEntities(ids);
-      }
-    }
-    if (key === 'a' && !ctrl && !shift) {
-      e.preventDefault();
-      resetVisibilityForHomeFromStore();
-    }
+/** Undo / redo also run from a focused combobox or menu button; only real text editing keeps its own. */
+const HISTORY_COMMANDS: ReadonlySet<KeyCommandId> = new Set(['edit.undo', 'edit.redo']);
 
-    // Add-element tool shortcuts — Enter commits an in-progress slab
-    // polygon; Esc clears any pending points before falling through to
-    // the global Esc handler (which exits the tool).
-    if (activeTool === 'addElement') {
-      const state = useViewerStore.getState();
-      const polygonable = ['slab', 'roof', 'plate', 'space'].includes(state.addElementType);
-      if (key === 'enter' && polygonable && state.addElementSlabMode === 'polygon') {
-        e.preventDefault();
-        // Lazy import keeps this module out of the keyboard hook's
-        // synchronous bundle (the close handler pulls in toast).
-        import('@/components/viewer/selectionHandlers').then((mod) => mod.commitAddElementSlabPolygon());
-        return;
-      }
-      if (key === 'escape' && state.addElementPendingPoints.length > 0) {
-        e.preventDefault();
-        state.clearAddElementPending();
-        return;
-      }
-    }
-
-    // Measure tool shortcuts
-    if (activeTool === 'measure') {
-      // Cancel active measurement with ESC
-      if (key === 'escape' && activeMeasurement) {
-        e.preventDefault();
-        cancelMeasurement();
-        return;
-      }
-      // Clear all measurements with Ctrl+C or Cmd+C
-      if (key === 'c' && ctrl && !shift) {
-        e.preventDefault();
-        clearMeasurements();
-        return;
-      }
-      // Toggle snapping with S
-      if (key === 's' && !ctrl && !shift) {
-        e.preventDefault();
-        toggleSnap();
-        return;
-      }
-      // Delete/Backspace clears measurements (when nothing is selected)
-      if ((key === 'delete' || key === 'backspace') && !ctrl && !shift && !selectedEntityId) {
-        e.preventDefault();
-        clearMeasurements();
-        return;
-      }
-    }
-
-    // Escape: first press clears selection/tool, double-press closes all panels
-    if (key === 'escape') {
-      e.preventDefault();
-      const now = Date.now();
-      const timeSinceLastEscape = now - lastEscapeRef.current;
-      lastEscapeRef.current = now;
-
-      if (timeSinceLastEscape < DOUBLE_ESCAPE_MS) {
-        // Double-escape: close all panels, return to starting view
-        const state = useViewerStore.getState();
-        state.setBcfPanelVisible(false);
-        state.setIdsPanelVisible(false);
-        state.setLensPanelVisible(false);
-        state.setScriptPanelVisible(false);
-        state.setListPanelVisible(false);
-        state.setDrawing2DPanelVisible(false);
-        state.setOverridesPanelVisible(false);
-        state.setChatPanelVisible(false);
-        state.setSheetPanelVisible(false);
-        state.setLeftPanelCollapsed(false);
-        state.setRightPanelCollapsed(false);
-      }
-
-      setSelectedEntityId(null);
-      resetVisibilityForHomeFromStore();
-      setActiveTool('select');
-    }
-
-    // Theme toggle
-    if (key === 't' && !ctrl && !shift) {
-      e.preventDefault();
-      toggleTheme();
-    }
-
-    // Help - handled by KeyboardShortcutsDialog hook
-    // The dialog hook listens for '?' key globally
-  }, [
-    selectedEntityId,
-    setSelectedEntityId,
-    activeTool,
-    setActiveTool,
-    hideEntities,
-    toggleTheme,
-    toggleBasketPresentationVisible,
-    activeMeasurement,
-    cancelMeasurement,
-    clearMeasurements,
-    toggleSnap,
-  ]);
-
+export function useKeyboardShortcuts({ enabled = true }: KeyboardShortcutsOptions = {}): void {
   useEffect(() => {
     if (!enabled) return;
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [enabled, handleKeyDown]);
+    const dispose = RUNNERS.map(([id, run]) => registerKeyboardCommand(id, run, {
+      active: TOOL_CONTEXT[id] ? () => useViewerStore.getState().activeTool === TOOL_CONTEXT[id] : undefined,
+      allowInTextEntry: HISTORY_COMMANDS.has(id) ? (event: KeyboardEvent) => !isTextEditingElement(event.target) : undefined,
+    }));
+    dispose.push(bindModelWorkspaceKeys());
+    return () => { for (const remove of dispose) remove(); };
+  }, [enabled]);
 }
-
-// Export shortcut definitions for UI display
-export const KEYBOARD_SHORTCUTS = [
-  { key: 'V', description: 'Select tool', category: 'Tools' },
-  { key: 'C', description: 'Walk mode', category: 'Tools' },
-  { key: 'M', description: 'Measure tool', category: 'Tools' },
-  { key: 'P', description: 'Annotate tool — drop a pin with a note', category: 'Tools' },
-  { key: 'X', description: 'Section tool', category: 'Tools' },
-  { key: 'S', description: 'Toggle snapping (Measure tool)', category: 'Tools' },
-  { key: 'Esc', description: 'Cancel measurement (Measure tool)', category: 'Tools' },
-  { key: 'Ctrl+C', description: 'Clear measurements (Measure tool)', category: 'Tools' },
-  { key: 'I', description: 'Isolate (set basket from current context)', category: 'Visibility' },
-  { key: '=', description: 'Set basket from current context', category: 'Visibility' },
-  { key: '+', description: 'Add current context to basket', category: 'Visibility' },
-  { key: '−', description: 'Remove current context from basket', category: 'Visibility' },
-  { key: 'D', description: 'Toggle basket presentation dock', category: 'Visibility' },
-  { key: 'B', description: 'Save basket as presentation view', category: 'Visibility' },
-  { key: 'Del / Space', description: 'Hide selection', category: 'Visibility' },
-  { key: 'A', description: 'Show all (clear filters and basket)', category: 'Visibility' },
-  { key: 'H', description: 'Home (isometric + reset visibility)', category: 'Camera' },
-  { key: 'Z', description: 'Fit all (zoom extents)', category: 'Camera' },
-  { key: 'F', description: 'Frame selection', category: 'Camera' },
-  { key: '1-6', description: 'Preset views', category: 'Camera' },
-  { key: 'T', description: 'Toggle theme', category: 'UI' },
-  { key: 'Esc', description: 'Reset all (clear selection, basket, isolation)', category: 'Selection' },
-  { key: 'Esc Esc', description: 'Close all panels (return to starting view)', category: 'UI' },
-  { key: 'Ctrl+K', description: 'Command palette', category: 'UI' },
-  { key: '?', description: 'Show info panel', category: 'Help' },
-] as const;

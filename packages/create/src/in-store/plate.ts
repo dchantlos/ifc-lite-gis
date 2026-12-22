@@ -10,8 +10,10 @@
  */
 
 import type { StoreEditor } from '@ifc-lite/mutations';
-import type { SpatialAnchor } from './anchor.js';
+import { assertFinitePoint3 } from '../ifc-creator-math.js';
+import { toNativeLength, toNativePoint2, toNativePoint3, type SpatialAnchor } from './anchor.js';
 import {
+  assertPositiveFinite,
   emitBodyRepresentation,
   emitExtrudedSolid,
   emitLocalPlacement,
@@ -34,6 +36,8 @@ export interface PlateRectangleParams {
   Description?: string;
   ObjectType?: string;
   Tag?: string;
+  /** Explicit GlobalId (22-char IFC GUID); generated when omitted. */
+  GlobalId?: string;
 }
 
 export interface PlatePolygonParams {
@@ -46,6 +50,8 @@ export interface PlatePolygonParams {
   Description?: string;
   ObjectType?: string;
   Tag?: string;
+  /** Explicit GlobalId (22-char IFC GUID); generated when omitted. */
+  GlobalId?: string;
 }
 
 export interface PlateBuildResult {
@@ -67,31 +73,51 @@ export function addPlateToStore(
   anchor: SpatialAnchor,
   params: PlateInStoreParams,
 ): PlateBuildResult {
-  const polygon = isPolygonParams(params);
-  const placementOrigin: [number, number, number] = polygon
-    ? params.Position ?? [0, 0, 0]
-    : params.Position;
-
-  if (params.Thickness <= 0) {
-    throw new Error('addPlateToStore: Thickness must be positive');
+  assertPositiveFinite([params.Thickness], 'addPlateToStore: Thickness must be positive');
+  if (params.Position !== undefined) {
+    assertFinitePoint3({ Position: params.Position }, 'addPlateToStore');
   }
-  if (!polygon && (params.Width <= 0 || params.Depth <= 0)) {
-    throw new Error('addPlateToStore: Width and Depth must be positive');
+  if (!isPolygonParams(params)) {
+    assertPositiveFinite(
+      [params.Width, params.Depth],
+      'addPlateToStore: Width and Depth must be positive',
+    );
   }
+  // Params are metres; convert dimensioned fields to the file's native
+  // length unit before emit (see SpatialAnchor.lengthUnitScale). A new
+  // `const` binding (not a `params` reassignment) keeps TS's aliased
+  // discriminator narrowing intact for the union type.
+  const p: PlateInStoreParams = isPolygonParams(params)
+    ? {
+        ...params,
+        OuterCurve: params.OuterCurve.map((pt) => toNativePoint2(anchor, pt)),
+        Position: params.Position ? toNativePoint3(anchor, params.Position) : params.Position,
+        Thickness: toNativeLength(anchor, params.Thickness),
+      }
+    : {
+        ...params,
+        Position: toNativePoint3(anchor, params.Position),
+        Width: toNativeLength(anchor, params.Width),
+        Depth: toNativeLength(anchor, params.Depth),
+        Thickness: toNativeLength(anchor, params.Thickness),
+      };
+  const placementOrigin: [number, number, number] = isPolygonParams(p)
+    ? p.Position ?? [0, 0, 0]
+    : p.Position;
 
   const placementId = emitLocalPlacement(editor, anchor.storeyPlacementId, placementOrigin);
-  const profileId = polygon
-    ? emitPolygonProfile(editor, params.OuterCurve)
-    : emitRectangleProfile(editor, params.Width, params.Depth, params.Width / 2, params.Depth / 2);
-  const solidId = emitExtrudedSolid(editor, profileId, params.Thickness);
+  const profileId = isPolygonParams(p)
+    ? emitPolygonProfile(editor, p.OuterCurve)
+    : emitRectangleProfile(editor, p.Width, p.Depth, p.Width / 2, p.Depth / 2);
+  const solidId = emitExtrudedSolid(editor, profileId, p.Thickness);
   const { shapeRepId, productShapeId } = emitBodyRepresentation(editor, anchor.bodyContextId, solidId);
 
-  const attrs = ifcElementHeader(anchor.ownerHistoryId, placementId, productShapeId, params, 'Plate');
+  const attrs = ifcElementHeader(anchor.ownerHistoryId, placementId, productShapeId, params, 'Plate', anchor.guidRandom);
   if ((anchor.schema ?? 'IFC4') !== 'IFC2X3') {
     attrs.push(`.${params.PredefinedType ?? 'NOTDEFINED'}.`);
   }
   const plateId = editor.addEntity('IfcPlate', attrs as Parameters<StoreEditor['addEntity']>[1]).expressId;
-  const relContainedId = emitRelContainedInSpatialStructure(editor, anchor.ownerHistoryId, plateId, anchor.storeyId);
+  const relContainedId = emitRelContainedInSpatialStructure(editor, anchor.ownerHistoryId, plateId, anchor.storeyId, anchor.guidRandom);
 
   return { plateId, placementId, profileId, solidId, shapeRepId, productShapeId, relContainedId };
 }

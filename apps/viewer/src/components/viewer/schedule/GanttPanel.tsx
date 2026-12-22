@@ -11,31 +11,35 @@
  * highlight. The 4D animator runs completely uninterrupted either way.
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { extractScheduleOnDemand } from '@ifc-lite/parser';
+import { createEffectiveRecordOverlay } from '@ifc-lite/sdk';
+import { getMutationViewForModel } from '@/sdk/adapters/mutation-view';
 import { useViewerStore } from '@/store';
 import { resolveScheduleSourceModelId } from '@/store/slices/schedule-edit-helpers';
 import { useIfc } from '@/hooks/useIfc';
+import { Button } from '@/components/ui/button';
+import { HiddenFileInput } from '@/components/ui/hidden-file-input';
+import { useTranslation } from '@/i18n';
 import { GanttToolbar } from './GanttToolbar';
 import { GanttTaskTree } from './GanttTaskTree';
 import { GanttTimeline } from './GanttTimeline';
 import { GanttEmptyState } from './GanttEmptyState';
+import { GanttWorkPlanSummary } from './GanttWorkPlanSummary';
 import { GenerateScheduleDialog } from './GenerateScheduleDialog';
-import { flattenTaskTree } from './schedule-utils';
+import { flattenTaskTree, shouldApplyExtractedSchedule } from './schedule-utils';
 import { canGenerateScheduleFrom, resolveActiveDataStore } from './generate-schedule';
 import { useConstructionSequence } from './useConstructionSequence';
+import { useScheduleFileImport } from './useScheduleFileImport';
 import { useGanttSelection3DHighlight } from './useGanttSelection3DHighlight';
-import { useOverlayCompositor } from './useOverlayCompositor';
-
-interface GanttPanelProps {
-  onClose?: () => void;
-}
 
 const LEFT_PANE_WIDTH = 320;
 
-export function GanttPanel({ onClose }: GanttPanelProps) {
+export function GanttPanel() {
+  const { t } = useTranslation();
   const { ifcDataStore, models, loading, activeModelId } = useIfc();
+  const mutationVersion = useViewerStore(s => s.mutationVersion);
 
   // Resolve the active model once; shared by extraction + canGenerate.
   const activeStore = useMemo(
@@ -46,6 +50,7 @@ export function GanttPanel({ onClose }: GanttPanelProps) {
   const {
     scheduleData,
     scheduleRange,
+    scheduleIsEdited,
     activeWorkScheduleId,
     expandedTaskGlobalIds,
     hoveredTaskGlobalId,
@@ -60,6 +65,7 @@ export function GanttPanel({ onClose }: GanttPanelProps) {
   } = useViewerStore(useShallow(s => ({
     scheduleData: s.scheduleData,
     scheduleRange: s.scheduleRange,
+    scheduleIsEdited: s.scheduleIsEdited,
     activeWorkScheduleId: s.activeWorkScheduleId,
     expandedTaskGlobalIds: s.expandedTaskGlobalIds,
     hoveredTaskGlobalId: s.hoveredTaskGlobalId,
@@ -73,62 +79,59 @@ export function GanttPanel({ onClose }: GanttPanelProps) {
     seekSchedule: s.seekSchedule,
   })));
 
-  /** Last schedule-extraction error message (surfaced in the empty state). */
-  const [extractionError, setExtractionError] = useState<string | null>(null);
+  // Read the model and effective records once per source revision. Publishing
+  // to the workspace happens after commit so other schedule tools share it.
+  const extracted = useMemo(() => {
+    if (!activeStore) return null;
+    const modelId = [...models].find(([, model]) => model.ifcDataStore === activeStore)?.[0]
+      ?? resolveScheduleSourceModelId(models, activeModelId, '__legacy__');
+    const state = useViewerStore.getState();
+    const hasPendingSchedule = !!state.scheduleData
+      && (state.scheduleIsEdited || state.scheduleData.tasks.some(task => !task.expressId || task.expressId <= 0));
+    const keepPending = hasPendingSchedule && state.scheduleSourceModelId === modelId;
+    try {
+      const view = getMutationViewForModel(useViewerStore, modelId);
+      const extraction = extractScheduleOnDemand(activeStore, view
+        ? { overlay: createEffectiveRecordOverlay(view, activeStore) } : undefined);
+      return { status: 'ready' as const, extraction, keepPending, hasPendingSchedule, mutationVersion };
+    } catch (cause) {
+      const error = cause instanceof Error ? cause.message : String(cause);
+      return { status: 'failed' as const, error, keepPending };
+    }
+  }, [activeStore, activeModelId, models, mutationVersion]);
+  const extractionError = extracted?.status === 'failed' ? extracted.error : null;
+  const pendingSourceSchedule = !!extracted?.keepPending
+    && (extracted.status === 'failed' || extracted.extraction.hasSchedule);
 
-  // Extract schedule data whenever the resolved data store changes.
   useEffect(() => {
-    if (!activeStore) {
-      if (scheduleData) setScheduleData(null);
-      setExtractionError(null);
+    const state = useViewerStore.getState();
+    if (!extracted) {
+      if (state.scheduleData) setScheduleData(null);
       return;
     }
-    try {
-      const extraction = extractScheduleOnDemand(activeStore);
-
-      // CRITICAL guard: do NOT overwrite an in-memory user-edited /
-      // generated schedule with null just because the underlying
-      // IfcDataStore reference shifted (this effect re-runs when
-      // geometry finishes streaming, spatial hierarchy rebuilds, or
-      // any other store mutation changes the activeStore identity).
-      // Earlier revisions did `setScheduleData(hasSchedule ? extraction
-      // : null)` unconditionally, which silently wiped the generated
-      // schedule moments before the user clicked Export — leading to
-      // an exported IFC with no task entities and an empty Gantt on
-      // re-import. Only replace when the extraction actually has data,
-      // or when we've previously had no schedule in memory.
-      const s = useViewerStore.getState();
-      const hasPendingSchedule = !!s.scheduleData && s.scheduleData.tasks.length > 0
-        && (s.scheduleIsEdited || s.scheduleData.tasks.some(t => !t.expressId || t.expressId <= 0));
-      if (extraction.hasSchedule) {
-        // New extraction wins — this is the "fresh file with a real
-        // schedule" case. Any generated tail in memory is replaced;
-        // that's intentional because we can't reconcile it with a
-        // different source.
-        setScheduleData(extraction);
+    const modelId = [...state.models].find(([, model]) => model.ifcDataStore === activeStore)?.[0]
+      ?? resolveScheduleSourceModelId(state.models, activeModelId, '__legacy__');
+    const hasPendingSchedule = !!state.scheduleData
+      && (state.scheduleIsEdited || state.scheduleData.tasks.some(task => !task.expressId || task.expressId <= 0));
+    const keepPending = hasPendingSchedule && state.scheduleSourceModelId === modelId;
+    // A commit that landed after this extraction was computed still owns the schedule.
+    if (extracted.status === 'failed') {
+      console.warn('[GanttPanel] Failed to extract schedule', extracted.error);
+      if (!keepPending) setScheduleData(null);
+    } else if (!keepPending) {
+      if (shouldApplyExtractedSchedule(extracted.extraction, hasPendingSchedule)) {
+        setScheduleData(extracted.extraction);
       } else if (!hasPendingSchedule) {
-        // No extraction + no pending edits → fine to clear.
         setScheduleData(null);
-      } // else: keep whatever's in memory (generated / edited).
-      setExtractionError(null);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.warn('[GanttPanel] Failed to extract schedule', err);
-      setScheduleData(null);
-      setExtractionError(message);
+      }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeStore]);
-
-  // Single compositor — reads the overlay-layer registry and writes the
-  // composite into the renderer's legacy hiddenEntities / pendingColorUpdates
-  // channels. Must be mounted BEFORE any layer owner in the render tree so
-  // its first reconcile can observe their initial contributions.
-  useOverlayCompositor();
+  }, [extracted, setScheduleData, activeStore, activeModelId]);
 
   // Drive the 3D viewport's hidden-entity set from the playback clock.
-  // Registers the 'animation' overlay layer; the compositor above does
-  // the actual write.
+  // Registers the 'animation' overlay layer; the single compositor mounted
+  // by `ViewerLayout` (`useOverlayCompositor`) does the actual write, so a
+  // layer registered by any panel — docked, floating or popped out — is
+  // composited by exactly one writer.
   useConstructionSequence();
 
   // Highlight the current Gantt selection's products in 3D. Selection-only
@@ -141,6 +144,16 @@ export function GanttPanel({ onClose }: GanttPanelProps) {
     [scheduleData, expandedTaskGlobalIds, activeWorkScheduleId],
   );
 
+  // Calendar globalId -> name, for the per-row calendar badge. Only
+  // calendars with a name make it in; an unnamed one has nothing to show.
+  const calendarNamesByGlobalId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const cal of scheduleData?.workCalendars ?? []) {
+      if (cal.name) map.set(cal.globalId, cal.name);
+    }
+    return map;
+  }, [scheduleData]);
+
   // Shared scroll position between task list and timeline (so rows line up).
   const [scrollTop, setScrollTop] = useState(0);
   const leftRef = useRef<HTMLDivElement>(null);
@@ -149,6 +162,17 @@ export function GanttPanel({ onClose }: GanttPanelProps) {
   // palette / hotkeys can open it without going through this component.
   const generateOpen = useViewerStore(s => s.generateScheduleDialogOpen);
   const setGenerateOpen = useViewerStore(s => s.setGenerateScheduleDialogOpen);
+
+  // Import from an external MSPDI/CSV file — same commit path as "Generate
+  // schedule" (`commitGeneratedSchedule`), just fed by a parsed file instead
+  // of the spatial hierarchy. Extracted into useScheduleFileImport (AGENTS.md
+  // module-size split) — see apps/viewer/src/components/viewer/schedule/import/.
+  const { importFileInputRef, pendingImport, handleImportFileChange, confirmPendingImport, cancelPendingImport } =
+    useScheduleFileImport(models, activeModelId);
+  const onImportFileChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => handleImportFileChange(e, scheduleData, scheduleIsEdited),
+    [handleImportFileChange, scheduleData, scheduleIsEdited],
+  );
   const canGenerate = useMemo(() => {
     // Geometry-only models (no spatial hierarchy) can still generate via
     // the Height strategy, so surface the button whenever EITHER a
@@ -194,11 +218,18 @@ export function GanttPanel({ onClose }: GanttPanelProps) {
   };
 
   const showEmpty = !scheduleData || !scheduleRange || rows.length === 0;
+  const hasWorkPlans = scheduleData?.workSchedules.some(item => item.kind === 'WorkPlan') ?? false;
+  const selectedScheduleEmpty = Boolean(
+    scheduleData
+    && scheduleData.tasks.length > 0
+    && activeWorkScheduleId
+    && rows.length === 0,
+  );
 
   // Keyboard shortcuts for schedule undo/redo — active only while the
   // Gantt panel (or a descendant) has focus, so the shortcut doesn't
   // steal Ctrl+Z from the script editor / text inputs elsewhere.
-  const onPanelKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+  const onPanelKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
     const mod = e.ctrlKey || e.metaKey;
     if (!mod) return;
     // Ignore when the user is typing into an input/textarea — the
@@ -218,18 +249,59 @@ export function GanttPanel({ onClose }: GanttPanelProps) {
   };
 
   return (
-    <div
+    // Panel-scoped keyboard undo/redo shortcut container; interactive children own focus.
+    // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
+    <section
+      aria-label={t('workspacePanels.bottom.gantt')}
       className="h-full w-full flex flex-col overflow-hidden bg-background outline-none"
       tabIndex={-1}
       onKeyDown={onPanelKeyDown}
+      data-own-history=""
     >
+      <HiddenFileInput
+        ref={importFileInputRef}
+        accept=".xml,.csv,.txt"
+        onChange={onImportFileChange}
+      />
+
       <GanttToolbar
-        onClose={onClose}
         onOpenGenerate={() => setGenerateOpen(true)}
+        onOpenImport={() => importFileInputRef.current?.click()}
         canGenerate={canGenerate}
       />
 
+      {scheduleData && (
+        <GanttWorkPlanSummary workSchedules={scheduleData.workSchedules} />
+      )}
+
       <GenerateScheduleDialog open={generateOpen} onOpenChange={setGenerateOpen} />
+
+      {pendingSourceSchedule && scheduleData && (
+        <output className="block px-3 py-2 border-b text-xs text-muted-foreground">
+          {t('schedule.panel.pendingSourceSchedule')}
+        </output>
+      )}
+
+      {pendingImport && (
+        <div
+          // The banner appears asynchronously after the file read completes,
+          // with focus still on the toolbar button that opened the picker —
+          // without this, a screen reader user gets no notice a destructive
+          // confirmation is waiting. Same pattern as ChunkErrorBoundary.
+          role="alert"
+          className="px-3 py-2 bg-destructive/5 border-b flex items-center gap-2 text-xs"
+        >
+          <span className="text-muted-foreground">
+            {t('schedule.panel.importReplaceWarning', { fileName: pendingImport.fileName })}
+          </span>
+          <Button variant="destructive" size="sm" onClick={confirmPendingImport} className="h-5 px-2 text-xs">
+            {t('schedule.panel.replace')}
+          </Button>
+          <Button variant="ghost" size="sm" onClick={cancelPendingImport} className="h-5 px-2 text-xs">
+            {t('common.cancel')}
+          </Button>
+        </div>
+      )}
 
       {showEmpty ? (
         <GanttEmptyState
@@ -237,8 +309,10 @@ export function GanttPanel({ onClose }: GanttPanelProps) {
           hasModel={!!ifcDataStore || models.size > 0}
           canGenerate={canGenerate}
           extractionError={extractionError}
+          hasWorkPlans={hasWorkPlans}
+          selectedScheduleEmpty={selectedScheduleEmpty}
           onGenerate={() => setGenerateOpen(true)}
-          onClose={onClose}
+          onImport={() => importFileInputRef.current?.click()}
         />
       ) : (
         <div className="flex-1 min-h-0 flex">
@@ -268,6 +342,7 @@ export function GanttPanel({ onClose }: GanttPanelProps) {
                 if (newIdx >= 0) store.moveTask(sourceGid, newIdx);
               }}
               onHover={setHoveredTaskGlobalId}
+              calendarNamesByGlobalId={calendarNamesByGlobalId}
               scrollTop={scrollTop}
               onScroll={setScrollTop}
             />
@@ -290,6 +365,6 @@ export function GanttPanel({ onClose }: GanttPanelProps) {
           </div>
         </div>
       )}
-    </div>
+    </section>
   );
 }

@@ -2,249 +2,190 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! JavaScript API for IFC-Lite
-//!
-//! Modern async/await API for parsing IFC files.
+//! JavaScript API for IFC-Lite; feature methods live in focused child modules.
 
-mod debug;
-mod extract_profiles;
-mod georef;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod alignment_lines;
+#[cfg(any(feature = "tools", not(feature = "core")))] mod analytic_serialization;
+#[cfg(any(feature = "appearance", not(feature = "core")))] mod appearance;
+#[cfg(any(feature = "appearance", not(feature = "core")))] mod appearance_page;
+#[cfg(any(feature = "appearance", not(feature = "core")))] mod appearance_atlas;
+#[cfg(any(feature = "appearance", not(feature = "core")))] mod appearance_transfer;
+#[cfg(any(feature = "appearance", not(feature = "core")))] mod annotation_plane;
+#[cfg(any(feature = "appearance", not(feature = "core")))] mod captured_mesh;
+#[cfg(any(feature = "appearance", not(feature = "core")))] mod appearance_calibration;
+#[cfg(feature = "scan")] mod scan_outline;
+#[cfg(feature = "scan")] mod scan_registration;
+#[cfg(feature = "scan")] mod scan_proposals;
+#[cfg(feature = "scan")] mod scan_segmentation;
+#[cfg(feature = "pdf-vector")] mod pdf_vector;
+#[cfg(any(feature = "tools", not(feature = "core")))] mod bool2d;
+#[cfg(feature = "clash")] mod clash;
+#[cfg(feature = "clash")] mod clash_solid;
+#[cfg(feature = "clash")] mod clash_worker;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod csg_console;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod csg_diagnostics;
+#[cfg(any(feature = "tools", not(feature = "core")))] mod diagnose;
+#[cfg(any(feature = "tools", not(feature = "core")))] mod door_topology;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod entity_index;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod content_lifetime;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod content_caches;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod content_install;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod content_lazy;
+#[cfg(any(feature = "tools", not(feature = "core")))] mod extrusion_definitions;
+#[cfg(feature = "export")] mod export_data;
+#[cfg(feature = "export")] mod export_dfjson;
+#[cfg(feature = "export")] mod export_glb;
+#[cfg(feature = "export")] mod export_hbjson;
+#[cfg(all(feature = "export", feature = "landxml"))] mod export_landxml;
+#[cfg(feature = "export")] mod export_obj;
+#[cfg(feature = "export")] mod export_step;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod extract_profiles;
 mod gpu_meshes;
-mod parsing;
-pub(crate) mod styling;
-mod symbolic;
-mod zero_copy_api;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod grid_lines;
+#[cfg(feature = "landxml")] mod landxml;
+#[cfg(feature = "landxml")] mod landxml_stream;
+#[cfg(any(feature = "tools", not(feature = "core")))] mod mesh_outline;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod overlay_frame;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod parsing;
+// Opt-in retained-geometry host contract over the private module-Worker executor.
+#[cfg(all(feature = "retained-browser", target_arch = "wasm32"))]
+mod retained_browser;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod pipeline_diagnostics;
+#[cfg(any(feature = "tools", not(feature = "core")))] mod simplify;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod skip_voids;
+#[cfg(any(feature = "tools", not(feature = "core")))] mod swept_disk_descriptions;
+#[cfg(any(feature = "tools", not(feature = "core")))] mod space_plate;
+#[cfg(any(feature = "tools", not(feature = "core")))] mod space_plate_input;
+#[cfg(any(feature = "core", not(feature = "extras")))] pub(crate) mod styling;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod symbolic;
+mod unbounded_mesh;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod unbounded_mesh_pack;
+#[cfg(any(feature = "core", not(feature = "extras")))] mod unbounded_mesh_wire;
+mod unbounded_scan;
+#[cfg(any(feature = "tools", not(feature = "core")))] mod zone_split;
 
-use std::cell::RefCell;
-
-use crate::zero_copy::{MeshCollection, MeshDataJs};
-use ifc_lite_core::{EntityIndex, GeoReference, RtcOffset};
+#[cfg(any(feature = "core", not(feature = "extras")))]
+use csg_diagnostics::{drain_and_log_csg_diagnostics, warn_refused_products};
 use wasm_bindgen::prelude::*;
 
-/// Georeferencing information exposed to JavaScript
-#[wasm_bindgen]
-#[derive(Debug, Clone)]
-pub struct GeoReferenceJs {
-    /// CRS name (e.g., "EPSG:32632")
-    #[wasm_bindgen(skip)]
-    pub crs_name: Option<String>,
-    /// Eastings (X offset)
-    pub eastings: f64,
-    /// Northings (Y offset)
-    pub northings: f64,
-    /// Orthogonal height (Z offset)
-    pub orthogonal_height: f64,
-    /// X-axis abscissa (cos of rotation)
-    pub x_axis_abscissa: f64,
-    /// X-axis ordinate (sin of rotation)
-    pub x_axis_ordinate: f64,
-    /// Scale factor
-    pub scale: f64,
-}
+/// `TessellationQuality::Medium` as the atomic discriminant stored on
+/// [`IfcAPI::tessellation_quality`] (0 = Lowest … 4 = Highest).
+#[cfg(any(feature = "core", not(feature = "extras")))]
+const TESSELLATION_QUALITY_MEDIUM: u8 = 2;
 
-#[wasm_bindgen]
-impl GeoReferenceJs {
-    /// Get CRS name
-    #[wasm_bindgen(getter, js_name = crsName)]
-    pub fn crs_name(&self) -> Option<String> {
-        self.crs_name.clone()
-    }
-
-    /// Get rotation angle in radians
-    #[wasm_bindgen(getter)]
-    pub fn rotation(&self) -> f64 {
-        self.x_axis_ordinate.atan2(self.x_axis_abscissa)
-    }
-
-    /// Transform local coordinates to map coordinates
-    #[wasm_bindgen(js_name = localToMap)]
-    pub fn local_to_map(&self, x: f64, y: f64, z: f64) -> Vec<f64> {
-        let cos_r = self.x_axis_abscissa;
-        let sin_r = self.x_axis_ordinate;
-        let s = self.scale;
-
-        let e = s * (cos_r * x - sin_r * y) + self.eastings;
-        let n = s * (sin_r * x + cos_r * y) + self.northings;
-        let h = z + self.orthogonal_height;
-
-        vec![e, n, h]
-    }
-
-    /// Transform map coordinates to local coordinates
-    #[wasm_bindgen(js_name = mapToLocal)]
-    pub fn map_to_local(&self, e: f64, n: f64, h: f64) -> Vec<f64> {
-        let cos_r = self.x_axis_abscissa;
-        let sin_r = self.x_axis_ordinate;
-        let inv_scale = if self.scale.abs() < f64::EPSILON {
-            1.0
-        } else {
-            1.0 / self.scale
-        };
-
-        let dx = e - self.eastings;
-        let dy = n - self.northings;
-
-        let x = inv_scale * (cos_r * dx + sin_r * dy);
-        let y = inv_scale * (-sin_r * dx + cos_r * dy);
-        let z = h - self.orthogonal_height;
-
-        vec![x, y, z]
-    }
-
-    /// Get 4x4 transformation matrix (column-major for WebGL)
-    #[wasm_bindgen(js_name = toMatrix)]
-    pub fn to_matrix(&self) -> Vec<f64> {
-        let cos_r = self.x_axis_abscissa;
-        let sin_r = self.x_axis_ordinate;
-        let s = self.scale;
-
-        vec![
-            s * cos_r,
-            s * sin_r,
-            0.0,
-            0.0,
-            -s * sin_r,
-            s * cos_r,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-            0.0,
-            self.eastings,
-            self.northings,
-            self.orthogonal_height,
-            1.0,
-        ]
-    }
-}
-
-impl From<GeoReference> for GeoReferenceJs {
-    fn from(geo: GeoReference) -> Self {
-        Self {
-            crs_name: geo.crs_name,
-            eastings: geo.eastings,
-            northings: geo.northings,
-            orthogonal_height: geo.orthogonal_height,
-            x_axis_abscissa: geo.x_axis_abscissa,
-            x_axis_ordinate: geo.x_axis_ordinate,
-            scale: geo.scale,
-        }
-    }
-}
-
-/// RTC offset information exposed to JavaScript
-#[wasm_bindgen]
-#[derive(Debug, Clone, Default)]
-pub struct RtcOffsetJs {
-    /// X offset (subtracted from positions)
-    pub x: f64,
-    /// Y offset
-    pub y: f64,
-    /// Z offset
-    pub z: f64,
-}
-
-#[wasm_bindgen]
-impl RtcOffsetJs {
-    /// Check if offset is significant (>10km)
-    #[wasm_bindgen(js_name = isSignificant)]
-    pub fn is_significant(&self) -> bool {
-        const THRESHOLD: f64 = 10000.0;
-        self.x.abs() > THRESHOLD || self.y.abs() > THRESHOLD || self.z.abs() > THRESHOLD
-    }
-
-    /// Convert local coordinates to world coordinates
-    #[wasm_bindgen(js_name = toWorld)]
-    pub fn to_world(&self, x: f64, y: f64, z: f64) -> Vec<f64> {
-        vec![x + self.x, y + self.y, z + self.z]
-    }
-}
-
-impl From<RtcOffset> for RtcOffsetJs {
-    fn from(offset: RtcOffset) -> Self {
-        Self {
-            x: offset.x,
-            y: offset.y,
-            z: offset.z,
-        }
-    }
-}
-
-/// Statistics tracking for geometry parsing
-#[derive(Default)]
-struct GeometryStats {
-    total: u32,
-    success: u32,
-    decode_failed: u32,
-    no_representation: u32,
-    process_failed: u32,
-    empty_mesh: u32,
-    outlier_filtered: u32,
-}
-
-/// Mesh collection with RTC offset for large coordinates
-#[wasm_bindgen]
-pub struct MeshCollectionWithRtc {
-    meshes: MeshCollection,
-    rtc_offset: RtcOffsetJs,
-}
-
-#[wasm_bindgen]
-impl MeshCollectionWithRtc {
-    /// Get the mesh collection
-    #[wasm_bindgen(getter)]
-    pub fn meshes(&self) -> MeshCollection {
-        self.meshes.clone()
-    }
-
-    /// Get the RTC offset
-    #[wasm_bindgen(getter, js_name = rtcOffset)]
-    pub fn rtc_offset(&self) -> RtcOffsetJs {
-        self.rtc_offset.clone()
-    }
-
-    /// Get number of meshes
-    #[wasm_bindgen(getter)]
-    pub fn length(&self) -> usize {
-        self.meshes.len()
-    }
-
-    /// Get mesh at index
-    pub fn get(&self, index: usize) -> Option<MeshDataJs> {
-        self.meshes.get(index)
-    }
+/// One content's `IfcIndexedColourMap` index (#858) and the don't-bake split
+/// guard ids derived from it once (`style::indexed_colour_split_guard_ids`,
+/// EDGE-WASM-5, #7691). Held in [`IfcAPI`]'s per-content cache slot.
+#[cfg(any(feature = "core", not(feature = "extras")))]
+pub(crate) struct IndexedColourCache {
+    /// Geometry id → full per-triangle palette.
+    pub(crate) maps:
+        std::sync::Arc<rustc_hash::FxHashMap<u32, ifc_lite_processing::style::FullIndexedColourMap>>,
+    /// Multi-colour face-set ids; `None` when no map paints more than one colour.
+    pub(crate) split_guard_ids: Option<std::sync::Arc<rustc_hash::FxHashSet<u32>>>,
 }
 
 /// Main IFC-Lite API
 #[wasm_bindgen]
 pub struct IfcAPI {
-    initialized: bool,
-    /// Cached entity index from buildPrePassOnce, reused by processGeometryBatch
-    cached_entity_index: RefCell<Option<EntityIndex>>,
+    #[cfg(any(feature = "core", not(feature = "extras")))] initialized: bool,
+    #[cfg(any(feature = "core", not(feature = "extras")))] content: content_caches::ContentState,
+
+    /// When `true`, `processGeometryBatch` suppresses geometry emission for
+    /// every `IfcBuildingElementPart` whose `IfcRelAggregates` parent (a) has
+    /// its own `Representation` and (b) is marked `Sliceable` in
+    /// `MaterialLayerIndex`. The parent wall's single solid then carries the
+    /// per-layer colour slices instead of N separate part meshes. Defaults to
+    /// `false` (existing behaviour). See issue #540.
+    ///
+    /// Stored as an atomic so it can be toggled from JS between parse calls
+    /// without locking — all parse paths read it once at the top.
+    #[cfg(any(feature = "core", not(feature = "extras")))] merge_layers: std::sync::atomic::AtomicBool,
+
+    /// When `true`, `processGeometryBatch` computes a per-entity geometry
+    /// fingerprint (see `ifc_lite_geometry::geom_hash`) and returns it on the
+    /// `MeshCollection`. Powers the viewer's "compare two revisions" diff: an
+    /// unchanged element hashes identically across files, a moved/reshaped one
+    /// differs. Default `false` so normal rendering pays nothing.
+    ///
+    /// Atomic so it can be toggled from JS between parse calls without locking;
+    /// the batch path reads it once at the top.
+    #[cfg(any(feature = "core", not(feature = "extras")))] compute_geometry_hashes: std::sync::atomic::AtomicBool,
+
+    /// Quantization grid (metres) used when `compute_geometry_hashes` is on.
+    /// Stored as `f64::to_bits` in a `u64` atomic so the `(enabled, tolerance)`
+    /// pair stays lock-free. Only read when `compute_geometry_hashes` is true.
+    #[cfg(any(feature = "core", not(feature = "extras")))] geometry_hash_tolerance_bits: std::sync::atomic::AtomicU64,
+
+    /// Atomic `TessellationQuality` discriminant set between batches (#976).
+    /// Medium preserves the original tessellation densities byte-for-byte.
+    #[cfg(any(feature = "core", not(feature = "extras")))] tessellation_quality: std::sync::atomic::AtomicU8,
+
+    /// Tier-independent small-cut skip switch (#1286). When set, `processGeometryBatch`
+    /// drops `IfcBooleanResult` differences whose cutter is tiny relative to its host
+    /// (steel copes/notches) WITHOUT lowering the tessellation tier, so curves keep
+    /// full density. Default off ⇒ every cut runs (byte-identical to before). Applied
+    /// to the per-batch `GeometryRouter` via `GeometryRouter::set_skip_small_cuts`.
+    #[cfg(any(feature = "core", not(feature = "extras")))] skip_small_cuts: std::sync::atomic::AtomicBool,
+    #[cfg(any(feature = "core", not(feature = "extras")))] skip_voids: std::sync::atomic::AtomicBool,
+    /// Content-key planning in the streaming pre-pass (`setGlobalKeyPlanning`).
+    #[cfg(any(feature = "core", not(feature = "extras")))] global_key_planning: std::sync::atomic::AtomicBool,
+    /// Opt-in GPU parametric descriptor emission (`setGpuParametricEnabled`, default off).
+    #[cfg(any(feature = "core", not(feature = "extras")))] gpu_parametric: std::sync::atomic::AtomicU32,
+
+    /// Distinct refused record identities for the current load; repeated reads
+    /// and batches are unioned before publishing the diagnostics counter.
+    #[cfg(any(feature = "core", not(feature = "extras")))] pipeline_refusals: std::sync::Mutex<rustc_hash::FxHashSet<u32>>,
+    /// F2 (#8341): distinct omitted type records for the current load.
+    #[cfg(any(feature = "core", not(feature = "extras")))] pipeline_omitted_type_records: std::sync::Mutex<rustc_hash::FxHashSet<u32>>,
+
+    /// Per-load structured pipeline diagnostics (`PipelineDiagnostics`
+    /// contract, see `api::pipeline_diagnostics`): every
+    /// `processGeometryBatch*` call folds one batch record in — cheap
+    /// counters plus per-batch JS wall time, so it is always on. Read by JS
+    /// via `getPipelineDiagnostics`; reset at load START by every entry point
+    /// that begins a new file on a reused IfcAPI (`buildPrePassOnce`,
+    /// `buildPrePassStreaming`, `setEntityIndex`, `setSourceBytes`) - deliberately NOT by
+    /// `clearPrePassCache`, which runs at end-of-load before a host reads the
+    /// diagnostics.
+    #[cfg(any(feature = "core", not(feature = "extras")))] pipeline_diagnostics: std::sync::Mutex<ifc_lite_processing::PipelineDiagnosticsReport>,
 }
 
+#[cfg(any(feature = "core", not(feature = "extras")))]
 #[wasm_bindgen]
 impl IfcAPI {
     /// Create and initialize the IFC API
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
-        #[cfg(feature = "console_error_panic_hook")]
-        console_error_panic_hook::set_once();
+        // MUST be `set_panic_hook()`, never `console_error_panic_hook::set_once()`
+        // directly — that would replace init()'s panic-location stash. Idempotent.
+        crate::utils::set_panic_hook();
 
-        Self { initialized: true, cached_entity_index: RefCell::new(None) }
+        Self {
+            initialized: true,
+            content: Default::default(),
+            merge_layers: std::sync::atomic::AtomicBool::new(false),
+            compute_geometry_hashes: std::sync::atomic::AtomicBool::new(false),
+            geometry_hash_tolerance_bits: std::sync::atomic::AtomicU64::new(
+                ifc_lite_geometry::DEFAULT_GEOM_HASH_TOLERANCE.to_bits(),
+            ),
+            tessellation_quality: std::sync::atomic::AtomicU8::new(TESSELLATION_QUALITY_MEDIUM),
+            skip_small_cuts: std::sync::atomic::AtomicBool::new(false),
+            skip_voids: std::sync::atomic::AtomicBool::new(false),
+            global_key_planning: std::sync::atomic::AtomicBool::new(false),
+            gpu_parametric: std::sync::atomic::AtomicU32::new(0),
+            pipeline_refusals: std::sync::Mutex::default(),
+            pipeline_omitted_type_records: std::sync::Mutex::default(),
+            pipeline_diagnostics: std::sync::Mutex::new(
+                ifc_lite_processing::PipelineDiagnosticsReport::default(),
+            ),
+        }
     }
 
     /// Check if API is initialized
     #[wasm_bindgen(getter)]
     pub fn is_ready(&self) -> bool {
         self.initialized
-    }
-
-    /// Clear the cached entity index (call after streaming is complete)
-    #[wasm_bindgen(js_name = clearPrePassCache)]
-    pub fn clear_pre_pass_cache(&self) {
-        self.cached_entity_index.borrow_mut().take();
     }
 
     /// Get WASM memory for zero-copy access
@@ -258,6 +199,179 @@ impl IfcAPI {
     pub fn version(&self) -> String {
         env!("CARGO_PKG_VERSION").to_string()
     }
+
+    /// Toggle the "render multilayer walls as a single solid" mode (issue #540).
+    ///
+    /// When `enabled` is `true`, every subsequent `processGeometryBatch` call
+    /// will suppress geometry emission for `IfcBuildingElementPart` entities
+    /// whose `IfcRelAggregates` parent wall is sliceable (has an
+    /// `IfcMaterialLayerSetUsage`) AND has its own `Representation`. The
+    /// parent wall keeps its per-layer sub-mesh colouring, so the visual
+    /// result is the same as the layered render but with one mesh per wall
+    /// instead of one per layer part — much cheaper for both CPU and GPU.
+    ///
+    /// Default is `false`. Pass `true` before calling `processGeometryBatch`.
+    #[wasm_bindgen(js_name = setMergeLayers)]
+    pub fn set_merge_layers(&self, enabled: bool) {
+        self.merge_layers
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        // Drop any cached skip set so the next batch rebuilds against the
+        // current flag value — toggling off must immediately stop skipping.
+        let mut parts_slot = self.content.cached_parts_to_skip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        parts_slot.take();
+    }
+
+    /// Enable or disable the PARAMETRIC rectangular-opening fast path (the
+    /// placement-frame, ground-truth-exact analytic cut) for `processGeometryBatch`.
+    ///
+    /// DEFAULT ON (corpus-validated; native defaults ON too, and wasm has no env to
+    /// read `IFC_LITE_RECT_PARAM`, so both targets default in LOCKSTEP -- the
+    /// byte-identical native==wasm contract requires both take the same path). This
+    /// toggle is the wasm-side escape hatch mirroring `IFC_LITE_RECT_PARAM=0`.
+    /// The path subtracts rectangular openings as exact parametric boxes in the host's
+    /// own placement frame (rotated walls included), deferring any non-clean case to
+    /// the exact kernel. Pass `false` before `processGeometryBatch` to opt out.
+    #[wasm_bindgen(js_name = setRectParamFastPath)]
+    pub fn set_rect_param_fast_path(&self, enabled: bool) {
+        ifc_lite_geometry::rect_fast::param_set_enabled_override(Some(enabled));
+    }
+
+    /// Enable or disable per-entity geometry fingerprinting in
+    /// `processGeometryBatch`, used by the viewer's revision-diff feature.
+    ///
+    /// Pass a positive `tolerance` (metres) to enable — the quantization grid
+    /// positions snap to (larger tolerates more float noise, smaller catches
+    /// finer edits; below the `f32` precision floor of model-local coordinates,
+    /// ~1 mm, mostly hashes noise). Finer than
+    /// `ifc_lite_geometry::MIN_GEOM_HASH_TOLERANCE` (1e-6 m) is clamped up to it
+    /// — see that constant's doc for why (an `i128` overflow surface, not a
+    /// precision win). `null`/`undefined`/non-positive disables. Default: off.
+    #[wasm_bindgen(js_name = setComputeGeometryHashes)]
+    pub fn set_compute_geometry_hashes(&self, tolerance: Option<f64>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        match tolerance {
+            Some(t) if t > 0.0 => {
+                self.geometry_hash_tolerance_bits
+                    .store(t.to_bits(), Relaxed);
+                self.compute_geometry_hashes.store(true, Relaxed);
+            }
+            _ => self.compute_geometry_hashes.store(false, Relaxed),
+        }
+    }
+
+    /// Select the tessellation detail level applied by every subsequent
+    /// `processGeometryBatch` call (issue #976, step 4).
+    ///
+    /// `level` is one of `"lowest" | "low" | "medium" | "high" | "highest"`
+    /// (case-insensitive). `"medium"` is the default and reproduces the
+    /// engine's historical hardcoded densities byte-for-byte; lower levels
+    /// trade curved-surface smoothness for throughput, higher levels reduce
+    /// faceting on pipes / cylinders / NURBS at a triangle-count cost.
+    /// Pass `null`/`undefined` to reset to the default.
+    ///
+    /// Set BEFORE processing — meshes already emitted are not regenerated.
+    /// Throws on an unrecognized level so typos fail loudly instead of
+    /// silently rendering at the wrong density.
+    #[wasm_bindgen(js_name = setTessellationQuality)]
+    pub fn set_tessellation_quality(&self, level: Option<String>) -> Result<(), JsValue> {
+        let discriminant = match level.as_deref() {
+            None => TESSELLATION_QUALITY_MEDIUM,
+            Some(s) => match ifc_lite_geometry::TessellationQuality::parse_label(s) {
+                Some(q) => q.to_index(),
+                None => {
+                    return Err(JsValue::from_str(&format!(
+                        "Unknown tessellation quality '{s}' — expected \
+                         lowest | low | medium | high | highest"
+                    )))
+                }
+            },
+        };
+        self.tessellation_quality
+            .store(discriminant, std::sync::atomic::Ordering::Relaxed);
+        // The mapped-item source cache is keyed by RepresentationMap id, not by
+        // quality, and bakes in the tessellation density of its curved sub-items.
+        // A quality change would otherwise serve stale-density source meshes across
+        // subsequent batches, so drop it here — mirroring the router's own
+        // `set_tessellation_quality`, which clears its per-router `mapped_item_cache`
+        // for the same reason. (The content-dedup cache folds quality INTO its key,
+        // so it needs no such clear.)
+        self.content.cached_mapped_item
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        Ok(())
+    }
+
+    /// Toggle the tier-independent small-cut skip (#1286). When `true`,
+    /// `processGeometryBatch` drops `IfcBooleanResult` differences whose cutter is
+    /// tiny relative to its host (steel copes/notches) while keeping the
+    /// tessellation tier — so curves stay full-density. The viewer enables this for
+    /// the on-screen load; exports/drawings leave it off so their geometry keeps
+    /// every cut. Default off ⇒ byte-identical to before.
+    ///
+    /// Set BEFORE processing — meshes already emitted are not regenerated.
+    #[wasm_bindgen(js_name = setSkipSmallCuts)]
+    pub fn set_skip_small_cuts(&self, on: bool) {
+        self.skip_small_cuts
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+        // `skip_small_cuts` swaps the boolean/CSG processors, so a mapped source
+        // containing IfcBooleanResult/IfcCsgSolid meshes differently under it. The
+        // source cache is keyed by RepresentationMap id, not by this flag, so a
+        // toggle would otherwise serve stale-fidelity source meshes (e.g. a worker
+        // reused by a full-fidelity export after a `fast` load). Drop it here,
+        // mirroring `set_tessellation_quality`.
+        self.content.cached_mapped_item
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+}
+
+#[cfg(all(feature = "extras", not(feature = "core")))] mod extras_api;
+
+#[cfg(any(feature = "core", not(feature = "extras")))]
+impl IfcAPI {
+    /// Internal accessor used by the parse pipelines to decide whether to
+    /// skip `IfcBuildingElementPart` emission. Not exposed to JS — JS
+    /// callers control the flag via [`Self::set_merge_layers`].
+    pub(crate) fn merge_layers(&self) -> bool {
+        self.merge_layers.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Active tessellation quality, read once at the top of
+    /// `processGeometryBatch`. JS controls it via
+    /// [`Self::set_tessellation_quality`].
+    pub(crate) fn tessellation_quality(&self) -> ifc_lite_geometry::TessellationQuality {
+        use ifc_lite_geometry::TessellationQuality;
+        TessellationQuality::from_index(
+            self.tessellation_quality
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Active small-cut skip flag, applied to the per-batch `GeometryRouter` at
+    /// the top of `processGeometryBatch`. JS controls it via [`Self::set_skip_small_cuts`].
+    pub(crate) fn skip_small_cuts(&self) -> bool {
+        self.skip_small_cuts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Active geometry-hash tolerance (metres), or `None` when fingerprinting
+    /// is disabled. Read once at the top of `processGeometryBatch`. JS controls
+    /// it via [`Self::set_compute_geometry_hashes`].
+    pub(crate) fn geometry_hash_tolerance(&self) -> Option<f64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.compute_geometry_hashes.load(Relaxed) {
+            Some(f64::from_bits(
+                self.geometry_hash_tolerance_bits.load(Relaxed),
+            ))
+        } else {
+            None
+        }
+    }
+
 }
 
 impl Default for IfcAPI {
@@ -269,27 +383,18 @@ impl Default for IfcAPI {
 /// Safely set a property on a JavaScript object.
 /// Returns true if successful, false otherwise.
 /// This avoids panicking on edge cases like non-extensible objects.
+#[cfg(any(feature = "core", not(feature = "extras")))]
 #[inline]
 fn set_js_prop(obj: &JsValue, key: &str, value: &JsValue) -> bool {
     js_sys::Reflect::set(obj, &JsValue::from_str(key), value).unwrap_or(false)
 }
 
-/// Safely set a property on a JavaScript object using JsValue key.
-/// Returns true if successful, false otherwise.
-#[inline]
-fn set_js_prop_jv(obj: &JsValue, key: &JsValue, value: &JsValue) -> bool {
-    js_sys::Reflect::set(obj, key, value).unwrap_or(false)
-}
+#[cfg(all(test, any(feature = "core", not(feature = "extras"))))] mod mod_tests;
 
-/// Convert entity counts map to JavaScript object
-fn counts_to_js(counts: &rustc_hash::FxHashMap<String, usize>) -> JsValue {
-    let obj = js_sys::Object::new();
-
-    for (type_name, count) in counts {
-        let key = JsValue::from_str(type_name.as_str());
-        let value = JsValue::from_f64(*count as f64);
-        set_js_prop_jv(&obj, &key, &value);
-    }
-
-    obj.into()
-}
+#[cfg(all(feature = "retained-browser", target_arch = "wasm32"))]
+mod retained_model;
+#[cfg(all(feature = "retained-browser", target_arch = "wasm32"))]
+mod retained_presentation;
+#[cfg(all(feature = "retained-browser", target_arch = "wasm32"))]
+mod retained_session;
+#[cfg(feature = "city-model")] mod city_model;

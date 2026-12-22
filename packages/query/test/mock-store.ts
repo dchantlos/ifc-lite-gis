@@ -17,7 +17,12 @@ import {
   RelationshipType,
   PropertyValueType,
   QuantityType,
+  type IfcStoreBase,
+  type IfcEntity,
+  type SpatialHierarchy,
+  type SpatialNode,
 } from '@ifc-lite/data';
+import type { SpatialIndex } from '@ifc-lite/spatial';
 
 export {
   IfcTypeEnum,
@@ -26,7 +31,7 @@ export {
   QuantityType,
 };
 
-export interface MockEntity {
+interface MockEntity {
   expressId: number;
   type: string;
   globalId: string;
@@ -53,11 +58,38 @@ export interface MockQuantity {
   value: number;
 }
 
-export interface MockRelationship {
+interface MockRelationship {
   source: number;
   target: number;
   type: RelationshipType;
   relId: number;
+}
+
+/**
+ * Minimal spatial hierarchy descriptor for mocking `IfcDataStore.spatialHierarchy`.
+ * `byStorey` may contain keys with no corresponding `storeyElevations` entry
+ * (elevation then defaults to 0) — useful for onStorey() fixtures that need
+ * an extra, unrelated map entry to make a wrong-key lookup observable.
+ */
+interface MockSpatialHierarchyOptions {
+  projectId: number;
+  projectName?: string;
+  /** storeyId -> element expressIds, inserted in the given key order. */
+  byStorey: Array<[number, number[]]>;
+  /** storeyId -> elevation (z), inserted in the given order (need not match `byStorey`'s order). */
+  storeyElevations: Array<[number, number]>;
+  /**
+   * Spatial nodes reachable from `IfcProject`, as `SpatialHierarchyBuilder`
+   * publishes them (#4314). Omitted by default so the "hierarchy without
+   * reachability information" fallback stays exercised.
+   */
+  reachableSpatialNodes?: number[];
+}
+
+/** Minimal spatial index descriptor for mocking `IfcDataStore.spatialIndex`. */
+interface MockSpatialIndexOptions {
+  queryAABBResult?: number[];
+  raycastResult?: number[];
 }
 
 export interface MockStoreOptions {
@@ -65,6 +97,50 @@ export interface MockStoreOptions {
   properties?: MockProperty[];
   quantities?: MockQuantity[];
   relationships?: MockRelationship[];
+  /** Omitted by default so existing "not available" throw-branch tests keep passing. */
+  spatialHierarchy?: MockSpatialHierarchyOptions;
+  /** Omitted by default so existing "not available" throw-branch tests keep passing. */
+  spatialIndex?: MockSpatialIndexOptions;
+}
+
+function buildMockSpatialHierarchy(
+  opts: MockSpatialHierarchyOptions,
+  entities: MockEntity[],
+): SpatialHierarchy {
+  const projectEntity = entities.find(e => e.expressId === opts.projectId);
+  const project: SpatialNode = {
+    expressId: opts.projectId,
+    type: IfcTypeEnum.IfcProject,
+    name: opts.projectName ?? projectEntity?.name ?? '',
+    children: [],
+    elements: [],
+  };
+  const byStorey = new Map<number, number[]>(opts.byStorey);
+  const storeyElevations = new Map<number, number>(opts.storeyElevations);
+
+  return {
+    project,
+    byStorey,
+    byBuilding: new Map(),
+    bySite: new Map(),
+    bySpace: new Map(),
+    storeyElevations,
+    storeyHeights: new Map(),
+    elementToStorey: new Map(),
+    reachableSpatialNodes: opts.reachableSpatialNodes ? new Set(opts.reachableSpatialNodes) : undefined,
+    getStoreyElements: (storeyId: number) => byStorey.get(storeyId) ?? [],
+    getStoreyByElevation: () => null,
+    getContainingSpace: () => null,
+    getPath: () => [project],
+  };
+}
+
+function buildMockSpatialIndex(opts: MockSpatialIndexOptions): SpatialIndex {
+  return {
+    queryAABB: () => opts.queryAABBResult ?? [],
+    raycast: () => opts.raycastResult ?? [],
+    queryFrustum: () => [],
+  };
 }
 
 /**
@@ -72,7 +148,7 @@ export interface MockStoreOptions {
  * The returned object is duck-typed to match IfcDataStore's shape as consumed
  * by EntityQuery, EntityNode, QueryResultEntity, and IfcQuery.
  */
-export function createMockStore(opts: MockStoreOptions = {}) {
+export function createMockStore(opts: MockStoreOptions = {}): IfcStoreBase {
   const strings = new StringTable();
   const entityBuilder = new EntityTableBuilder(
     Math.max((opts.entities?.length ?? 0) + 1, 16),
@@ -134,7 +210,24 @@ export function createMockStore(opts: MockStoreOptions = {}) {
     byType.get(upper)!.push(e.expressId);
   }
 
-  return {
+  const entityMap = new Map<number, IfcEntity>();
+  for (const e of opts.entities ?? []) {
+    entityMap.set(e.expressId, {
+      expressId: e.expressId,
+      type: e.type,
+      attributes: [
+        e.globalId || null,
+        null, // OwnerHistory
+        e.name || null,
+        e.description || null,
+        e.objectType || null,
+      ],
+    });
+  }
+
+  // Assign to a variable (not a fresh literal return) so the wider mock shape
+  // is structurally accepted as IfcStoreBase without an excess-property error.
+  const store = {
     fileSize: 0,
     schemaVersion: 'IFC4' as const,
     entityCount: opts.entities?.length ?? 0,
@@ -149,13 +242,27 @@ export function createMockStore(opts: MockStoreOptions = {}) {
     quantities,
     relationships,
 
-    // These are optional on IfcDataStore and can be undefined for mock
-    spatialHierarchy: undefined,
-    spatialIndex: undefined,
+    getEntity: (expressId: number) => entityMap.get(expressId) ?? null,
+    getEntitiesByType: (typeName: string) => {
+      const ids = byType.get(typeName.toUpperCase()) ?? [];
+      return ids
+        .map((id: number) => entityMap.get(id))
+        .filter((e): e is IfcEntity => e !== undefined);
+    },
+    getProperties: (expressId: number) => properties.getForEntity(expressId),
+    getQuantities: (expressId: number) => quantities.getForEntity(expressId),
+
+    // Optional on IfcDataStore; undefined unless the caller opts in, so the
+    // "not available" throw-branch tests keep exercising the real absent case.
+    spatialHierarchy: opts.spatialHierarchy
+      ? buildMockSpatialHierarchy(opts.spatialHierarchy, opts.entities ?? [])
+      : undefined,
+    spatialIndex: opts.spatialIndex ? buildMockSpatialIndex(opts.spatialIndex) : undefined,
     onDemandPropertyMap: undefined,
     onDemandQuantityMap: undefined,
     onDemandClassificationMap: undefined,
     onDemandMaterialMap: undefined,
     onDemandDocumentMap: undefined,
   };
+  return store;
 }

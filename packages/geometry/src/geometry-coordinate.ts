@@ -12,6 +12,8 @@
 
 import type { MeshData, CoordinateInfo } from './types.js';
 import type { DynamicBatchConfig } from './index.js';
+import { extractGeometryFingerprints } from './geometry-fingerprints.js';
+import { readWasmMeshData } from './wasm-mesh-reader.js';
 
 // ── Batch-size heuristics ──
 
@@ -21,7 +23,7 @@ import type { DynamicBatchConfig } from './index.js';
  */
 export function getStreamingBatchSize(
   buffer: Uint8Array,
-  batchConfig: number | DynamicBatchConfig
+  batchConfig: number | DynamicBatchConfig,
 ): number {
   if (typeof batchConfig === 'number') {
     return batchConfig;
@@ -46,49 +48,25 @@ export function getStreamingBatchSize(
  * each mesh and the collection itself.
  */
 export function convertMeshCollectionToBatch(
-  collection: import('@ifc-lite/wasm').MeshCollection
+  collection: import('@ifc-lite/wasm').MeshCollection,
 ): MeshData[] {
   const batch: MeshData[] = [];
 
   try {
+    // Per-entity geometry hashes + world boxes — only populated when hashing
+    // was enabled via `IfcAPI.setComputeGeometryHashes` (#924 / #1891).
+    const geometryFingerprints = extractGeometryFingerprints(collection);
+
     for (let i = 0; i < collection.length; i++) {
       const mesh = collection.get(i);
       if (!mesh) continue;
 
       try {
-        batch.push({
-          expressId: mesh.expressId,
-          ifcType: mesh.ifcType,
-          positions: mesh.positions,
-          normals: mesh.normals,
-          indices: mesh.indices,
-          color: [mesh.color[0], mesh.color[1], mesh.color[2], mesh.color[3]],
-        });
+        const fingerprint = geometryFingerprints.get(mesh.expressId);
+        const { meshData } = readWasmMeshData(mesh, { fingerprint });
+        batch.push(meshData);
       } finally {
         mesh.free();
-      }
-    }
-  } finally {
-    collection.free();
-  }
-
-  return batch;
-}
-
-/**
- * Convert a WASM InstancedMeshCollection into a plain array of
- * InstancedGeometry objects, freeing the collection wrapper.
- */
-export function convertInstancedCollectionToBatch(
-  collection: import('@ifc-lite/wasm').InstancedMeshCollection
-): import('@ifc-lite/wasm').InstancedGeometry[] {
-  const batch: import('@ifc-lite/wasm').InstancedGeometry[] = [];
-
-  try {
-    for (let i = 0; i < collection.length; i++) {
-      const geometry = collection.get(i);
-      if (geometry) {
-        batch.push(geometry);
       }
     }
   } finally {
@@ -105,7 +83,7 @@ export function convertInstancedCollectionToBatch(
  */
 export function withBuildingRotation(
   coordinateInfo: CoordinateInfo,
-  buildingRotation?: number
+  buildingRotation?: number,
 ): CoordinateInfo {
   return buildingRotation !== undefined
     ? { ...coordinateInfo, buildingRotation }

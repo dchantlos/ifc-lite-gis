@@ -1,4 +1,10 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
 import type { MeshData } from '@ifc-lite/geometry';
+import { appearanceSourceTriangle } from './appearance-uvs.js';
+import { reportableItemId } from './pick-resolve.js';
 
 export interface Ray {
   origin: { x: number; y: number; z: number };
@@ -18,6 +24,12 @@ export interface Intersection {
   meshIndex: number;
   triangleIndex: number;
   expressId: number;
+  /** Federation model slot of the exact rendered piece. */
+  modelIndex?: number;
+  /** Exact representation item, absent for an ambiguous merged piece. */
+  geometryItemId?: number;
+  /** Triangle ordinal in the canonical evaluated surface. */
+  sourceTriangleIndex?: number;
   barycentricCoord: { u: number; v: number; w: number };
 }
 
@@ -27,13 +39,17 @@ export class Raycaster {
   /**
    * Cast a ray through all meshes and return the closest intersection
    */
-  raycast(ray: Ray, meshes: MeshData[]): Intersection | null {
+  raycast(
+    ray: Ray,
+    meshes: MeshData[],
+    accept?: (intersection: Intersection, mesh: MeshData) => boolean,
+  ): Intersection | null {
     let closestIntersection: Intersection | null = null;
     let closestDistance = Infinity;
 
     for (let meshIndex = 0; meshIndex < meshes.length; meshIndex++) {
       const mesh = meshes[meshIndex];
-      const intersection = this.raycastMesh(ray, mesh, meshIndex);
+      const intersection = this.raycastMesh(ray, mesh, meshIndex, accept);
 
       if (intersection && intersection.distance < closestDistance) {
         closestDistance = intersection.distance;
@@ -47,7 +63,12 @@ export class Raycaster {
   /**
    * Cast ray through a single mesh
    */
-  private raycastMesh(ray: Ray, mesh: MeshData, meshIndex: number): Intersection | null {
+  private raycastMesh(
+    ray: Ray,
+    mesh: MeshData,
+    meshIndex: number,
+    accept?: (intersection: Intersection, mesh: MeshData) => boolean,
+  ): Intersection | null {
     const positions = mesh.positions;
     const indices = mesh.indices;
 
@@ -55,6 +76,19 @@ export class Raycaster {
     if (!indices || indices.length === 0 || !positions || positions.length === 0) {
       return null;
     }
+
+    // Positions are in the element's local frame (world = origin + position).
+    // Shift the ray ONCE into that local frame instead of offsetting every
+    // triangle vertex — a pure translation, so ray.direction, the distance t and
+    // the normal are all unaffected. The hit point comes back in the local frame
+    // and is lifted to world below. No-op when origin is absent/[0,0,0].
+    const o = mesh.origin;
+    const localRay: Ray = o
+      ? {
+          origin: { x: ray.origin.x - o[0], y: ray.origin.y - o[1], z: ray.origin.z - o[2] },
+          direction: ray.direction,
+        }
+      : ray;
 
     // Ensure triangle count is valid
     if (indices.length % 3 !== 0) {
@@ -106,23 +140,38 @@ export class Raycaster {
         continue;
       }
 
-      const intersection = this.intersectTriangle(ray, v0, v1, v2);
+      const intersection = this.intersectTriangle(localRay, v0, v1, v2);
 
       if (intersection && intersection.distance < closestDistance) {
-        closestDistance = intersection.distance;
-
         // Calculate normal from triangle
         const normal = this.calculateTriangleNormal(v0, v1, v2);
 
-        closestIntersection = {
-          point: intersection.point,
+        // intersection.point is in the local frame (computed from localRay);
+        // lift it back to world space for the caller.
+        const worldPoint: Vec3 = o
+          ? { x: intersection.point.x + o[0], y: intersection.point.y + o[1], z: intersection.point.z + o[2] }
+          : intersection.point;
+        const geometryItemId = reportableItemId(mesh, mesh.expressId);
+        // A canonical ordinal is only actionable together with the exact IFC
+        // representation item whose evaluated surface owns it.
+        const sourceTriangleIndex = geometryItemId === undefined ? undefined : appearanceSourceTriangle(mesh, i / 3);
+
+        const exact: Intersection = {
+          point: worldPoint,
           normal,
           distance: intersection.distance,
           meshIndex,
           triangleIndex: i / 3,
           expressId: mesh.expressId,
+          modelIndex: mesh.modelIndex ?? 0,
+          ...(geometryItemId === undefined ? {} : { geometryItemId }),
+          ...(sourceTriangleIndex === undefined ? {} : { sourceTriangleIndex }),
           barycentricCoord: intersection.barycentricCoord,
         };
+        if (!accept || accept(exact, mesh)) {
+          closestDistance = intersection.distance;
+          closestIntersection = exact;
+        }
       }
     }
 

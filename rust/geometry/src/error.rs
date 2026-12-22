@@ -10,6 +10,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Errors that can occur during geometry processing
 #[derive(Error, Debug)]
 pub enum Error {
+    #[error(transparent)]
+    ProgramStopped(#[from] crate::resource::ProgramStop),
+
     #[error("Triangulation failed: {0}")]
     TriangulationError(String),
 
@@ -30,6 +33,10 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) fn is_meshless(&self) -> bool {
+        matches!(self, Self::EmptyMesh(_))
+    }
+
     /// Create a geometry processing error
     pub fn geometry(msg: impl Into<String>) -> Self {
         Self::GeometryError(msg.into())

@@ -12,13 +12,16 @@
  * the GPU buffers leak for the rest of the session.
  *
  * The hook tracks the previous set of `(modelId → handleId)` pairs and,
- * on every store change, frees the handles for models that disappeared.
- * Pure cleanup — no state mutation.
+ * on every model change, frees handles for disappeared models while mirroring
+ * model visibility onto resident streamed assets.
  */
 
 import { useEffect, useRef, type MutableRefObject } from 'react';
 import type { Renderer } from '@ifc-lite/renderer';
 import { useViewerStore } from '@/store';
+import { unregisterPointCloudAlignment, hasRegisteredPointCloudAlignment } from '@/hooks/ingest/pointCloudAlignment';
+import { removePointCloudScanCache } from '@/hooks/ingest/pointCloudScanCache';
+import { stopCopcLodStream } from '@/hooks/ingest/copc/copcLodStream';
 
 export interface UsePointCloudLifecycleParams {
   rendererRef: MutableRefObject<Renderer | null>;
@@ -28,7 +31,8 @@ export interface UsePointCloudLifecycleParams {
 export function usePointCloudLifecycle(params: UsePointCloudLifecycleParams): void {
   const { rendererRef, isInitialized } = params;
   const models = useViewerStore((s) => s.models);
-  const decCount = useViewerStore((s) => s.incrementPointCloudAssetCount);
+  const setAssetCount = useViewerStore((s) => s.setPointCloudAssetCount);
+  const setClassCounts = useViewerStore((s) => s.setPointCloudClassCounts);
   const previousRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
@@ -40,6 +44,7 @@ export function usePointCloudLifecycle(params: UsePointCloudLifecycleParams): vo
     for (const [modelId, model] of models) {
       if (typeof model.pointCloudHandleId === 'number') {
         current.set(modelId, model.pointCloudHandleId);
+        renderer.setPointCloudVisibility({ id: model.pointCloudHandleId }, model.visible);
       }
     }
 
@@ -52,13 +57,32 @@ export function usePointCloudLifecycle(params: UsePointCloudLifecycleParams): vo
       const nextHandle = current.get(modelId);
       if (nextHandle !== handleId) {
         renderer.removePointCloudAsset({ id: handleId });
-        decCount(-1);
+        // A COPC asset also stops its view-dependent node stream (#6869).
+        stopCopcLodStream(handleId);
+        // Drop the asset's classification histogram so the classes
+        // checklist stops listing points that are no longer loaded.
+        setClassCounts(handleId, null);
+        // Drop its IfcMapConversion alignment registration (issue #1804)
+        // so a later toggle doesn't push a stale matrix to a freed handle,
+        // and re-derive the panel toggle's visibility from the registry —
+        // otherwise removing the last aligned scan leaves a toggle that
+        // silently does nothing for the next (e.g. PLY) scan.
+        unregisterPointCloudAlignment(handleId);
+        useViewerStore.getState().setPointCloudAlignmentAvailable(hasRegisteredPointCloudAlignment());
+        // Same cleanup for the 2D section scan-layer cache (issue #1805) —
+        // nothing else frees this, since streamed assets live outside the
+        // normal geometryResult/pointClouds lifecycle.
+        removePointCloudScanCache(handleId);
+        // The replacement renderer may already have rebuilt CPU-backed IFCx
+        // clouds before this stale streamed handle is observed. Recompute from
+        // the renderer after removal instead of decrementing the fresh count;
+        // a lost-device handle is a no-op there and must not subtract an IFCx
+        // asset that is visibly present.
+        setAssetCount(renderer.getPointCloudAssetCount());
       }
     }
 
     previousRef.current = current;
     renderer.requestRender();
-  }, [models, isInitialized, rendererRef, decCount]);
+  }, [models, isInitialized, rendererRef, setAssetCount, setClassCounts]);
 }
-
-export default usePointCloudLifecycle;

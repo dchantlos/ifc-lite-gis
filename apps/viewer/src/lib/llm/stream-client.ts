@@ -9,6 +9,12 @@
  * back as SSE. Extracts usage headers from the response for UI display.
  */
 
+import { outputTokenLimit, PROXY_OUTPUT_TOKEN_CEILING } from '../../../../../shared/ai/output-budget.js';
+import { readSseStream } from './sse-reader.js';
+export { drainSseBuffer, readSseStream } from './sse-reader.js';
+import { buildCacheableSystem, logCacheHit } from './prompt-cache.js';
+import { chatCompletionsUsage, type TokenUsage, type JsonResponseSchema, type OutputFormat } from '@ifc-lite/ai';
+import { parseUsageFromHeaders } from './usage-quota.js';
 /** A text content part in a multimodal message */
 export interface TextContentPart {
   type: 'text';
@@ -45,6 +51,10 @@ export interface UsageInfo {
 }
 
 export interface StreamOptions {
+  /** Shared budget owners disable the development proxy retry probe. */
+  allowProxyFallback?: boolean;
+  /** The shared core supplies the overall deadline through its abort signal. */
+  useParentDeadline?: boolean;
   /** Proxy URL (Edge Function) */
   proxyUrl: string;
   /** Model ID */
@@ -53,6 +63,10 @@ export interface StreamOptions {
   messages: StreamMessage[];
   /** System prompt */
   system?: string;
+  outputSchema?: JsonResponseSchema;
+  onOutputFormat?: (format: OutputFormat) => void;
+  /** Positive output token ceiling, including reasoning; does not guarantee visible text. */
+  maxOutputTokens?: number;
   /** AbortSignal for cancellation */
   signal?: AbortSignal;
   /** Called for each text chunk as it arrives */
@@ -65,158 +79,46 @@ export interface StreamOptions {
   onError: (error: Error) => void;
   /** Called with usage info from response headers */
   onUsageInfo?: (usage: UsageInfo) => void;
+  /** Called with provider-reported token counts when the stream carries them. */
+  onTokenUsage?: (usage: TokenUsage) => void;
 }
 
 const STREAM_REQUEST_TIMEOUT_MS = 45_000;
-
-function parseUsageFromHeaders(headers: Headers): UsageInfo | null {
-  const creditsUsed = parseInt(headers.get('X-Credits-Used') ?? '0', 10);
-  const creditsLimit = parseInt(headers.get('X-Credits-Limit') ?? '0', 10);
-  const usageUsed = parseInt(headers.get('X-Usage-Used') ?? '0', 10);
-  const usageLimit = parseInt(headers.get('X-Usage-Limit') ?? '0', 10);
-
-  if (creditsLimit > 0) {
-    const billable = headers.get('X-Credits-Billable');
-    return {
-      type: 'credits',
-      used: creditsUsed,
-      limit: creditsLimit,
-      pct: parseInt(headers.get('X-Credits-Pct') ?? '0', 10),
-      resetAt: parseInt(headers.get('X-Credits-Reset') ?? '0', 10),
-      billable: billable === null ? undefined : billable === 'true',
-    };
-  }
-
-  if (usageLimit > 0) {
-    return {
-      type: 'requests',
-      used: usageUsed,
-      limit: usageLimit,
-      pct: parseInt(headers.get('X-Usage-Pct') ?? '0', 10),
-      resetAt: parseInt(headers.get('X-Usage-Reset') ?? '0', 10),
-    };
-  }
-
-  return null;
-}
-
-export function drainSseBuffer(buffer: string, flush: boolean = false): { events: string[]; remainder: string } {
-  if (flush) {
-    const trimmed = buffer.trim();
-    return {
-      events: trimmed ? trimmed.split('\n\n').filter(Boolean) : [],
-      remainder: '',
-    };
-  }
-  const parts = buffer.split('\n\n');
-  return {
-    events: parts.slice(0, -1).filter(Boolean),
-    remainder: parts.at(-1) ?? '',
-  };
-}
-
-/**
- * Read an SSE stream, invoking onEvent for each `data:` payload.
- * Skips `[DONE]` sentinels and malformed lines. Returns true if the stream
- * completed normally; false on abort or error (errors are forwarded via
- * onError, aborts are silent).
- */
-export async function readSseStream(
-  body: ReadableStream<Uint8Array>,
-  signal: AbortSignal | undefined,
-  onEvent: (data: string) => void,
-  onError: (err: Error) => void,
-): Promise<boolean> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  const dispatchDrained = (events: string[]) => {
-    for (const evt of events) {
-      for (const line of evt.split('\n')) {
-        if (!line.startsWith('data: ')) continue;
-        const data = line.slice(6);
-        if (data === '[DONE]') continue;
-        try { onEvent(data); } catch { /* skip malformed */ }
-      }
-    }
-  };
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const drained = drainSseBuffer(buffer);
-      buffer = drained.remainder;
-      dispatchDrained(drained.events);
-    }
-    buffer += decoder.decode();
-    dispatchDrained(drainSseBuffer(buffer, true).events);
-    return true;
-  } catch (err) {
-    if (signal?.aborted) return false;
-    onError(err instanceof Error ? err : new Error(String(err)));
-    return false;
-  }
-}
-
-/**
- * Fetch current usage snapshot without sending a chat message.
- * Used for instant UI hydration and periodic refresh.
- */
-export async function fetchUsageSnapshot(proxyUrl: string): Promise<UsageInfo | null> {
-  const isDev = Boolean((import.meta as unknown as { env?: Record<string, unknown> }).env?.DEV);
-  const headers: Record<string, string> = {};
-
-  const snapshotUrl = `${proxyUrl}${proxyUrl.includes('?') ? '&' : '?'}usage=1`;
-  const appSnapshotUrl = '/api/chat?usage=1';
-  const canFallbackToAppProxy = isDev && snapshotUrl !== appSnapshotUrl;
-  const fetchSnapshot = (url: string) => fetch(url, { method: 'GET', headers });
-
-  let response: Response;
-  try {
-    response = await fetchSnapshot(snapshotUrl);
-  } catch {
-    if (!canFallbackToAppProxy) return null;
-    try {
-      response = await fetchSnapshot(appSnapshotUrl);
-    } catch {
-      return null;
-    }
-  }
-
-  if (!response.ok && response.status === 404 && canFallbackToAppProxy) {
-    try {
-      const retry = await fetchSnapshot(appSnapshotUrl);
-      if (retry.ok || retry.status !== 404) {
-        response = retry;
-      }
-    } catch {
-      // keep original response
-    }
-  }
-
-  if (!response.ok) return null;
-  return parseUsageFromHeaders(response.headers);
-}
 
 /**
  * Stream a chat completion from the LLM proxy.
  * Parses SSE format (data: {...}\n\n).
  */
 export async function streamChat(options: StreamOptions): Promise<void> {
-  const { proxyUrl, model, messages, system, signal, onChunk, onComplete, onError, onUsageInfo, onFinishReason } = options;
-  const isDev = Boolean((import.meta as unknown as { env?: Record<string, unknown> }).env?.DEV);
+  // The hosted proxy has no advertised upstream schema contract. Keep its
+  // native JSON parsing explicit instead of claiming provider enforcement.
+  options.onOutputFormat?.('text');
+  const { proxyUrl, model, messages, system, signal, onChunk, onComplete, onError, onUsageInfo, onFinishReason, onTokenUsage } = options;
+  const isDev = Boolean(import.meta.env.DEV);
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
 
-  const requestBody = JSON.stringify({ messages, model, system });
+  // Shape the system prompt with cache_control markers when it's
+  // long enough to be worth caching. The proxy passes the body
+  // through to Anthropic, which accepts both string and array forms.
+  // Authoring turns (which ship the ~5 KiB manifest/widget/capability
+  // contract) hit this path; one-shot turns fall under the threshold
+  // and pass through as plain string.
+  let maxOutputTokens: number;
+  try { maxOutputTokens = outputTokenLimit(options.maxOutputTokens, PROXY_OUTPUT_TOKEN_CEILING); }
+  catch (error) { onError(error instanceof Error ? error : new Error(String(error))); return; }
+  const requestBody = JSON.stringify({
+    messages,
+    model,
+    maxOutputTokens,
+    system: buildCacheableSystem(system),
+  });
   const fetchChat = async (url: string) => {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(new Error('Chat request timed out. Please try again.')), STREAM_REQUEST_TIMEOUT_MS);
+    const timeoutId = options.useParentDeadline ? undefined
+      : setTimeout(() => controller.abort(new Error('Chat request timed out. Please try again.')), STREAM_REQUEST_TIMEOUT_MS);
     const abortFromParent = () => controller.abort(signal?.reason);
     if (signal) {
       if (signal.aborted) {
@@ -243,7 +145,7 @@ export async function streamChat(options: StreamOptions): Promise<void> {
       signal?.removeEventListener('abort', abortFromParent);
     }
   };
-  const canFallbackToAppProxy = isDev && proxyUrl !== '/api/chat';
+  const canFallbackToAppProxy = options.allowProxyFallback !== false && isDev && proxyUrl !== '/api/chat';
 
   let response: Response;
   try {
@@ -274,7 +176,7 @@ export async function streamChat(options: StreamOptions): Promise<void> {
         response = retry;
       }
     } catch {
-      // ignore fallback failure, original response handling below will surface error
+      console.warn('[Chat] Development proxy fallback failed; retaining the original response');
     }
   }
 
@@ -308,18 +210,23 @@ export async function streamChat(options: StreamOptions): Promise<void> {
       if (response.status === 502 && errorBody.code === 'provider_model_not_found') {
         const providerMessage = errorBody.providerMessage?.trim();
         const modelLabel = errorBody.model ? ` ${errorBody.model}` : '';
-        if (providerMessage) {
-          errorDetail = `Provider routing unavailable for${modelLabel}. ${providerMessage}`;
-        } else {
-          errorDetail = `Provider routing unavailable for${modelLabel}. Try again shortly or switch model.`;
-        }
+        // The provider's own text is usually addressed to whoever configures the
+        // routing, not to the person sitting in front of the viewer: when a free
+        // tier ends it says to migrate to a paid slug (#2886), which nobody can
+        // do from here. Switching model is the one thing that always works in
+        // this app, so say it in both branches -- it used to appear only when
+        // the provider stayed silent, i.e. it was withheld from exactly the
+        // users who had been handed an instruction they could not act on.
+        errorDetail = providerMessage
+          ? `Provider routing unavailable for${modelLabel}. ${providerMessage} Switch model to continue.`
+          : `Provider routing unavailable for${modelLabel}. Try again shortly or switch model.`;
       }
 
       if (errorBody.code === 'provider_error' && errorBody.providerMessage) {
         errorDetail = `${errorBody.error ?? `Request failed (${response.status})`}\nProvider: ${errorBody.providerMessage}`;
       }
     } catch {
-      // ignore parse failure
+      console.warn('[Chat] Error response could not be decoded as JSON');
     }
     onError(new Error(errorDetail));
     return;
@@ -343,7 +250,10 @@ export async function streamChat(options: StreamOptions): Promise<void> {
 
   const ok = await readSseStream(response.body, signal, (data) => {
     const parsed = JSON.parse(data) as {
-      __ifcLiteUsage?: UsageInfo;
+      __ifcLiteUsage?: UsageInfo & {
+        cache_creation_input_tokens?: number;
+        cache_read_input_tokens?: number;
+      };
       choices?: Array<{
         delta?: { content?: string };
         finish_reason?: string | null;
@@ -353,8 +263,15 @@ export async function streamChat(options: StreamOptions): Promise<void> {
     // Final usage update emitted by proxy after stream-end reconciliation.
     if (parsed.__ifcLiteUsage && onUsageInfo) {
       onUsageInfo(parsed.__ifcLiteUsage);
+      // Surface cache hit/miss numbers under the same logger as the
+      // direct path; observability stays consistent across both flows.
+      logCacheHit(parsed.__ifcLiteUsage);
       return;
     }
+
+    // The proxy forwards upstream chunks verbatim, so a provider usage chunk arrives as-is.
+    const tokenUsage = chatCompletionsUsage(parsed);
+    if (tokenUsage) onTokenUsage?.(tokenUsage);
 
     const content = parsed.choices?.[0]?.delta?.content;
     if (content) {

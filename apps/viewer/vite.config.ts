@@ -1,34 +1,50 @@
-import { defineConfig } from 'vite';
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+import { registryProxy } from './registry-proxy.ts';
+import { viewerAliases } from './vite-aliases';
+import { a2uiNodeBuiltins } from './vite-a2ui-node-builtins';
+import { collectPackageVersions } from './vite-package-versions';
+import { bundleAnalysis } from './vite-bundle-analysis';
+import { viewerCodeSplitting } from './vite-chunks';
+import { defineConfig, loadEnv } from 'vite';
+import { retainedEngine } from './vite-plugins/retained-engine';
+import { pureViewerIcons } from './vite-plugins/pure-icons';
 import react from '@vitejs/plugin-react';
+import Icons from 'unplugin-icons/vite';
+import { FileSystemIconLoader } from 'unplugin-icons/loaders';
+import { optimize } from 'svgo';
 import wasm from 'vite-plugin-wasm';
-import topLevelAwait from 'vite-plugin-top-level-await';
-import { viteStaticCopy } from 'vite-plugin-static-copy';
-import { createRequire } from 'node:module';
+import { workerTopLevelAwait } from './vite-plugins/worker-top-level-await';
 import path from 'path';
 import fs from 'fs';
-
-const require = createRequire(import.meta.url);
+import { cesiumStaticAssets } from './vite-plugins/cesium-assets';
+import { brandMark } from './vite-plugins/brand-mark';
+import { wasmBootPrewarm } from './vite-plugins/wasm-boot-prewarm';
+import { oauthCallbackRoutes } from './vite-plugins/oauth-callback';
+import { viewerHostConfig } from './vite-plugins/viewer-host-config';
+// Same allowlist the production relay uses, so dev and prod cannot disagree
+// about which Dalux node a request reaches (#2792).
+import { daluxRelayRoute } from './vite-plugins/dalux-relay';
+import { bimcollabRelayRoute } from './vite-plugins/bimcollab-relay';
+import { bcfTokenRelayRoute } from './vite-plugins/bcf-token-relay';
+import { buildagilRelayRoute } from './vite-plugins/buildagil-relay';
+import { offlineServiceWorker } from './vite-plugins/offline-sw';
+import { deploymentAssetsDir } from '../../scripts/lib/deployment-assets-dir.mjs';
 
 // --- Build-time changelog parser ---
-
 interface ReleaseHighlight {
   type: 'feature' | 'fix' | 'perf';
   text: string;
 }
-
 interface PackageRelease {
   version: string;
   highlights: ReleaseHighlight[];
 }
-
 interface PackageChangelog {
   name: string;
   releases: PackageRelease[];
-}
-
-interface PackageVersion {
-  name: string;
-  version: string;
 }
 
 const SKIP_BOLD_LOWER = new Set([
@@ -36,12 +52,10 @@ const SKIP_BOLD_LOWER = new Set([
   'renderer fixes', 'parser fixes', 'viewer integration', 'fixes', 'features',
   'breaking', 'minor changes', 'patch changes', 'dependencies',
 ]);
-
 function isInternalName(text: string): boolean {
   // Skip PascalCase single-word class names like "PolygonalFaceSetProcessor"
   return /^[A-Z][a-zA-Z]+$/.test(text) && !text.includes(' ');
 }
-
 function categorizeHighlight(text: string): 'feature' | 'fix' | 'perf' {
   const lower = text.toLowerCase();
   if (lower.startsWith('fixed ') || lower.startsWith('fix ')) return 'fix';
@@ -74,15 +88,6 @@ function extractBulletDescription(line: string): string | null {
   return null;
 }
 
-function compareSemver(a: string, b: string): number {
-  const pa = a.split('.').map(Number);
-  const pb = b.split('.').map(Number);
-  for (let i = 0; i < 3; i++) {
-    if (pa[i] !== pb[i]) return pa[i] - pb[i];
-  }
-  return 0;
-}
-
 function parseChangelogs(): PackageChangelog[] {
   const packagesDir = path.resolve(__dirname, '../../packages');
   let dirs: string[];
@@ -108,7 +113,7 @@ function parseChangelogs(): PackageChangelog[] {
         fs.readFileSync(path.join(packagesDir, dir, 'package.json'), 'utf-8')
       );
       pkgName = pkgJson.name || dir;
-    } catch { /* use dir name as fallback */ }
+    } catch { /* swallow-ok: missing package.json falls back to directory name */ }
 
     const seenVersions = new Set<string>();
     const releases: PackageRelease[] = [];
@@ -179,30 +184,6 @@ function parseChangelogs(): PackageChangelog[] {
   });
 }
 
-// Collect all package versions
-function collectPackageVersions(): PackageVersion[] {
-  const packagesDir = path.resolve(__dirname, '../../packages');
-  let dirs: string[];
-  try {
-    dirs = fs.readdirSync(packagesDir);
-  } catch {
-    return [];
-  }
-
-  const versions: PackageVersion[] = [];
-  for (const dir of dirs) {
-    const pkgPath = path.join(packagesDir, dir, 'package.json');
-    if (!fs.existsSync(pkgPath)) continue;
-    try {
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
-      if (pkg.name && pkg.version) {
-        versions.push({ name: pkg.name, version: pkg.version });
-      }
-    } catch { /* skip unreadable packages */ }
-  }
-  return versions.sort((a, b) => a.name.localeCompare(b.name));
-}
-
 // Read version from viewer package.json (primary app version) with root fallback
 const viewerPkg = JSON.parse(
   fs.readFileSync(path.resolve(__dirname, './package.json'), 'utf-8')
@@ -211,70 +192,86 @@ const rootPkg = JSON.parse(
   fs.readFileSync(path.resolve(__dirname, '../../package.json'), 'utf-8')
 );
 const appVersion = viewerPkg.version || rootPkg.version;
+// Git commit the bundle was built from, for attributing field perf/regressions
+// to a specific deploy. Vercel sets VERCEL_GIT_COMMIT_SHA, GitHub Actions sets
+// GITHUB_SHA; falls back to 'dev' for local builds.
+const buildSha = (process.env.VERCEL_GIT_COMMIT_SHA || process.env.GITHUB_SHA || 'dev').slice(0, 12);
 
-export default defineConfig({
-  // GitHub Pages serves the site under a subpath (e.g.
-  // `https://<user>.github.io/<repo>/`). Set `VITE_BASE` in CI to
-  // `/<repo>/` so all asset URLs resolve correctly. Defaults to `/`
-  // for local dev and other deployment targets (Vercel, Netlify).
-  base: process.env.VITE_BASE || '/',
+export default defineConfig(({ mode }) => {
+  const base = process.env.VITE_BASE || '/';
+  const assetsDir = deploymentAssetsDir(process.env.VERCEL_DEPLOYMENT_ID, process.env.VERCEL_SKEW_PROTECTION_ENABLED);
+  const env = { ...loadEnv(mode, __dirname, ['VITE_RETAINED_GEOMETRY', 'IFCLITE_RETAINED_ENGINE', 'VERCEL', 'IFC_REGISTRY_TARGET']), ...process.env };
+  // #7955: `on` (retained preview: the retained module is eager), `lazy`
+  // (production opt-in: only a choice and dynamic imports are eager) or off.
+  const retainedMode = env.VITE_RETAINED_GEOMETRY === 'on' || env.VITE_RETAINED_GEOMETRY === 'lazy' ? env.VITE_RETAINED_GEOMETRY : 'off';
+  const retained = {
+    enabled: retainedMode !== 'off',
+    mode: retainedMode === 'lazy' ? 'lazy' : 'on',
+    directory: env.IFCLITE_RETAINED_ENGINE,
+    vercel: env.VERCEL,
+  } as const;
+  const codeSplitting = viewerCodeSplitting();
+  return {
+  base,
   plugins: [
+    codeSplitting.plugin,
+    ...(process.env.VITE_BUNDLE_ANALYSIS === '1' ? [bundleAnalysis()] : []),
+    a2uiNodeBuiltins(),
+    retainedEngine(retained),
     react(),
+    Icons({
+      compiler: 'jsx',
+      jsx: 'react',
+      customCollections: {
+        viewer: FileSystemIconLoader(path.resolve(__dirname, 'src/icons'), (svg) => {
+          const themedSvg = svg
+            .replaceAll(/#000000\b/gi, 'currentColor')
+            .replaceAll(/#0063b1\b|rgba\(\s*0\s*,\s*99\s*,\s*177\s*,\s*1\s*\)/gi, 'var(--viewer-icon-accent)');
+
+          return optimize(themedSvg, {
+            multipass: true,
+            plugins: [
+              'preset-default',
+              'removeDimensions',
+            ],
+          }).data;
+        }),
+      },
+    }),
+    pureViewerIcons(),
     wasm(),
-    topLevelAwait(),
-    // Copy Cesium static assets (Workers, ThirdParty, Assets) to public path
-    // so CesiumJS can load them at runtime via CESIUM_BASE_URL.
-    // Use require.resolve to handle pnpm's .pnpm store structure.
-    (() => {
-      const cesiumPkg = path.dirname(require.resolve('cesium/package.json'));
-      const cesiumBuild = path.join(cesiumPkg, 'Build', 'Cesium');
-      return viteStaticCopy({
-        targets: [
-          { src: path.join(cesiumBuild, 'Workers'), dest: 'cesium' },
-          { src: path.join(cesiumBuild, 'ThirdParty'), dest: 'cesium' },
-          { src: path.join(cesiumBuild, 'Assets'), dest: 'cesium' },
-          { src: path.join(cesiumBuild, 'Widgets'), dest: 'cesium' },
-        ],
-      });
-    })(),
+    // No vite-plugin-top-level-await here: the target is `esnext`, so top-level
+    // await is emitted natively. The plugin wrapped every chunk with a dynamic
+    // import() in one async function, which the browser parses on the main
+    // thread when it runs, inside the app-start task. The worker build below
+    // keeps it for the other workers; scripts/check-tla-chunk-await.mjs fails if a chunk evaluated
+    // at app start is wrapped again.
+    cesiumStaticAssets(), brandMark(), // favicon, touch and manifest icons straight from @ifc-lite/brand
+    wasmBootPrewarm(), oauthCallbackRoutes(),
+    // features.json beside index.html, and the hosted entry when a config URL is set.
+    viewerHostConfig(),
+    // Dalux's API sends no CORS headers, so it must go through a same-origin
+    // relay. Dev runs the SAME handler production does (#2792), rather than a
+    // second proxy config that can drift from it.
+    daluxRelayRoute(),
+    bimcollabRelayRoute(),
+    buildagilRelayRoute(),
+    bcfTokenRelayRoute(),
+    offlineServiceWorker(retained.enabled),
   ],
   define: {
+    ...(env.IFC_REGISTRY_TARGET ? {
+      'import.meta.env.VITE_REGISTRY_ADDRESS': JSON.stringify(env.IFC_REGISTRY_TARGET),
+    } : {}),
     __APP_VERSION__: JSON.stringify(appVersion),
+    __BUILD_SHA__: JSON.stringify(buildSha),
     __BUILD_DATE__: JSON.stringify(new Date().toISOString()),
     __RELEASE_HISTORY__: JSON.stringify(parseChangelogs()),
-    __PACKAGE_VERSIONS__: JSON.stringify(collectPackageVersions()),
-    CESIUM_BASE_URL: JSON.stringify((process.env.VITE_BASE || '/').replace(/\/$/, '') + '/cesium'),
+    __PACKAGE_VERSIONS__: JSON.stringify(collectPackageVersions(path.resolve(__dirname, '../../packages'))),
+    CESIUM_BASE_URL: JSON.stringify(`${base.replace(/\/$/, '')}/cesium`),
   },
   resolve: {
-    alias: {
-      '@': path.resolve(__dirname, './src'),
-      '@ifc-lite/parser': path.resolve(__dirname, '../../packages/parser/src'),
-      '@ifc-lite/geometry': path.resolve(__dirname, '../../packages/geometry/src'),
-      '@ifc-lite/renderer': path.resolve(__dirname, '../../packages/renderer/src'),
-      '@ifc-lite/query': path.resolve(__dirname, '../../packages/query/src'),
-      '@ifc-lite/server-client': path.resolve(__dirname, '../../packages/server-client/src'),
-      '@ifc-lite/spatial': path.resolve(__dirname, '../../packages/spatial/src'),
-      '@ifc-lite/data': path.resolve(__dirname, '../../packages/data/src'),
-      '@ifc-lite/export': path.resolve(__dirname, '../../packages/export/src'),
-      '@ifc-lite/cache': path.resolve(__dirname, '../../packages/cache/src'),
-      '@ifc-lite/ifcx': path.resolve(__dirname, '../../packages/ifcx/src'),
-      '@ifc-lite/pointcloud': path.resolve(__dirname, '../../packages/pointcloud/src'),
-      '@ifc-lite/wasm': path.resolve(__dirname, '../../packages/wasm/pkg/ifc-lite.js'),
-      '@ifc-lite/sdk': path.resolve(__dirname, '../../packages/sdk/src'),
-      '@ifc-lite/create': path.resolve(__dirname, '../../packages/create/src'),
-      '@ifc-lite/sandbox/schema': path.resolve(__dirname, '../../packages/sandbox/src/bridge-schema.ts'),
-      '@ifc-lite/sandbox': path.resolve(__dirname, '../../packages/sandbox/src'),
-      '@ifc-lite/lens': path.resolve(__dirname, '../../packages/lens/src'),
-      '@ifc-lite/mutations': path.resolve(__dirname, '../../packages/mutations/src'),
-      '@ifc-lite/bcf': path.resolve(__dirname, '../../packages/bcf/src'),
-      '@ifc-lite/drawing-2d': path.resolve(__dirname, '../../packages/drawing-2d/src'),
-      '@ifc-lite/encoding': path.resolve(__dirname, '../../packages/encoding/src'),
-      '@ifc-lite/ids': path.resolve(__dirname, '../../packages/ids/src'),
-      '@ifc-lite/lists': path.resolve(__dirname, '../../packages/lists/src'),
-      '@tauri-apps/api/core': path.resolve(__dirname, './src/services/tauri-core-stub.ts'),
-      '@tauri-apps/plugin-dialog': path.resolve(__dirname, './src/services/tauri-dialog-stub.ts'),
-      '@tauri-apps/plugin-fs': path.resolve(__dirname, './src/services/tauri-fs-stub.ts'),
-    },
+    alias: { ...viewerAliases, '@ifc-lite/viewer-retained': path.resolve(__dirname, `src/lib/retained/${{ on: 'index.ts', lazy: 'lazy.tsx', off: 'off.ts' }[retainedMode]}`) },
   },
   server: {
     port: 3000,
@@ -288,6 +285,8 @@ export default defineConfig({
       allow: ['../..'],
     },
     proxy: {
+      ...(env.IFC_REGISTRY_TARGET ? registryProxy(env.IFC_REGISTRY_TARGET) : {}),
+      '/api/autodesk': { target: 'http://127.0.0.1:3002', changeOrigin: false },
       '/api/chat': {
         // Single API source of truth lives at repo-root `api/chat.ts`.
         // For local dev, run `pnpm dev:api` from repo root.
@@ -303,49 +302,69 @@ export default defineConfig({
   },
   build: {
     target: 'esnext',
-    chunkSizeWarningLimit: 6000,
+    assetsDir, // #4886
+    manifest: true, // Browser tests use the emitted paths for lazy entries.
+    chunkSizeWarningLimit: 7000, // The boot chunk holds all startup code, ~6.4 MB (#13220).
+    // PostHog uses these maps to symbolicate production errors. Generating
+    // them costs build time and memory, which is tight during Vercel's WASM link.
+    // scripts/vercel-build.sh enables them only with a PostHog CLI key, uploads
+    // them and removes them from the dist. Turbo tracks VITE_SOURCEMAP so a
+    // cached build without maps cannot satisfy a build that requests them.
+    sourcemap: process.env.VITE_SOURCEMAP === '1',
     rollupOptions: {
+      // @ifc-lite/geometry's NativeBridge does a dynamic `import('@tauri-apps/api/event')`
+      // (under isTauri(), never reached on web). Rollup still resolves it
+      // statically, so externalize it to prevent a build failure. ifc-lite no
+      // longer ships a desktop app; downstream desktop builders supply
+      // @tauri-apps in their own host layer.
+      external: ['@tauri-apps/api/event'],
+      input: {
+        main: path.resolve(__dirname, 'index.html'),
+        // E2E-only, not linked from the app UI: reads the laz-perf wasm
+        // asset pipeline through the real build so
+        // tests/e2e/laz-wasm.e2e.spec.ts can assert it end to end (#2097).
+        lazProbe: path.resolve(__dirname, 'laz-probe.html'),
+      },
       output: {
-        manualChunks(id) {
-          if (id.includes('/packages/sandbox/')) return 'sandbox';
-          if (id.includes('/packages/export/')) return 'exporters';
-          if (id.includes('/packages/server-client/')) return 'server-client';
-          if (id.includes('/packages/bcf/')) return 'bcf';
-          if (id.includes('/packages/ids/')) return 'ids';
-          if (id.includes('/packages/lens/')) return 'lens';
-          if (id.includes('/packages/drawing-2d/')) return 'drawing-2d';
-          if (id.includes('/node_modules/jszip/')) return 'zip';
-          if (id.includes('/node_modules/apache-arrow/')) return 'arrow';
-          if (id.includes('/node_modules/parquet-wasm/')) return 'parquet';
-          if (id.includes('/node_modules/cesium/')) return 'cesium';
-          // three.js + addons — only the /mcp landing imports them, keep
-          // the main viewer / pages off the hook.
-          if (
-            id.includes('/node_modules/three/') ||
-            id.includes('/node_modules/.pnpm/three@')
-          ) return 'three';
-          return undefined;
-        },
+        // Chunk paths recur throughout the entry's dynamic-import preload table.
+        chunkFileNames: `${assetsDir}/[hash].js`,
+        // Package-wide groups pull optional payloads into the boot graph.
+        codeSplitting: { groups: codeSplitting.groups },
       },
     },
   },
   optimizeDeps: {
     exclude: [
+      '@arcgis/core',
       '@duckdb/duckdb-wasm',
-      '@ifc-lite/wasm',
+      '@ifc-lite/wasm', '@meimu/mutracer', // MuTracer: TinyBVH wasm, BVH worker, OIDN weights (#12386)
       'parquet-wasm',
       'quickjs-emscripten',
       '@jitl/quickjs-wasmfile-release-asyncify',
       'esbuild-wasm',
-      // @arcgis/core ships a huge graph of internal modules that Vite's
-      // dep-optimizer can't statically analyze; it ends up rebundling
-      // mid-session and invalidating chunk hashes that the browser is
-      // already holding. Exclude so its modules are served as-is.
-      '@arcgis/core',
+      // Pre-bundling missed it at startup and found it on the first model load,
+      // then reloaded the page mid-session (dev only; validation-colors e2e).
+      // Excluded, not included: the browser entry is one ESM file whose wasm the
+      // worker locates by URL, as with the emscripten builds above.
+      'rhino3dm',
+      'ifcx-param', // the same: one ESM file, only a worker imports it, wasm by URL
+      // maplibre-gl v6 resolves its worker as a SIBLING FILE of its own module:
+      //
+      //   new URL(`./maplibre-gl-worker.mjs`, import.meta.url)
+      //
+      // Pre-bundling rewrites that module into node_modules/.vite/deps/, where
+      // no such sibling exists, so the worker 404s. Nothing throws: the style,
+      // the sprite and the TileJSON are all fetched on the main thread, the
+      // canvas and the marker paint, and only the vector tiles (parsed in the
+      // worker) never arrive. The minimap renders as an empty background with
+      // an attribution line, which reads as "no data here" rather than a bug.
+      // v5 inlined its worker as a blob, so this could not happen before.
+      'maplibre-gl',
     ],
   },
   worker: {
     format: 'es',
-    plugins: () => [wasm(), topLevelAwait()],
+    plugins: () => [retainedEngine(retained), wasm(), workerTopLevelAwait()],
   },
+  };
 });

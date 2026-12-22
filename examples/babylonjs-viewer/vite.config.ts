@@ -5,12 +5,23 @@
 import { defineConfig } from 'vite';
 
 export default defineConfig({
+  // The @ifc-lite geometry worker pool ships ES-module workers; emit them as
+  // ESM so a production build never trips over Rollup's IIFE worker default.
+  worker: {
+    format: 'es',
+  },
   optimizeDeps: {
-    exclude: ['@ifc-lite/wasm', '@ifc-lite/geometry', '@ifc-lite/parser', '@ifc-lite/data'],
+    // Only the wasm package stays out of pre-bundling (its .wasm is loaded via
+    // import.meta.url). Excluding parser/geometry/data as well would also skip
+    // their CommonJS deps (the parser's jszip), which then fail to import in
+    // dev with "does not provide an export named 'default'".
+    exclude: ['@ifc-lite/wasm'],
   },
   server: {
     headers: {
-      // Required for SharedArrayBuffer (WASM threading)
+      // Cross-origin isolation enables SharedArrayBuffer, which the geometry
+      // worker pool uses to share the IFC file bytes across workers (each
+      // worker runs its own single-threaded WASM instance — not in-WASM threads).
       'Cross-Origin-Opener-Policy': 'same-origin',
       'Cross-Origin-Embedder-Policy': 'require-corp',
     },

@@ -1,30 +1,104 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-
 /**
  * @ifc-lite/parser - Main parser interface
  * Supports both IFC4 (STEP) and IFC5 (IFCX/JSON) formats
  */
 
+export { parseModel, IfcInputError, validateStepInput, assertParsedEntities } from './parse-model.js';
+export type { ParseModelOptions, ParsedModel, IfcInputErrorCode } from './parse-model.js';
+export type { EntityScanReport, ScanDiagnostic, ScanCompleteness } from './scan-report.js';
+import { unwrapIfcZip } from './ifczip.js';
+// `unwrapIfcZip` unwraps an ArrayBuffer (no-op for non-zip); `unwrapIfcZipView`
+// is the same for Node Buffer/Uint8Array callers (CLI/MCP loaders). The
+// magic-byte predicate `isZipBuffer` stays internal to `./ifczip.js` — no
+// external consumer needs to know WHETHER a buffer was a zip, only to get the
+// unwrapped bytes back.
+export { unwrapIfcZip, unwrapIfcZipView, unwrapIfcZipWithResources } from './ifczip.js';
+export type { IfcZipContents } from './ifczip.js';
 export { StepTokenizer } from './tokenizer.js';
 export { EntityIndexBuilder } from './entity-index.js';
 export { EntityExtractor } from './entity-extractor.js';
+export { spatialContainerPath, authoredKeyValue, parseAuthoredKeySpec, type AuthoredKeySpec } from './identity-hints.js';
+export { STEP_TRIVIA } from './step-trivia.js';
+// The source accessor (#2183). Exported because the byte-range readers in
+// @ifc-lite/export, @ifc-lite/cli and the viewer now accept either shape, and
+// `IfcDataStore.source` is on its way to this type — so it is public surface
+// either way. The producers are exported too now that `IfcDataStore.source` IS
+// this type: anything constructing a store needs to say "wrap these bytes"
+// (`contiguousSourceBytes`) or "this model has none" (`EMPTY_SOURCE_BYTES`),
+// and the server-parsed, synthetic, GLB and point-cloud paths all do.
+export {
+  asSourceBytes,
+  contiguousSourceBytes,
+  isSourceBytes,
+  sourceBytesFromTransferable,
+  compressSourceInPlace,
+  sourceBlockStats,
+  EMPTY_SOURCE_BYTES,
+} from './source-bytes.js';
+export {
+  compressSource,
+  shouldCompressSource,
+  COMPRESSION_MIN_BYTES,
+  type CompressedSource,
+} from './source-compress.js';
+export {
+  DEFAULT_BLOCK_SIZE,
+  DEFAULT_CACHE_BYTES,
+  type BlockedPayload,
+  type BlockStoreCounters,
+} from './block-store.js';
+export type { IfcSourceBytes, IfcSourceTransfer } from './source-bytes.js';
 export { CompactEntityIndex, CompactEntityIndexBuilder, buildCompactEntityIndex } from './compact-entity-index.js';
-export { OpfsSourceBuffer } from './opfs-source-buffer.js';
+export { LazyByTypeMap, type LazyByTypeColumns } from './lazy-by-type-map.js';
+export { forEachTypeId, sampleTypeIds } from './lazy-by-type-scan.js';
+export { scanIfcEntities } from './entity-scanner.js';
+export type { EntityScanPath, EntityScanResult, PreScannedEntityIndex, WasmScanApi } from './entity-scanner.js';
+export { REL_TYPE_MAP, SECONDARY_REL_TYPE_MAP, isIfcTypeLikeEntity } from './columnar-parser-indexes.js';
+export { IFC_SUBTYPES, expandTypes, QUERY_REL_TYPE_MAP } from './query-backend-maps.js';
 export { PropertyExtractor } from './property-extractor.js';
 export { QuantityExtractor } from './quantity-extractor.js';
 export { RelationshipExtractor } from './relationship-extractor.js';
-export { StyleExtractor } from './style-extractor.js';
+export { propertyDefinitionRefsOfValue } from './property-definition-refs.js';
+export { propertyDefinitionsInModel } from './property-definition-members.js';
 export { SpatialHierarchyBuilder } from './spatial-hierarchy-builder.js';
-export { extractLengthUnitScale } from './unit-extractor.js';
-export { ColumnarParser, type IfcDataStore, type EntityByIdIndex, extractPropertiesOnDemand, extractQuantitiesOnDemand, extractEntityAttributesOnDemand, extractAllEntityAttributes, extractClassificationsOnDemand, extractMaterialsOnDemand, extractTypePropertiesOnDemand, extractTypeEntityOwnProperties, extractDocumentsOnDemand, extractRelationshipsOnDemand, extractGeoreferencingOnDemand, type ClassificationInfo, type MaterialInfo, type MaterialLayerInfo, type MaterialProfileInfo, type MaterialConstituentInfo, type TypePropertyInfo, type DocumentInfo, type EntityRelationships } from './columnar-parser.js';
+export {
+  CONVERSION_BASED_UNIT_FACTORS,
+  SI_PREFIX_MULTIPLIERS, extractLengthUnitScale, declareLengthUnitScale,
+  resolveEntityLengthUnitScale,
+  resolveOwningIfcProjectId,
+  type LengthUnitSource,
+} from './unit-extractor.js';
+export {
+  extractProjectUnits,
+  measureUnit,
+  ProjectUnits,
+  type ResolvedUnit,
+  type MeasureUnit,
+} from './project-units.js';
+export { quantitySiScale } from './quantity-collect.js';
+export { scaleMeasureValue, scaledPropertyValue, roundToScale } from './measure-unit-scale.js';
+export { ColumnarParser, type IfcDataStore, type EntityByIdIndex, extractPropertiesOnDemand, extractPredefinedPropertySetNames, extractQuantitiesOnDemand, extractEntityAttributesOnDemand, extractAllEntityAttributes, getRawNamedAttributes, extractRootAttributesFromEntity, extractClassificationsOnDemand, extractClassificationSystemsOnDemand, extractMaterialsOnDemand, extractAllMaterialsOnDemand, extractMaterialPropertiesOnDemand, extractMaterialPropertiesForMaterialId, resolveMaterialDefId, resolveAllMaterialDefIds, collectMaterialLeaves, buildMaterialUsageIndex, getMaterialDisplay, extractTypePropertiesOnDemand, extractTypeEntityOwnProperties, extractTypeQuantitiesOnDemand, extractTypeEntityOwnQuantities, extractPsetMemberRows, mergeInheritedPropertySets, mergeInheritedQuantitySets, extractDocumentsOnDemand, extractRelationshipsOnDemand, extractExactRelatedIds, extractGroupMembersOnDemand, extractGroupAssignmentFactorOnDemand, extractGeoreferencingOnDemand, type ClassificationInfo, type ClassificationSystemNames, type MaterialInfo, type MaterialLayerInfo, type MaterialProfileInfo, type MaterialConstituentInfo, type MaterialPsetGroup, type MaterialLeaf, type MaterialUsage, type TypePropertyInfo, type TypeQuantityInfo, type DocumentInfo, type EntityRelationships, type GroupMember } from './columnar-parser.js';
+export { OccurrenceQuantityReadError } from './occurrence-quantity-read-error.js';
+export { extractMaterialVolumes, type MaterialVolumeShare, type MaterialVolumeAssociation, type ElementMaterialVolumes } from './material-volumes.js';
+export type { MaterialPropertiesView } from './on-demand-extractors.js';
+export type { EntityTable, IfcSourceHeader, IfcStoreBase, SpatialHierarchy } from '@ifc-lite/data';
+export { parseSourceHeader } from './source-header.js';
+export { detectSchemaVersion, schemaFromIdentifier } from './schema-family.js';
+export type { ExtractedProperty } from './property-value-parser.js';
+export { ComplexPropertyBudget, COMPLEX_PROPERTY_BUDGET_MARKER } from './property-complex-value.js';
+export { complexPropertyCuts } from './complex-property-store.js';
+export { attachDataStoreAccessors, type IfcStoreData } from './data-store-accessors.js';
+export { buildDropCensus, type DropCensus, type DropCensusInput, type ClassCensusEntry, type DropCategory } from './drop-census.js';
+export { createSyntheticDataStore, type SyntheticDataStoreOptions, type SyntheticEntity } from './synthetic-data-store.js';
 // WorkerParser is browser-only due to Vite worker imports
 // Import from '@ifc-lite/parser/browser' instead
 
 // IFC5 (IFCX) support - re-export from @ifc-lite/ifcx
 export {
-  parseIfcx,
+  parseIfcx, IFCX_LENGTH_UNIT_SCALE,
   parseFederatedIfcx,
   addIfcxOverlay,
   detectFormat,
@@ -40,32 +114,59 @@ export {
   type IfcxFile,
   type IfcxNode,
   type ComposedNode,
-  type ComposedNodeWithSources,
+  type ComposedNodeWithSources, findDivergentAttributes, type AttributeOpinion, type AttributeOpinions, type DivergentAttribute,
   type IfcxLayer,
   type LayerStack,
   type PathIndex,
   type MeshData as IfcxMeshData,
   type PointCloudExtraction,
 } from '@ifc-lite/ifcx';
-
 // New extractors with 100% schema coverage
 export { extractMaterials, getMaterialForElement, getMaterialNameForElement, type MaterialsData, type Material, type MaterialLayer, type MaterialLayerSet } from './material-extractor.js';
-export { extractGeoreferencing, transformToWorld, transformToLocal, getCoordinateSystemDescription, computeAngleToGridNorth, type GeoreferenceInfo, type MapConversion, type ProjectedCRS } from './georef-extractor.js';
+export { materialAssignmentsAvailable } from './material-overlay.js';
+export { extractGeoreferenceCandidates, type GeoreferenceCandidates } from './georef-candidates.js';
+export { isUnrepresentableNumericValue } from './attribute-helpers.js';
+export { GEOREF_PSET_NAMES, georefPsetKey, georefPsetsInUse, isCountedValue, readEPSetMapConversion, type GeorefPsetKey } from './georef-epset.js';
+export { inferMapUnitScaleFromLabel } from './map-unit-label.js'; // the readers' MapUnit label table, for the exporter that writes one
+export { extractGeoreferenceCandidatesOnDemand } from './on-demand-georeferencing.js';
+export { extractGeoreferencing, computeTransformMatrix, transformToWorld, transformToLocal, getCoordinateSystemDescription, computeAngleToGridNorth, type GeoreferenceInfo, type MapConversion, type ProjectedCRS } from './georef-extractor.js';
 export { extractClassifications, getClassificationsForElement, getClassificationCodeForElement, getClassificationPath, groupElementsByClassification, type ClassificationsData, type Classification, type ClassificationReference } from './classification-extractor.js';
 
-// 4D / scheduling extractor — IfcTask, IfcTaskTime, IfcRelSequence, IfcRelAssignsToProcess,
-// IfcRelAssignsToControl, IfcRelNests, IfcWorkSchedule, IfcWorkPlan, IfcLagTime.
+// 4D scheduling extractor: tasks, sequences, schedules, calendars and recurrence data.
 export {
   extractScheduleOnDemand,
-  parseIso8601Duration,
+  parseIso8601Duration, taskProductExpressIds, taskProductGlobalIds,
   type ScheduleExtraction,
   type ScheduleTaskInfo,
   type ScheduleTaskTimeInfo,
   type ScheduleSequenceInfo,
   type WorkScheduleInfo,
+  type WorkCalendarInfo, type WorkTimeInfo, type RecurrencePatternInfo, type TimePeriodInfo,
   type SequenceTypeEnum,
   type TaskDurationType,
 } from './schedule-extractor.js';
+
+// Structural analysis extractor: IfcStructuralAnalysisModel, the member,
+// connection and activity branches, load and result groups,
+// IfcBoundaryCondition, the structural connects-relationships and the
+// physical-to-analytical links, their counterpart lookup and consistency checks.
+export {
+  extractStructuralOnDemand,
+  type StructuralExtraction,
+  type StructuralAnalysisModelInfo,
+  type StructuralMemberInfo,
+  type StructuralConnectionInfo,
+  type StructuralActivityInfo,
+  type StructuralLoadGroupInfo,
+  type StructuralResultGroupInfo,
+  type StructuralLoadInfo, type StructuralLoadConfigurationInfo, type StructuralLoadConfigurationEntry,
+  type StructuralLoadDropReason,
+  type StructuralExtractionView,
+  type BoundaryConditionInfo,
+} from './structural-extractor.js';
+export { structuralCounterparts, type StructuralCounterparts } from './structural-counterparts.js';
+export { DEFAULT_AXIS_DRIFT_TOLERANCE, type StructuralConsistencyIssue, type StructuralConsistencyOptions, type StructuralConsistencyReport, type StructuralConsistencyRule, type StructuralLine, type StructuralSkippedMember, type StructuralSkipReason } from './structural-consistency.js';
+export { DERIVATION_AXIS_PROPERTIES, DERIVATION_ELEMENT_PROPERTY, STRUCTURAL_DERIVATION_PSET, structuralConsistencyIssues, structuralConsistencyReport, type StructuralConsistencyIssuesOptions } from './structural-consistency-facts.js';
 
 // IFC4 STEP serializer for schedule entities — produces ready-to-splice
 // `#N=IFC...(...)` lines from a `ScheduleExtraction`.
@@ -75,16 +176,23 @@ export {
   type SerializeScheduleResult,
 } from './schedule-serializer.js';
 
+// Cost (5D) extractor — IfcCostItem, IfcCostValue, IfcCostSchedule, IfcRelNests,
+// IfcRelAssignsToControl. Read model + extraction only (#4322).
+export * from './cost.js';
+
+// Signed ISO 8601 duration codec — shared by the schedule extractor (decode)
+// and serializer (encode), and by any other schedule consumer that needs to
+// go from seconds to an `IfcDuration` string or back. See the module doc
+// comment for the signed-duration interop tradeoff.
+export { secondsToIso8601Duration } from './iso8601-duration.js';
+
 // Deterministic 22-char GlobalId generator — shared by every call site
 // that mints a synthetic IFC-style id (serializer fallback, schedule
 // generator, user-authored tasks). Never re-implement this; always
 // import from here.
 export { deterministicGlobalId } from './deterministic-global-id.js';
 
-// Generated IFC4 schema (100% coverage - 776 entities, 397 types, 207 enums)
-export { SCHEMA_REGISTRY, getEntityMetadata, getAllAttributesForEntity, getInheritanceChainForEntity, isKnownEntity } from './generated/schema-registry.js';
-export type * from './generated/entities.js';
-export * from './generated/enums.js';
+export * from './schema-exports.js';
 
 // STEP serialization support for IFC export
 export {
@@ -104,375 +212,30 @@ export {
 } from './generated/serializers.js';
 
 export * from './types.js';
-export * from './style-extractor.js';
-export { getAttributeNames, getAttributeNameAt, isKnownType, normalizeIfcTypeName } from './ifc-schema.js';
-
-import type { ParseResult, EntityRef } from './types.js';
-import { decodeIfcString } from '@ifc-lite/encoding';
-import { StepTokenizer } from './tokenizer.js';
-import { EntityIndexBuilder } from './entity-index.js';
-import { EntityExtractor } from './entity-extractor.js';
-import { PropertyExtractor } from './property-extractor.js';
-import { RelationshipExtractor } from './relationship-extractor.js';
-import { ColumnarParser, type IfcDataStore } from './columnar-parser.js';
-import { scanEntitiesInWorker } from './scan-worker-inline.js';
-
-export interface ParseOptions {
-  onProgress?: (progress: { phase: string; percent: number }) => void;
-  onDiagnostic?: (message: string) => void;
-  wasmApi?: any; // Optional IfcAPI instance for WASM-accelerated entity scanning
-  /** Yield budget for large incremental parses. Higher values finish faster with longer main-thread slices. */
-  yieldIntervalMs?: number;
-  /** Keep property-set containers in the primary index but defer indexing individual property/quantity atoms. */
-  deferPropertyAtomIndex?: boolean;
-  /** Skip worker-based entity scanning and stay in-process. Useful for huge buffers already loaded on the main thread. */
-  disableWorkerScan?: boolean;
-  /** Called when spatial hierarchy is ready, BEFORE property/association parsing completes.
-   *  Use this to show the hierarchy panel early while the full parse finishes. */
-  onSpatialReady?: (partialStore: import('./columnar-parser.js').IfcDataStore) => void;
-}
-
-/**
- * Main parser class
- */
-export class IfcParser {
-  /**
-   * Parse IFC file into structured data
-   */
-  async parse(buffer: ArrayBuffer, options: ParseOptions = {}): Promise<ParseResult> {
-    const uint8Buffer = new Uint8Array(buffer);
-
-    // Phase 1: Scan for entities
-    options.onProgress?.({ phase: 'scan', percent: 0 });
-    const tokenizer = new StepTokenizer(uint8Buffer);
-    const indexBuilder = new EntityIndexBuilder();
-
-    let scanned = 0;
-    const entityRefs: EntityRef[] = [];
-
-    for (const ref of tokenizer.scanEntities()) {
-      indexBuilder.addEntity({
-        expressId: ref.expressId,
-        type: ref.type,
-        byteOffset: ref.offset,
-        byteLength: ref.length,
-        lineNumber: ref.line,
-      });
-      entityRefs.push({
-        expressId: ref.expressId,
-        type: ref.type,
-        byteOffset: ref.offset,
-        byteLength: ref.length,
-        lineNumber: ref.line,
-      });
-      scanned++;
-    }
-
-    const entityIndex = indexBuilder.build();
-    options.onProgress?.({ phase: 'scan', percent: 100 });
-
-    // Phase 2: Extract entities
-    options.onProgress?.({ phase: 'extract', percent: 0 });
-    const extractor = new EntityExtractor(uint8Buffer);
-    const entities = new Map<number, any>();
-
-    for (let i = 0; i < entityRefs.length; i++) {
-      const ref = entityRefs[i];
-      const entity = extractor.extractEntity(ref);
-      if (entity) {
-        entities.set(ref.expressId, entity);
-      }
-      if ((i + 1) % 1000 === 0) {
-        options.onProgress?.({ phase: 'extract', percent: ((i + 1) / entityRefs.length) * 100 });
-      }
-    }
-
-    options.onProgress?.({ phase: 'extract', percent: 100 });
-
-    // Phase 3: Extract properties
-    options.onProgress?.({ phase: 'properties', percent: 0 });
-    const propertyExtractor = new PropertyExtractor(entities);
-    const propertySets = propertyExtractor.extractPropertySets();
-    options.onProgress?.({ phase: 'properties', percent: 100 });
-
-    // Phase 4: Extract relationships
-    options.onProgress?.({ phase: 'relationships', percent: 0 });
-    const relationshipExtractor = new RelationshipExtractor(entities);
-    const relationships = relationshipExtractor.extractRelationships();
-    options.onProgress?.({ phase: 'relationships', percent: 100 });
-
-    return {
-      entities,
-      propertySets,
-      relationships,
-      entityIndex,
-      fileSize: buffer.byteLength,
-      entityCount: entities.size,
-    };
-  }
-  
-  /**
-   * Parse IFC file into columnar data store
-   *
-   * Uses fast scan + on-demand property extraction for all files.
-   * Properties are extracted lazily when accessed, not upfront.
-   */
-  async parseColumnar(buffer: ArrayBuffer, options: ParseOptions = {}): Promise<IfcDataStore> {
-    const uint8Buffer = new Uint8Array(buffer);
-    const fileSizeMB = buffer.byteLength / (1024 * 1024);
-
-    // Fast scan: prefer Web Worker (non-blocking), fall back to main-thread scanners
-    options.onProgress?.({ phase: 'scanning', percent: 0 });
-    const scanStartTime = performance.now();
-
-    let entityRefs: EntityRef[] = [];
-    let processed = 0;
-
-    // Try Web Worker scanner first (keeps main thread free for UI + geometry)
-    if (!options.disableWorkerScan && typeof Worker !== 'undefined') {
-      try {
-        entityRefs = await scanEntitiesInWorker(buffer);
-        processed = entityRefs.length;
-      } catch (error) {
-        console.warn('[IfcParser] Worker scan failed, falling back to main thread:', error);
-        entityRefs.length = 0;
-        processed = 0;
-      }
-    }
-
-    // Fallback: WASM scanner (synchronous, blocks main thread)
-    if (entityRefs.length === 0 && options.wasmApi && typeof options.wasmApi.scanEntitiesFast === 'function') {
-      try {
-        const scanFn = typeof options.wasmApi.scanRelevantEntitiesFastBytes === 'function'
-          ? () => options.wasmApi!.scanRelevantEntitiesFastBytes(uint8Buffer)
-          : typeof options.wasmApi.scanEntitiesFastBytes === 'function'
-          ? () => options.wasmApi!.scanEntitiesFastBytes(uint8Buffer)
-          : () => {
-              const decoder = new TextDecoder();
-              const content = decoder.decode(buffer);
-              return options.wasmApi!.scanEntitiesFast(content);
-            };
-        const wasmRefs = scanFn() as Array<{
-          expressId?: number;
-          type?: string;
-          byteOffset?: number;
-          byteLength?: number;
-          lineNumber?: number;
-          express_id?: number;
-          entity_type?: string;
-          byte_offset?: number;
-          byte_length?: number;
-          line_number?: number;
-        }>;
-
-        if (wasmRefs.length > 0 && typeof wasmRefs[0]?.expressId === 'number') {
-          entityRefs = wasmRefs as EntityRef[];
-        } else {
-          entityRefs = wasmRefs.map((ref) => ({
-            expressId: ref.expressId ?? ref.express_id ?? 0,
-            type: ref.type ?? ref.entity_type ?? '',
-            byteOffset: ref.byteOffset ?? ref.byte_offset ?? 0,
-            byteLength: ref.byteLength ?? ref.byte_length ?? 0,
-            lineNumber: ref.lineNumber ?? ref.line_number ?? 0,
-          }));
-        }
-
-        processed = entityRefs.length;
-      } catch (error) {
-        console.warn('[IfcParser] WASM scan failed, falling back to TypeScript:', error);
-        entityRefs.length = 0;
-        processed = 0;
-      }
-    }
-
-    // Last resort: TypeScript scanner (yields to avoid blocking)
-    if (entityRefs.length === 0) {
-      const tokenizer = new StepTokenizer(uint8Buffer);
-      const YIELD_INTERVAL = 5000;
-      const estimatedTotalEntities = Math.max(fileSizeMB * 13500, 10000);
-
-      for (const ref of tokenizer.scanEntitiesFast()) {
-        entityRefs.push({
-          expressId: ref.expressId,
-          type: ref.type,
-          byteOffset: ref.offset,
-          byteLength: ref.length,
-          lineNumber: ref.line,
-        });
-
-        processed++;
-        if (processed % YIELD_INTERVAL === 0) {
-          const scanPercent = Math.min(95, (processed / estimatedTotalEntities) * 95);
-          options.onProgress?.({ phase: 'scanning', percent: scanPercent });
-          await new Promise(resolve => setTimeout(resolve, 0));
-        }
-      }
-    }
-
-    const scanElapsedMs = performance.now() - scanStartTime;
-    console.log(`[IfcParser] Fast scan: ${processed} entities in ${scanElapsedMs.toFixed(0)}ms`);
-    options.onDiagnostic?.(`scan complete: entities=${processed} elapsed=${scanElapsedMs.toFixed(0)}ms`);
-    options.onProgress?.({ phase: 'scanning', percent: 100 });
-
-    // Build columnar structures with on-demand property extraction
-    const columnarParser = new ColumnarParser();
-    const dataStore = await columnarParser.parseLite(buffer, entityRefs, options);
-    return dataStore;
-  }
-}
-
-/**
- * On-demand entity parser for lite mode
- * Parse a single entity's attributes from the source buffer
- */
-export function parseEntityOnDemand(
-  source: Uint8Array,
-  entityRef: EntityRef
-): { expressId: number; type: string; attributes: any[] } | null {
-  try {
-    const entityText = new TextDecoder().decode(
-      source.subarray(entityRef.byteOffset, entityRef.byteOffset + entityRef.byteLength)
-    );
-
-    // Parse: #ID = TYPE(attr1, attr2, ...)
-    const match = entityText.match(/^#(\d+)\s*=\s*(\w+)\((.*)\)/);
-    if (!match) return null;
-
-    const expressId = parseInt(match[1], 10);
-    const type = match[2];
-    const paramsText = match[3];
-
-    // Parse attributes
-    const attributes = parseAttributeList(paramsText);
-
-    return { expressId, type, attributes };
-  } catch (error) {
-    console.warn(`Failed to parse entity #${entityRef.expressId}:`, error);
-    return null;
-  }
-}
-
-/**
- * Parse attribute list from STEP format
- */
-function parseAttributeList(paramsText: string): any[] {
-  if (!paramsText.trim()) return [];
-
-  const attributes: any[] = [];
-  let depth = 0;
-  let current = '';
-  let inString = false;
-
-  for (let i = 0; i < paramsText.length; i++) {
-    const char = paramsText[i];
-
-    if (char === "'") {
-      if (inString) {
-        // Check for escaped quote ('') - STEP uses doubled quotes
-        if (i + 1 < paramsText.length && paramsText[i + 1] === "'") {
-          current += "''";
-          i++;
-          continue;
-        }
-        inString = false;
-      } else {
-        inString = true;
-      }
-      current += char;
-    } else if (inString) {
-      current += char;
-    } else if (char === '(') {
-      depth++;
-      current += char;
-    } else if (char === ')') {
-      depth--;
-      current += char;
-    } else if (char === ',' && depth === 0) {
-      attributes.push(parseAttributeValue(current.trim()));
-      current = '';
-    } else {
-      current += char;
-    }
-  }
-
-  if (current.trim()) {
-    attributes.push(parseAttributeValue(current.trim()));
-  }
-
-  return attributes;
-}
-
-/**
- * Parse a single attribute value
- */
-function parseAttributeValue(value: string): any {
-  value = value.trim();
-
-  if (!value || value === '$') {
-    return null;
-  }
-
-  // TypedValue: IFCTYPENAME(value) - must check before list check
-  // Pattern: identifier followed by parentheses (e.g., IFCNORMALISEDRATIOMEASURE(0.5))
-  const typedValueMatch = value.match(/^([A-Z][A-Z0-9_]*)\((.+)\)$/i);
-  if (typedValueMatch) {
-    const typeName = typedValueMatch[1];
-    const innerValue = typedValueMatch[2].trim();
-    // Return as array [typeName, parsedValue] to match Rust structure
-    return [typeName, parseAttributeValue(innerValue)];
-  }
-
-  // List/Array
-  if (value.startsWith('(') && value.endsWith(')')) {
-    const listContent = value.slice(1, -1).trim();
-    if (!listContent) return [];
-
-    const items: any[] = [];
-    let depth = 0;
-    let current = '';
-
-    for (let i = 0; i < listContent.length; i++) {
-      const char = listContent[i];
-
-      if (char === '(') {
-        depth++;
-        current += char;
-      } else if (char === ')') {
-        depth--;
-        current += char;
-      } else if (char === ',' && depth === 0) {
-        const itemValue = current.trim();
-        if (itemValue) items.push(parseAttributeValue(itemValue));
-        current = '';
-      } else {
-        current += char;
-      }
-    }
-
-    if (current.trim()) items.push(parseAttributeValue(current.trim()));
-    return items;
-  }
-
-  // Reference: #123
-  if (value.startsWith('#')) {
-    const id = parseInt(value.substring(1), 10);
-    return isNaN(id) ? null : id;
-  }
-
-  // String: 'text'
-  if (value.startsWith("'") && value.endsWith("'")) {
-    const raw = value.slice(1, -1).replace(/''/g, "'");
-    // Decode IFC STEP encoded characters (\X2\00FC\X0\ -> ü, etc.)
-    return decodeIfcString(raw);
-  }
-
-  // Number
-  const num = parseFloat(value);
-  if (!isNaN(num)) return num;
-
-  // Enumeration or other identifier
-  return value;
-}
+// `getInheritanceChainAcrossSchemas` is the counterpart of
+// `getAttributeNamesAcrossSchemas`: it answers for every bundled schema
+// (IFC2X3 + IFC4 + IFC4X3), where the generated `getInheritanceChainForEntity`
+// above only knows the codegen pin (IFC4_ADD2_TC1) and returns an empty chain
+// for a class the pin does not carry — `IfcMove`, `IfcSpaceProgram`, `IfcRoad`.
+// Anything that decides *what kind of thing* an entity is must use this one.
+// `isKnownType` and `normalizeIfcTypeName` are cross-schema too, despite the
+// unqualified names — they were pin-only until #2003.
+//
+// NAMING FOOTGUN, recorded rather than fixed here: the pinned helper has the
+// shorter, more obvious name (`getInheritanceChainForEntity`) and the correct
+// one carries the qualifier, so reaching for the wrong one is the path of least
+// resistance — five call sites have now been fixed after the fact (#2001, #2003,
+// #2014, this one). The qualifier belongs on the *pinned* function
+// (`…ForEntityInIfc4Pin`), leaving the union walker the plain name, so the easy
+// choice is the safe one. That is a rename across every consumer and does not
+// belong in a fix PR; it needs its own.
+export { getAttributeNames, getAttributeNamesAcrossSchemas, getAttributeNamesForSchema, getAttributeTypeForSchema, getAttributeNameAt, isKnownType, isInstantiable, isQueryableObjectType, normalizeIfcTypeName, resolveEntityNameAlias, getInheritanceChain as getInheritanceChainAcrossSchemas } from './ifc-schema.js';
+export * from './native-metadata-public.js';
+export { readPredefinedPropertySet, type PredefinedPropertyValue } from './predefined-property-set.js';
+export { IfcParser, type ParseOptions } from './ifc-parser.js';
+import { IfcParser, type ParseOptions } from './ifc-parser.js';
+import type { IfcDataStore } from './columnar-parser.js';
+import { assertParsedEntities } from './parse-model.js';
 
 // Import for auto-parser
 import { parseIfcx, detectFormat, type IfcxParseResult, type MeshData as IfcxMeshData } from '@ifc-lite/ifcx';
@@ -498,6 +261,10 @@ export async function parseAuto(
   buffer: ArrayBuffer,
   options: ParseOptions = {}
 ): Promise<AutoParseResult> {
+  // Transparent .ifcZIP unwrap (issue #1494): a no-op for every ordinary
+  // IFC/IFCX/GLB buffer (cheap magic-byte check), so this is safe to run
+  // unconditionally.
+  buffer = await unwrapIfcZip(buffer);
   const format = detectFormat(buffer);
 
   if (format === 'ifcx') {
@@ -512,6 +279,7 @@ export async function parseAuto(
   if (format === 'ifc') {
     const parser = new IfcParser();
     const data = await parser.parseColumnar(buffer, options);
+    assertParsedEntities(data, new Uint8Array(buffer)); // a DATA section of only unreadable records is not a model
     return {
       format: 'ifc',
       data,
@@ -520,3 +288,9 @@ export async function parseAuto(
 
   throw new Error('Unknown file format. Expected IFC (STEP) or IFCX (JSON).');
 }
+
+export { findSourceProjectLengthUnit, normalizeMapUnitName } from './source-project-length-unit.js';
+export { WASM_SOURCE_BYTE_LIMIT, WasmSourceSizeError, assertWasmSourceSize } from './wasm-source-limit.js';
+
+export { buildTabularDataStore, type TabularStoreMeta, type TabularStoreTables } from './tabular-data-store.js';
+export { buildIfcxDataStore } from './ifcx-data-store.js';

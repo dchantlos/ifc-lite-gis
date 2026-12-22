@@ -18,7 +18,7 @@ import { createScheduleSlice, type ScheduleSlice } from './scheduleSlice.js';
 
 function makeExtraction(): ScheduleExtraction {
   return {
-    hasSchedule: true,
+    hasSchedule: true, workCalendars: [],
     workSchedules: [],
     sequences: [],
     tasks: [
@@ -72,7 +72,7 @@ describe('computeScheduleRange', () => {
 
   it('returns null for an extraction with no tasks', () => {
     assert.strictEqual(
-      computeScheduleRange({ hasSchedule: false, workSchedules: [], sequences: [], tasks: [] }),
+      computeScheduleRange({ hasSchedule: false, workCalendars: [], workSchedules: [], sequences: [], tasks: [] }),
       null,
     );
   });
@@ -86,7 +86,7 @@ describe('computeScheduleRange', () => {
 
   it('falls back to a synthetic range when no task has dates', () => {
     const range = computeScheduleRange({
-      hasSchedule: true,
+      hasSchedule: true, workCalendars: [],
       workSchedules: [],
       sequences: [],
       tasks: [{
@@ -141,7 +141,7 @@ describe('computeHiddenProductIds', () => {
 
   it('schedule filter: only tasks controlled by the active schedule contribute', () => {
     const filtered = {
-      hasSchedule: true,
+      hasSchedule: true, workCalendars: [],
       workSchedules: [],
       sequences: [],
       tasks: [
@@ -172,7 +172,7 @@ describe('computeHiddenProductIds', () => {
 
   it('schedule filter: tasks with no controllingScheduleGlobalIds are always in-scope', () => {
     const unattached = {
-      hasSchedule: true,
+      hasSchedule: true, workCalendars: [],
       workSchedules: [],
       sequences: [],
       tasks: [{
@@ -231,13 +231,13 @@ describe('countGeneratedTasks', () => {
     assert.strictEqual(countGeneratedTasks(null), 0);
     assert.strictEqual(countGeneratedTasks(undefined), 0);
     assert.strictEqual(countGeneratedTasks({
-      hasSchedule: false, workSchedules: [], sequences: [], tasks: [],
+      hasSchedule: false, workCalendars: [], workSchedules: [], sequences: [], tasks: [],
     }), 0);
   });
 
   it('counts only tasks with expressId <= 0 or missing', () => {
     const data: ScheduleExtraction = {
-      hasSchedule: true, workSchedules: [], sequences: [],
+      hasSchedule: true, workCalendars: [], workSchedules: [], sequences: [],
       tasks: [
         mkTask(42, 'parsed'),     // extracted — already in STEP
         mkTask(0, 'generated-a'),  // generated
@@ -253,7 +253,7 @@ describe('countGeneratedTasks', () => {
     // this helper, the badge count and the actual injected set get out of
     // sync. Keep them lockstep.
     const data: ScheduleExtraction = {
-      hasSchedule: true, workSchedules: [], sequences: [],
+      hasSchedule: true, workCalendars: [], workSchedules: [], sequences: [],
       tasks: [
         mkTask(1, 'a'), mkTask(2, 'b'), mkTask(3, 'c'),
       ],
@@ -289,8 +289,50 @@ function mkTask(over: Partial<ScheduleTaskInfo> & { globalId: string }): Schedul
 }
 
 function mkExtraction(tasks: ScheduleTaskInfo[]): ScheduleExtraction {
-  return { hasSchedule: true, workSchedules: [], sequences: [], tasks };
+  return { hasSchedule: true, workCalendars: [], workSchedules: [], sequences: [], tasks };
 }
+
+describe('scheduleSlice work-schedule filter', () => {
+  const planFirstExtraction = (): ScheduleExtraction => ({
+    hasSchedule: true,
+    workCalendars: [],
+    sequences: [],
+    tasks: [mkTask({ globalId: 'task', controllingScheduleGlobalIds: ['schedule'] })],
+    workSchedules: [
+      {
+        expressId: 1,
+        globalId: 'plan',
+        kind: 'WorkPlan',
+        name: 'Plan',
+        taskGlobalIds: [],
+        childScheduleGlobalIds: ['schedule'],
+      },
+      {
+        expressId: 2,
+        globalId: 'schedule',
+        kind: 'WorkSchedule',
+        name: 'Schedule',
+        taskGlobalIds: ['task'],
+        parentPlanGlobalId: 'plan',
+      },
+    ],
+  });
+
+  it('defaults to an IfcWorkSchedule when an IfcWorkPlan is first (#4834)', () => {
+    const store = bootScheduleStore();
+    store.getState().setScheduleData(planFirstExtraction());
+
+    assert.equal(store.getState().activeWorkScheduleId, 'schedule');
+  });
+
+  it('does not accept an IfcWorkPlan as a task-controlling filter (#4834)', () => {
+    const store = bootScheduleStore();
+    store.getState().setScheduleData(planFirstExtraction());
+    store.getState().setActiveWorkScheduleId('plan');
+
+    assert.equal(store.getState().activeWorkScheduleId, '');
+  });
+});
 
 describe('scheduleSlice editing — updateTask', () => {
   it('patches name / predefinedType without touching unrelated fields', () => {
@@ -354,6 +396,74 @@ describe('scheduleSlice editing — updateTaskTime', () => {
     assert.strictEqual(t.taskTime?.scheduleFinish, '2024-05-06T08:00:00');
   });
 
+  it('keeps a zero-duration finish at the fractional-second start (#12396)', () => {
+    const store = bootScheduleStore();
+    const start = '2024-01-01T00:00:00.500';
+    store.getState().setScheduleData(mkExtraction([mkTask({
+      globalId: 'a',
+      taskTime: { scheduleStart: start, scheduleFinish: '2024-01-02T00:00:00.500' },
+    })]));
+
+    store.getState().updateTaskTime('a', { scheduleDuration: 'PT0S' });
+
+    assert.deepEqual(store.getState().scheduleData?.tasks[0].taskTime, {
+      scheduleStart: start, scheduleFinish: start, scheduleDuration: 'PT0S',
+    });
+  });
+
+  it('keeps the stored duration and redo history for an equivalent fixed-unit edit (#12396)', () => {
+    const store = bootScheduleStore();
+    const taskTime = {
+      scheduleStart: '2024-01-01T00:00:00',
+      scheduleFinish: '2024-01-03T00:00:00Z',
+      scheduleDuration: 'PT48H',
+    };
+    store.getState().setScheduleData(mkExtraction([mkTask({ globalId: 'a', taskTime })]));
+    store.getState().updateTaskTime('a', { scheduleDuration: 'P3D' });
+    store.getState().undoScheduleEdit();
+    const before = store.getState();
+
+    store.getState().updateTaskTime('a', { scheduleDuration: 'P2D' });
+
+    const after = store.getState();
+    assert.deepEqual(after.scheduleData?.tasks[0].taskTime, taskTime);
+    assert.deepEqual(after.scheduleUndoStack, before.scheduleUndoStack);
+    assert.equal(before.scheduleRedoStack.length, 1);
+    assert.deepEqual(after.scheduleRedoStack, before.scheduleRedoStack);
+    assert.equal(after.scheduleIsEdited, before.scheduleIsEdited);
+  });
+
+  it('stores a fixed duration replacing a calendar duration with the same finish (#12396)', () => {
+    const store = bootScheduleStore();
+    store.getState().setScheduleData(mkExtraction([mkTask({
+      globalId: 'a',
+      taskTime: {
+        scheduleStart: '2024-01-01T00:00:00',
+        scheduleFinish: '2024-02-01T00:00:00',
+        scheduleDuration: 'P1M',
+      },
+    })]));
+
+    store.getState().updateTaskTime('a', { scheduleDuration: 'P31D' });
+
+    assert.equal(store.getState().scheduleData?.tasks[0].taskTime?.scheduleDuration, 'P31D');
+    assert.equal(store.getState().scheduleUndoStack.length, 1);
+  });
+
+  it('rejects an empty duration edit without deriving a duration from the old dates (#12396)', () => {
+    const store = bootScheduleStore();
+    const taskTime = {
+      scheduleStart: '2024-05-01T08:00:00',
+      scheduleFinish: '2024-05-06T08:00:00',
+    };
+    store.getState().setScheduleData(mkExtraction([mkTask({ globalId: 'a', taskTime })]));
+
+    store.getState().updateTaskTime('a', { scheduleDuration: '' });
+
+    assert.deepEqual(store.getState().scheduleData?.tasks[0].taskTime, taskTime);
+    assert.equal(store.getState().scheduleUndoStack.length, 0);
+  });
+
   it('rejects finish-before-start (no mutation)', () => {
     const store = bootScheduleStore();
     store.getState().setScheduleData(mkExtraction([
@@ -405,11 +515,110 @@ describe('scheduleSlice editing — assign / unassign products', () => {
   });
 });
 
+describe('scheduleSlice editing — IfcRelAssignsToProduct outputs (#6749)', () => {
+  const withOutputs = () => mkExtraction([
+    mkTask({
+      globalId: 'a',
+      productExpressIds: [1], productGlobalIds: ['1'],
+      outputProductExpressIds: [2, 3], outputProductGlobalIds: ['gid-2', 'gid-3'],
+    }),
+  ]);
+
+  it('unassign removes an output product, keeping the pair aligned', () => {
+    const store = bootScheduleStore();
+    store.getState().setScheduleData(withOutputs());
+    store.getState().unassignProductsFromTask('a', [2]);
+    const t = store.getState().scheduleData!.tasks[0];
+    assert.deepStrictEqual(t.outputProductExpressIds, [3]);
+    assert.deepStrictEqual(t.outputProductGlobalIds, ['gid-3']);
+    assert.deepStrictEqual(t.productExpressIds, [1]);
+  });
+
+  it('unassign drops a parsed input together with its IFC GlobalId', () => {
+    const store = bootScheduleStore();
+    store.getState().setScheduleData(withOutputs());
+    store.getState().unassignProductsFromTask('a', [1]);
+    const t = store.getState().scheduleData!.tasks[0];
+    assert.deepStrictEqual(t.productExpressIds, []);
+    assert.deepStrictEqual(t.productGlobalIds, []);
+  });
+
+  it('assign keeps input ids paired when the product is already an input', () => {
+    const store = bootScheduleStore();
+    store.getState().setScheduleData(mkExtraction([
+      mkTask({ globalId: 'a', productExpressIds: [1], productGlobalIds: ['gid-1'] }),
+    ]));
+    store.getState().assignProductsToTask('a', [1, 5]);
+    const t = store.getState().scheduleData!.tasks[0];
+    assert.deepStrictEqual(t.productExpressIds, [1, 5]);
+    assert.deepStrictEqual(t.productGlobalIds, ['gid-1', '5']);
+  });
+
+  it('assign does not restate an output as an input', () => {
+    const store = bootScheduleStore();
+    store.getState().setScheduleData(withOutputs());
+    store.getState().assignProductsToTask('a', [3, 4]);
+    const t = store.getState().scheduleData!.tasks[0];
+    assert.deepStrictEqual(t.productExpressIds, [1, 4]);
+    assert.deepStrictEqual(t.outputProductExpressIds, [2, 3]);
+  });
+
+  it('computeHiddenProductIds hides an output before its task starts', () => {
+    const data = mkExtraction([mkTask({
+      globalId: 'a',
+      outputProductExpressIds: [9], outputProductGlobalIds: ['gid-9'],
+      taskTime: { scheduleStart: '2024-05-10T08:00:00Z', scheduleFinish: '2024-05-20T17:00:00Z' },
+    })]);
+    assert.ok(computeHiddenProductIds(data, Date.parse('2024-05-01T00:00:00Z')).has(9));
+    assert.ok(!computeHiddenProductIds(data, Date.parse('2024-05-11T00:00:00Z')).has(9));
+  });
+});
+
+describe('scheduleSlice editing — early-only task windows (#6803)', () => {
+  it('editing only the finish keeps the early start as the planned start', () => {
+    const store = bootScheduleStore();
+    store.getState().setScheduleData(mkExtraction([mkTask({
+      globalId: 'a',
+      taskTime: { earlyStart: '2010-09-20T08:00:00', earlyFinish: '2010-09-20T16:00:00' },
+    })]));
+    store.getState().updateTaskTime('a', { scheduleFinish: '2010-09-21T16:00:00' });
+    const tt = store.getState().scheduleData!.tasks[0].taskTime!;
+    assert.equal(tt.scheduleStart, '2010-09-20T08:00:00');
+    assert.equal(tt.scheduleFinish, '2010-09-21T16:00:00');
+  });
+
+  const earlyTask = () => mkTask({
+    globalId: 'a',
+    taskTime: { earlyStart: '2010-09-20T08:00:00', earlyFinish: '2010-09-20T16:00:00' },
+  });
+
+  it('a task added after an early-only predecessor starts at its early finish', () => {
+    const store = bootScheduleStore();
+    store.getState().setScheduleData(mkExtraction([earlyTask()]));
+    const gid = store.getState().addTask({ afterGlobalId: 'a' });
+    const added = store.getState().scheduleData!.tasks.find(t => t.globalId === gid)!;
+    assert.equal(added.taskTime?.scheduleStart, '2010-09-20T16:00:00');
+  });
+
+  it('the milestone toggle collapses an early-only task onto its early start, and undo restores it', () => {
+    const store = bootScheduleStore();
+    store.getState().setScheduleData(mkExtraction([earlyTask()]));
+    store.getState().updateTask('a', { isMilestone: true });
+    const tt = store.getState().scheduleData!.tasks[0].taskTime!;
+    assert.equal(tt.scheduleStart, '2010-09-20T08:00:00');
+    assert.equal(tt.scheduleFinish, '2010-09-20T08:00:00');
+    assert.equal(tt.scheduleDuration, 'PT0S');
+    store.getState().undoScheduleEdit();
+    assert.deepStrictEqual(store.getState().scheduleData!.tasks[0].taskTime,
+      { earlyStart: '2010-09-20T08:00:00', earlyFinish: '2010-09-20T16:00:00' });
+  });
+});
+
 describe('scheduleSlice editing — deleteTask', () => {
   it('removes the task and cascades sequences referring to it', () => {
     const store = bootScheduleStore();
     const data: ScheduleExtraction = {
-      hasSchedule: true, workSchedules: [], tasks: [
+      hasSchedule: true, workCalendars: [], workSchedules: [], tasks: [
         mkTask({ globalId: 'a' }),
         mkTask({ globalId: 'b' }),
       ],
@@ -429,7 +638,7 @@ describe('scheduleSlice editing — deleteTask', () => {
   it('cascades into descendant tasks', () => {
     const store = bootScheduleStore();
     store.getState().setScheduleData({
-      hasSchedule: true, workSchedules: [], sequences: [],
+      hasSchedule: true, workCalendars: [], workSchedules: [], sequences: [],
       tasks: [
         mkTask({ globalId: 'parent', childGlobalIds: ['child1', 'child2'] }),
         mkTask({ globalId: 'child1', parentGlobalId: 'parent' }),
@@ -635,7 +844,7 @@ describe('scheduleSlice editing — addTask', () => {
   it('synthesises a work schedule when none exists', () => {
     const store = bootScheduleStore();
     store.getState().setScheduleData({
-      hasSchedule: true, workSchedules: [], sequences: [], tasks: [],
+      hasSchedule: true, workCalendars: [], workSchedules: [], sequences: [], tasks: [],
     });
     store.getState().addTask();
     const s = store.getState().scheduleData!;
@@ -674,7 +883,7 @@ describe('scheduleSlice editing — moveTask', () => {
   it('reflects move in the work schedule taskGlobalIds', () => {
     const store = bootScheduleStore();
     store.getState().setScheduleData({
-      hasSchedule: true, sequences: [],
+      hasSchedule: true, workCalendars: [], sequences: [],
       workSchedules: [{
         expressId: 0, globalId: 'ws', kind: 'WorkSchedule', name: 'WS',
         taskGlobalIds: ['a', 'b', 'c'],
@@ -690,5 +899,68 @@ describe('scheduleSlice editing — moveTask', () => {
       store.getState().scheduleData!.workSchedules[0].taskGlobalIds,
       ['c', 'a', 'b'],
     );
+  });
+});
+
+describe('scheduleSlice undo — dirtyModels preservation across sibling edits', () => {
+  type DirtyTestStore = ScheduleSlice & {
+    activeModelId: string | null;
+    dirtyModels: Set<string>;
+    mutationViews: Map<string, unknown>;
+    georefMutations: Map<string, unknown>;
+    mutationVersion: number;
+  };
+
+  function bootDirtyStore(opts: { hasPropertyEdit?: boolean; hasGeorefEdit?: boolean } = {}) {
+    return create<DirtyTestStore>()((set, get, api) => ({
+      ...createScheduleSlice(
+        set as Parameters<typeof createScheduleSlice>[0],
+        get as Parameters<typeof createScheduleSlice>[1],
+        api as Parameters<typeof createScheduleSlice>[2],
+      ),
+      activeModelId: 'model-1',
+      dirtyModels: new Set<string>(
+        opts.hasPropertyEdit || opts.hasGeorefEdit ? ['model-1'] : [],
+      ),
+      mutationViews: new Map<string, unknown>(opts.hasPropertyEdit ? [['model-1', {}]] : []),
+      georefMutations: new Map<string, unknown>(opts.hasGeorefEdit ? [['model-1', {}]] : []),
+      mutationVersion: 0,
+    }));
+  }
+
+  it('preserves dirtyModels on full-snapshot undo when property mutations remain', () => {
+    const store = bootDirtyStore({ hasPropertyEdit: true });
+    store.getState().setScheduleData(mkExtraction([mkTask({ globalId: 'a' })]));
+    assert.strictEqual(store.getState().scheduleSourceModelId, 'model-1');
+    store.getState().deleteTask('a');
+    assert.strictEqual(store.getState().dirtyModels.has('model-1'), true);
+
+    store.getState().undoScheduleEdit();
+    assert.strictEqual(store.getState().scheduleIsEdited, false);
+    assert.strictEqual(store.getState().dirtyModels.has('model-1'), true);
+  });
+
+  it('preserves dirtyModels on field-patch undo when georef mutations remain', () => {
+    const store = bootDirtyStore({ hasGeorefEdit: true });
+    store.getState().setScheduleData(mkExtraction([mkTask({ globalId: 'a' })]));
+    assert.strictEqual(store.getState().scheduleSourceModelId, 'model-1');
+    store.getState().updateTask('a', { name: 'Renamed' });
+    assert.strictEqual(store.getState().dirtyModels.has('model-1'), true);
+
+    store.getState().undoScheduleEdit();
+    assert.strictEqual(store.getState().scheduleIsEdited, false);
+    assert.strictEqual(store.getState().dirtyModels.has('model-1'), true);
+  });
+
+  it('clears dirtyModels on undo when no sibling property or georef mutations exist', () => {
+    const store = bootDirtyStore();
+    store.getState().setScheduleData(mkExtraction([mkTask({ globalId: 'a' })]));
+    assert.strictEqual(store.getState().scheduleSourceModelId, 'model-1');
+    store.getState().updateTask('a', { name: 'Renamed' });
+    assert.strictEqual(store.getState().dirtyModels.has('model-1'), true);
+
+    store.getState().undoScheduleEdit();
+    assert.strictEqual(store.getState().scheduleIsEdited, false);
+    assert.strictEqual(store.getState().dirtyModels.has('model-1'), false);
   });
 });

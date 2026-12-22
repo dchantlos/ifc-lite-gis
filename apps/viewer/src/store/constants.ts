@@ -6,6 +6,27 @@
  * Store constants - extracted magic numbers for maintainability
  */
 
+import { readThemePreference } from '@/lib/theme-preference.js';
+
+// Load-time geometry fidelity (mode, tier, sticky `?geomTier=` override) now
+// lives in its own module - it was the largest cohesive block here and this file
+// is long past the ~400-line house limit. Re-exported so the many existing
+// `store/constants` importers keep one import site.
+export {
+  AUTO_LOW_TIER_MB,
+  AUTO_LOWEST_TIER_MB,
+  GEOM_TIER_STORAGE_KEY,
+  GEOMETRY_MODE_STORAGE_KEY,
+  clearGeomTierOverride,
+  getGeomTierOverride,
+  getInitialGeometryMode,
+  isPreviewTier,
+  resolveLoadTessellationTier,
+  type GeometryMode,
+} from './geometryFidelity.js';
+import { getGeomTierOverride, getInitialGeometryMode } from './geometryFidelity.js';
+export { GEOM_WORKERS_STORAGE_KEY, getGeomWorkerOverride, clearGeomWorkerOverride } from './geomWorkerOverride.js';
+
 // ============================================================================
 // Camera Defaults
 // ============================================================================
@@ -26,8 +47,17 @@ export const SECTION_PLANE_DEFAULTS = {
   AXIS: 'down' as const,
   /** Default section plane position (percentage of model bounds) */
   POSITION: 50,
-  /** Default enabled state */
-  ENABLED: true,
+  /**
+   * Default enabled state.
+   *
+   * MUST be `false`: opening the section tool (button or `x` shortcut)
+   * should leave the model uncut and arm pick mode instead — the cut
+   * appears only after the user clicks a face (or moves the slider /
+   * picks an axis). With `enabled: true` here the user saw a Down cut
+   * appear immediately on tool open even though the panel's mount
+   * effect was about to arm pick mode (issue #243 follow-up).
+   */
+  ENABLED: false,
   /** Default flipped state */
   FLIPPED: false,
   /** Default: render filled/hatched cap surfaces at the cut */
@@ -69,33 +99,166 @@ export const EDGE_LOCK_DEFAULTS = {
 // UI Defaults
 // ============================================================================
 
-/** Resolve the initial theme: localStorage override > system preference > dark fallback */
-function getInitialTheme(): 'light' | 'dark' | 'colorful' {
-  if (typeof window === 'undefined') return 'dark';
-  const saved = localStorage.getItem('ifc-lite-theme');
-  if (saved === 'light' || saved === 'dark' || saved === 'colorful') return saved;
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+/**
+ * localStorage key for the "Merge Multilayer Walls" load-time toggle
+ * (issue #540). Reading the same key both here and on application
+ * boot keeps the user's choice sticky between sessions.
+ */
+export const MERGE_LAYERS_STORAGE_KEY = 'ifc-lite-merge-layers';
+
+/**
+ * Resolve the initial value of the merge-layers toggle from
+ * localStorage. Default `false` matches the IFC-Lite WASM default
+ * — toggling the UI without ever loading a model is a no-op.
+ */
+function getInitialMergeLayers(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return localStorage.getItem(MERGE_LAYERS_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * localStorage key for the source-decoupled mesh-only cache KILL SWITCH. The
+ * tier is on by default; this key holds `'0'` only when the user disabled it via
+ * `?meshCache=0` (absent = default on). See `isMeshOnlyCacheEnabled`.
+ */
+export const MESH_ONLY_CACHE_STORAGE_KEY = 'ifc-lite-mesh-cache';
+
+/** localStorage key for the active Hierarchy view mode. */
+export const HIERARCHY_MODE_STORAGE_KEY = 'hierarchy-mode';
+
+/**
+ * Pure decision for the source-decoupled mesh-only cache tier, split out for
+ * node:test (the outer {@link isMeshOnlyCacheEnabled} reads `window`/
+ * `localStorage`). Default ON — the tier is unflagged for 150-400MB files. The
+ * kill switch is `?meshCache=0` (persisted so it sticks across reloads and rides
+ * a shared link); `?meshCache=1` clears the kill switch back to the default.
+ *
+ * @param param  the `meshCache` URL query value, or `null` if absent
+ * @param stored the persisted `MESH_ONLY_CACHE_STORAGE_KEY` value, or `null`
+ * @returns `enabled` plus the persistence side-effect the caller should apply
+ *   (`persist: '0'` writes the kill switch; `clear: true` removes it).
+ */
+export function resolveMeshCacheDecision(
+  param: string | null,
+  stored: string | null,
+): { enabled: boolean; persist?: '0'; clear?: boolean } {
+  if (param === '0' || param === 'false' || param === 'off') {
+    return { enabled: false, persist: '0' };
+  }
+  if (param === '1' || param === 'true' || param === 'on') {
+    return { enabled: true, clear: true };
+  }
+  // Default ON unless the kill switch was persisted.
+  return { enabled: stored !== '0' };
+}
+
+/**
+ * Is the source-decoupled mesh-only cache tier enabled? It caches tables +
+ * geometry + instanced shards WITHOUT the source buffer for large (150-400MB)
+ * files so REPEAT opens skip the 10-90s parse+mesh. ON BY DEFAULT — the kill
+ * switch `?meshCache=0` disables it (persisted to localStorage so it sticks
+ * across the reload a re-measure needs, and a shared link carries it);
+ * `?meshCache=1` clears the kill switch. The <=150MB source-persisting tier is
+ * unaffected either way (it never consults this flag).
+ */
+export function isMeshOnlyCacheEnabled(): boolean {
+  if (typeof window === 'undefined') return false; // SSR never runs the cache path
+  const param = new URLSearchParams(window.location.search).get('meshCache');
+  try {
+    const stored = localStorage.getItem(MESH_ONLY_CACHE_STORAGE_KEY);
+    const decision = resolveMeshCacheDecision(param, stored);
+    if (decision.persist) localStorage.setItem(MESH_ONLY_CACHE_STORAGE_KEY, decision.persist);
+    else if (decision.clear) localStorage.removeItem(MESH_ONLY_CACHE_STORAGE_KEY);
+    return decision.enabled;
+  } catch (err) {
+    // Blocked/unavailable storage (Safari private mode): can't read or persist
+    // the kill switch, but an explicit `?meshCache=0` in the URL must STILL
+    // disable the tier for this load; otherwise fall back to default-on. Don't
+    // swallow silently (AGENTS.md: no silent catch).
+    console.warn('[mesh-cache] storage unavailable; honouring URL param, else default-on', err);
+    return resolveMeshCacheDecision(param, null).enabled;
+  }
+}
+
+/**
+ * Retired desktop-toolbar preference key. Keep only for one-time migration
+ * when a viewer opened before #5874 stored a classic choice.
+ */
+export const TOOLBAR_STYLE_STORAGE_KEY = 'ifc-lite-toolbar-style';
+
+/** Clear the retired preference on startup; the ribbon is the only desktop toolbar. */
+export function clearRetiredToolbarStylePreference(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (localStorage.getItem(TOOLBAR_STYLE_STORAGE_KEY) !== null) {
+      localStorage.removeItem(TOOLBAR_STYLE_STORAGE_KEY);
+    }
+  } catch (err) {
+    console.warn('[toolbar-style] could not clear retired preference', err);
+  }
+}
+
+clearRetiredToolbarStylePreference();
+
+/** Ribbon tab strip contexts, in strip order. */
+export type RibbonTabId = 'file' | 'home' | 'view' | 'elements' | 'analyze' | 'author';
+
+/** Home first: it holds the everyday tool and camera loop. */
+export const RIBBON_DEFAULT_TAB: RibbonTabId = 'home';
+
+/**
+ * localStorage key for contextual ribbon tabs (Revit-style: a selection
+ * opens Elements, edit mode opens Author, and clearing the context returns
+ * you to where you were). On by default; the escape hatch lives in the
+ * ribbon's View tab because auto-switching under the cursor is exactly the
+ * kind of help some people want turned off.
+ */
+export const RIBBON_CONTEXTUAL_TABS_STORAGE_KEY = 'ifc-lite-ribbon-contextual-tabs';
+
+/** Resolve contextual tab following from localStorage; default on. */
+function getInitialRibbonContextualTabs(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    return localStorage.getItem(RIBBON_CONTEXTUAL_TABS_STORAGE_KEY) !== 'false';
+  } catch (err) {
+    console.warn('[ribbon-contextual-tabs] storage unavailable; using on', err);
+    return true;
+  }
+}
+
+/** localStorage key for the ribbon's collapsed state (tab strip only). */
+export const RIBBON_COLLAPSED_STORAGE_KEY = 'ifc-lite-ribbon-collapsed';
+
+/** Resolve the initial ribbon collapsed state from localStorage; default expanded. */
+function getInitialRibbonCollapsed(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return localStorage.getItem(RIBBON_COLLAPSED_STORAGE_KEY) === 'true';
+  } catch (err) {
+    console.warn('[ribbon-collapsed] storage unavailable; using expanded', err);
+    return false;
+  }
 }
 
 export const UI_DEFAULTS = {
   /** Default active tool */
   ACTIVE_TOOL: 'select',
-  /** Default theme – respects user's OS colour-scheme preference */
-  THEME: getInitialTheme(),
-  /** Default hover tooltips state */
-  HOVER_TOOLTIPS_ENABLED: false,
+  /** Stored theme preference (`ifclite-theme`, legacy key migrated once); `system` when unset */
+  THEME_PREFERENCE: readThemePreference(),
+  HOVER_TOOLTIPS_ENABLED: false, // default hover tooltips state
+  HOVER_HIGHLIGHT_ENABLED: true, // pre-highlight outline (#5390), on by default, independent of tooltips
   /** Global visual enhancement kill switch */
   VISUAL_ENHANCEMENTS_ENABLED: true,
-  /** Edge contrast enhancement default */
-  EDGE_CONTRAST_ENABLED: true,
-  /** Edge contrast intensity */
-  EDGE_CONTRAST_INTENSITY: 1.2,
-  /** Contact shading quality preset */
+  /** Ambient occlusion ("contact shading") quality: 'low' = half resolution, 'high' = full */
   CONTACT_SHADING_QUALITY: 'low' as const,
-  /** Contact shading intensity */
-  CONTACT_SHADING_INTENSITY: 0.35,
-  /** Contact shading radius in pixels */
-  CONTACT_SHADING_RADIUS: 1.5,
+  /** Ambient occlusion strength, 0-1 */
+  CONTACT_SHADING_INTENSITY: 0.8,
+  /** Ambient occlusion radius in metres (world units, 0.05-10) */
+  CONTACT_SHADING_RADIUS: 1.0,
   /** Separation-line overlay default */
   SEPARATION_LINES_ENABLED: true,
   /** Separation-line quality preset */
@@ -104,20 +267,48 @@ export const UI_DEFAULTS = {
   SEPARATION_LINES_INTENSITY: 0.38,
   /** Separation-line radius in pixels */
   SEPARATION_LINES_RADIUS: 1.0,
+  /**
+   * Issue #540: load-time toggle that asks the WASM geometry engine
+   * to merge Revit-style multilayer walls into a single solid. Read
+   * from localStorage on boot so the user's preference survives
+   * reloads. Default `false` keeps existing per-layer rendering.
+   */
+  MERGE_LAYERS: getInitialMergeLayers(),
+  /**
+   * Load-time geometry fidelity mode (see `GeometryMode`). Read from
+   * localStorage on boot so the user's choice survives reloads. Default `fast`
+   * (skip tiny cuts + auto-low density for heavy models) for quick first paint;
+   * `exact` for full display/measure/export fidelity.
+   */
+  GEOMETRY_MODE: getInitialGeometryMode(),
+  /**
+   * Stored `?geomTier=` tessellation override, read once on boot so the
+   * Visibility menu can SHOW that detail is pinned and offer a way out (#2544).
+   * `undefined` = automatic tier selection, the normal case.
+   */
+  GEOM_TIER_OVERRIDE: getGeomTierOverride(),
+  /** Ribbon band collapsed to the tab strip only. */
+  RIBBON_COLLAPSED: getInitialRibbonCollapsed(),
+  /** Ribbon tab open on boot; session-local, never persisted. */
+  RIBBON_TAB: RIBBON_DEFAULT_TAB,
+  /** Ribbon tabs follow the working context (selection, edit mode, model). */
+  RIBBON_CONTEXTUAL_TABS: getInitialRibbonContextualTabs(),
 } as const;
 
 // ============================================================================
 // Type Visibility Defaults
 // ============================================================================
 
-export const TYPE_VISIBILITY_DEFAULTS = {
-  /** IfcSpace visibility - off by default */
-  SPACES: false,
-  /** IfcOpeningElement visibility - off by default */
-  OPENINGS: false,
-  /** IfcSite visibility - on by default (when has geometry) */
-  SITE: true,
-} as const;
+export {
+  TYPE_VISIBILITY_STORAGE_KEYS,
+  IFC_ANNOTATIONS_STORAGE_KEY,
+  TYPE_VISIBILITY_SEMANTIC_DEFAULTS,
+  getPersistedTypeVisibility,
+  TYPE_VIEW_MODE_STORAGE_KEY,
+  TYPE_VIEW_MODE_DEFAULT,
+  getPersistedTypeViewMode,
+  type TypeViewMode,
+} from './typeVisibilityPersistence.js';
 
 // ============================================================================
 // Data Defaults

@@ -1,0 +1,293 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+import type { IfcxParseOptions } from '../parse-result.js';
+import { ATTR, type ComposedNode } from '../types.js';
+import type { EvaluatedScene, EvaluationResult, Evaluator } from './evaluator.js';
+import { generatedUseMembers } from './generated-use.js';
+import { checkBakedNodes, hasBakedChildren, matchesStoredOutputs } from './baked-nodes.js';
+import { carrier, compareStamp, matchesProfile, ownKeys, type BakeProfile } from './carrier.js';
+import { CarrierError, hashInputs, PARAM_DERIVED, PARAM_REF, paramRecord } from './inputs-hash.js';
+import { jcsCanonicalString } from './jcs.js';
+import { applyEvaluatedMeshes, matchesRecordedOutputs, readEvaluationResult } from './evaluated-meshes.js';
+import { typeNodes } from './type-node.js';
+import { embeddedDefinitionReader, type EmbeddedDefinition, type EmbeddedDefinitionReader } from './embedded-definitions.js';
+
+const PROFILE = 'ifcxparam::bakeProfile';
+const DEFAULT_PROFILE = ['Body'];
+const DIGEST = /^sha256-[0-9a-f]{64}$/;
+
+/** Codes of a check that could not finish, so nothing is known to be wrong. */
+const UNFINISHED = new Set(['unverified', 'limitMesh']);
+
+type Profile = 'Body' | 'Clearance' | 'invalid';
+const WITH_CLEARANCE = ['Body', 'Clearance'];
+function projectProfile(value: unknown): [Profile, string[]] {
+  const names = value === undefined ? DEFAULT_PROFILE : paramRecord(value)?.representations;
+  if (!Array.isArray(names) || !names.every(name => name === 'Body' || name === 'Clearance')) return ['invalid', []];
+  return [names.includes('Clearance') ? 'Clearance' : 'Body', names];
+}
+
+function projectContext(composed: ReadonlyMap<string, ComposedNode>) {
+  const profiles = new Map<ComposedNode, Map<Profile, string[] | null>>();
+  const projects: ComposedNode[] = [];
+  for (const node of composed.values()) {
+    if (paramRecord(node.attributes.get(ATTR.CLASS))?.code !== 'IfcProject') continue;
+    projects.push(node);
+  }
+  // Keep the authored request for dispatch. When projects share a node,
+  // propagate at most one original and one merged request per profile kind.
+  const roots = new Set(projects);
+  const queue: [ComposedNode, Profile, string[] | null][] = [];
+  function add(node: ComposedNode, kind: Profile, names: string[] | null) {
+    const seen = profiles.get(node) ?? new Map<Profile, string[] | null>();
+    const prior = seen.get(kind);
+    if (prior === null || prior === names) return;
+    const next = prior === undefined ? names : null;
+    profiles.set(node, seen.set(kind, next));
+    queue.push([node, kind, next]);
+  }
+  const requests = new Map<string, string[]>();
+  for (const project of projects) {
+    const [kind, names] = projectProfile(project.attributes.get(PROFILE));
+    const key = JSON.stringify(names);
+    const request = requests.get(key) ?? names;
+    requests.set(key, request);
+    add(project, kind, request);
+  }
+  for (const [node, kind, names] of queue) {
+    for (const child of node.children.values()) {
+      if (!roots.has(child)) add(child, kind, names);
+    }
+  }
+  return profiles;
+}
+
+function bakeDefinition(doc: EmbeddedDefinition) {
+  const envelopes = paramRecord(doc.interface)?.envelopes;
+  const named = paramRecord(envelopes) ?? {};
+  const volumes = Array.isArray(envelopes) ? envelopes : Object.values(named);
+  const requiredEnvelopes = Object.entries(named)
+    .filter(([, volume]) => paramRecord(volume)?.when === undefined)
+    .map(([id]) => 'Clearance.' + id);
+  const entries = Array.isArray(doc.representations)
+    ? doc.representations.filter(r => paramRecord(r)?.identifier === 'Clearance') : [];
+  const clearance = volumes.length > 0 || entries.length > 0;
+  const requiresClearance = [...volumes, ...entries].some(r => paramRecord(r)?.when === undefined);
+  return { clearance, requiresClearance, requiredEnvelopes };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function* staleOccurrences(
+  composed: Map<string, ComposedNode>,
+  pathToId: Map<string, number>,
+  { onParamDiagnostic, evaluator }: IfcxParseOptions,
+  getDefinition: EmbeddedDefinitionReader,
+) {
+  const bakes = checkBakedNodes(composed);
+  // Validate ownership even for classless types whose baked children were
+  // already checked through an occurrence and thus omitted from bakes.
+  for (const path of typeNodes(composed).keys()) {
+    const node = composed.get(path);
+    if (!node || (!ownKeys(node).has(PARAM_DERIVED) && !hasBakedChildren(node))) continue;
+    const error = bakes.get(node)?.error;
+    onParamDiagnostic?.(error?.code === 'outputDigest'
+      ? { path, status: 'invalid', code: error.code, message: error.message }
+      : { path, status: 'invalid', message: 'A type node cannot carry a derived record or baked geometry' });
+    bakes.delete(node);
+  }
+  if (bakes.size === 0) return;
+  const profiles = projectContext(composed);
+  const definitions = new Map<string, ReturnType<typeof bakeDefinition>>();
+  for (const [node, bake] of bakes) {
+    const path = node.path;
+    const expressId = pathToId.get(path);
+    const recorded = node.attributes.has(PARAM_DERIVED);
+    const invalid = (error: unknown) => {
+      const code = error instanceof CarrierError ? error.code : undefined;
+      onParamDiagnostic?.({ path, status: code && UNFINISHED.has(code) ? 'unverified' : 'invalid',
+        message: errorMessage(error), ...(code ? { code } : {}) });
+    };
+    // A known mismatch comes first: whatever else is wrong, this geometry is not what its stamps say.
+    // A classless node has no express id, but a tampered bake still has to be reported.
+    if (bake.error?.code === 'outputDigest') {
+      invalid(bake.error);
+      continue;
+    }
+    if (recorded && expressId === undefined) continue;
+    if (!recorded || expressId === undefined) {
+      if (node.attributes.has(PARAM_REF)) invalid(new Error('Baked parametric geometry has no derived record'));
+      else if (bake.error) invalid(bake.error);
+      continue;
+    }
+    // A null opinion can remove the inherited pin. Validate ownership even if the stamp also lacks a hash.
+    const stamp = paramRecord(node.attributes.get(PARAM_DERIVED));
+    let projected: ReturnType<typeof carrier>;
+    try {
+      projected = carrier(node, composed);
+    } catch (error) {
+      invalid(error);
+      continue;
+    }
+    const pin = paramRecord(node.attributes.get(PARAM_REF));
+    if (typeof pin?.digest !== 'string' || !DIGEST.test(pin.digest) || typeof pin.definition !== 'string') {
+      onParamDiagnostic?.({ path, status: 'invalid', message: 'Invalid parametric definition pin' });
+      continue;
+    }
+    const embedded = getDefinition(pin.digest);
+    if (embedded === undefined) {
+      onParamDiagnostic?.({ path, status: 'unresolved', message: 'Pinned parametric definition is unavailable',
+        // The stored bake is all there is to show, so say if it could not be checked.
+        ...(bake.error ? { code: bake.error.code } : {}) });
+      continue;
+    }
+
+    let projection: ReturnType<typeof hashInputs>;
+    let effective: BakeProfile;
+    let profileChanged = false;
+    let profile = DEFAULT_PROFILE;
+    try {
+      const { document } = embedded;
+      if (document instanceof Error) throw document;
+      if (`${document.id}@${document.version}` !== pin.definition) {
+        throw new Error('Embedded parametric definition does not match the pinned id and version');
+      }
+      let definition = definitions.get(pin.digest);
+      if (!definition) {
+        definition = bakeDefinition(document);
+        definitions.set(pin.digest, definition);
+      }
+      projection = hashInputs(projected.attributes, document, projected.typedOwn);
+      if (!stamp) throw new CarrierError('invalidStamp', path);
+      // A project's requested Clearance does not require an envelope on a handle.
+      const requested = profiles.get(node);
+      if (requested?.has('invalid')) throw new Error('Invalid ifcx-param 1.0 bake profile');
+      if (definition.clearance && requested?.has('Body') && requested.has('Clearance')) {
+        throw new CarrierError('profileConflict', path);
+      }
+      const clearance = requested?.size === 1 && requested.has('Clearance');
+      // A profile requests evaluation. Conditional geometry can emit no
+      // records, so the stored child names need not cover every identifier.
+      effective = {
+        allowed: clearance && definition.clearance ? WITH_CLEARANCE : DEFAULT_PROFILE,
+        required: clearance && definition.requiresClearance ? ['Clearance'] : [],
+        requiredEnvelopes: clearance ? definition.requiredEnvelopes : [],
+      };
+      const authored = requested?.get(clearance ? 'Clearance' : 'Body');
+      const ambiguous = requested && (requested.size > 1 || authored === null);
+      profile = authored ?? DEFAULT_PROFILE;
+      if (bake.error) throw bake.error;
+      const { stale: reason, unverified } = compareStamp(stamp, pin.digest, effective, bake.emptyOutput);
+      profileChanged = reason === 'profile';
+      if (ambiguous && (profileChanged || projection.inputsHash !== stamp.inputsHash)) {
+        throw new CarrierError('profileConflict', path);
+      }
+      // Missing freshness evidence cannot excuse a malformed carrier or bake.
+      // A known profile change still requires a refresh, independent of the hash.
+      if (!reason && typeof stamp.inputsHash !== 'string') {
+        onParamDiagnostic?.({ path, status: 'unverified', code: 'unverified', message: 'Missing input hash' });
+        continue;
+      }
+      if (reason === 'dependencies' || (profileChanged && !evaluator)) {
+        onParamDiagnostic?.({ path, status: 'stale', code: reason, message: 'Stored bake no longer matches ' + reason });
+        continue;
+      }
+      if (!profileChanged && projection.inputsHash === stamp.inputsHash) {
+        // Matching stamps do not show that the geometry follows from the inputs. Only an
+        // evaluation makes an occurrence current.
+        onParamDiagnostic?.(unverified
+          ? { path, status: 'unverified', code: 'unverified', message: 'Stored bake could not be verified' }
+          : { path, status: 'unverified', message: 'Stored bake matches its stamps and was not evaluated' });
+        continue;
+      }
+      if (projected.unsupported) {
+        onParamDiagnostic?.({ path, status: 'stale', code: 'unverified',
+          message: 'Parametric inputs have changed, and an inherited input cannot be evaluated' });
+        continue;
+      }
+    } catch (error) {
+      invalid(error);
+      continue;
+    }
+    yield {
+      node, expressId, stamp, definitionJson: embedded.json, profileChanged, definitionDigest: pin.digest,
+      values: projection.values, profile, effective,
+    };
+  }
+}
+
+async function evaluateStale(
+  stale: ReturnType<typeof staleOccurrences>,
+  composed: Map<string, ComposedNode>,
+  evaluator: Evaluator,
+  onParamDiagnostic: IfcxParseOptions['onParamDiagnostic'],
+) {
+  const scene: EvaluatedScene = { edges: new Map(), meshes: new Map() };
+  let generated: Set<string> | undefined;
+  for (const { node, expressId, stamp, definitionJson, definitionDigest, values, profile, effective, profileChanged } of stale) {
+    const path = node.path;
+    generated ??= generatedUseMembers(composed);
+    if (generated.has(path)) {
+      onParamDiagnostic?.({ path, status: 'pending', message: 'Shared use evaluation requires the whole instance group' });
+      continue;
+    }
+    let result: EvaluationResult;
+    try {
+      result = readEvaluationResult(await evaluator.evaluate({
+        definitionJson,
+        definitionDigest,
+        valuesJson: jcsCanonicalString(values),
+        profile: [...profile],
+        occurrence: { expressId, node, scene: composed },
+      }));
+      // An explicit default can change inputsHash without changing sourceHash.
+      if (result.status === 'ok' && (profileChanged || result.sourceHash !== stamp.sourceHash)) {
+        // The evaluator's record format is independent of the stored stamp
+        // language. Older evaluators signal an empty result with meshes alone.
+        const emptyWithoutRecords = !profileChanged && result.meshes.length === 0
+          && result.records.representations === undefined && result.records.envelopes === undefined;
+        // Without representation records, require Body for a nonempty result.
+        // Clearance remains subject to the definition's own conditions.
+        const expected = result.records.representations === undefined && !emptyWithoutRecords
+          ? { ...effective, required: ['Body', ...effective.required] } : effective;
+        const names = result.meshes.map(m => m.name);
+        if (matchesProfile(names, expected) && matchesRecordedOutputs(names, result.records)) {
+          applyEvaluatedMeshes(scene, composed, node, stamp.outputDigest, result.meshes);
+        } else {
+          result = { status: 'failed', code: 'profile', message: 'Evaluated outputs do not match the effective bake profile' };
+        }
+      } else if (result.status === 'ok' && !matchesStoredOutputs(node, stamp.outputDigest, result.meshes)) {
+        // The stamps say nothing has to be rebaked, so the stored geometry stays. It is not `current`, and
+        // not `stale` or `invalid` either: a boolean's mesh may differ between two correct kernels.
+        onParamDiagnostic?.({ path, status: 'unverified', code: 'outputDigest',
+          message: 'Evaluated geometry differs from the stored bake' });
+      }
+    } catch (error) {
+      result = { status: 'failed', message: errorMessage(error) };
+    }
+    if (result.status !== 'ok') {
+      onParamDiagnostic?.({ path, ...result });
+    }
+  }
+  return scene;
+}
+
+/** Check baked stamps synchronously. Only an injected evaluator can suspend finalize. */
+export function evaluateOccurrences(
+  composed: Map<string, ComposedNode>,
+  pathToId: Map<string, number>,
+  options: IfcxParseOptions,
+  getDefinition = embeddedDefinitionReader(composed),
+) {
+  const stale = staleOccurrences(composed, pathToId, options, getDefinition);
+  const { evaluator, onParamDiagnostic } = options;
+  if (evaluator) return evaluateStale(stale, composed, evaluator, onParamDiagnostic);
+  for (const { node } of stale) {
+    onParamDiagnostic?.({ path: node.path, status: 'stale', message: 'Parametric inputs have changed since the stored bake' });
+  }
+  return undefined;
+}

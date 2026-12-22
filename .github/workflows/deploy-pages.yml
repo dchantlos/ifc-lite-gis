@@ -29,28 +29,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           lfs: false
+          persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v2
-        with:
-          version: 10
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
+          node-version: 24
           cache: pnpm
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup WASM build toolchain
+        uses: ./.github/actions/setup-wasm-build
         with:
-          targets: wasm32-unknown-unknown
-
-      - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+          cache-prefix: gis-viewer
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -63,7 +59,7 @@ jobs:
           # GitHub-hosted runners have 16 GB RAM; raise Node heap so the
           # ArcGIS + Cesium + Three bundle doesn't SIGABRT (exit 134).
           NODE_OPTIONS: --max-old-space-size=8192
-        run: pnpm --filter @ifc-lite/viewer... build
+        run: pnpm run build:e2e
 
       - name: SPA fallback (copy index.html → 404.html)
         run: cp apps/viewer/dist/index.html apps/viewer/dist/404.html

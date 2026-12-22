@@ -15,9 +15,9 @@ import type {
   SnapVisualization,
   ActiveMeasurement,
   EdgeLockState,
-  SectionPlane,
 } from '@/store';
-import type { MeasurementConstraintEdge, OrthogonalAxis, Vec3 } from '@/store/types.js';
+import type { MeasurementConstraintEdge, OrthogonalAxis } from '@/store/types.js';
+import type { MeasureCameraState } from './measureCameraState.js';
 
 export interface MouseState {
   isDragging: boolean;
@@ -38,6 +38,10 @@ export interface Camera {
   getPosition(): { x: number; y: number; z: number };
   getRotation(): { azimuth: number; elevation: number };
   getDistance(): number;
+  getProjectionMode(): string;
+  getOrthoSize(): number;
+  getFOV(): number;
+  getUp(): { x: number; y: number; z: number };
 }
 
 /**
@@ -56,6 +60,10 @@ export interface MouseHandlerContext {
   snapEnabledRef: MutableRefObject<boolean>;
   edgeLockStateRef: MutableRefObject<EdgeLockState>;
   measurementConstraintEdgeRef: MutableRefObject<MeasurementConstraintEdge | null>;
+  /** Section tool: when true, the next click picks a face for the clip plane (issue #243). */
+  sectionPickModeRef?: MutableRefObject<boolean>;
+  /** Renderer model bounds at click time — passed to `setSectionPlaneFromFace` so the cardinal-fallback `position` percentage is correct. */
+  modelBoundsRef?: MutableRefObject<{ min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } } | null>;
 
   // Visibility refs
   hiddenEntitiesRef: MutableRefObject<Set<number>>;
@@ -71,13 +79,7 @@ export interface MouseHandlerContext {
   lastHoverSnapTimeRef: MutableRefObject<number>;
 
   // Camera tracking
-  lastCameraStateRef: MutableRefObject<{
-    position: { x: number; y: number; z: number };
-    rotation: { azimuth: number; elevation: number };
-    distance: number;
-    canvasWidth: number;
-    canvasHeight: number;
-  } | null>;
+  lastCameraStateRef: MutableRefObject<MeasureCameraState | null>;
 
   // Click detection refs
   lastClickTimeRef: MutableRefObject<number>;
@@ -95,12 +97,30 @@ export interface MouseHandlerContext {
   incrementEdgeLockStrength: () => void;
   setMeasurementConstraintEdge: (edge: MeasurementConstraintEdge) => void;
   updateConstraintActiveAxis: (axis: OrthogonalAxis | null) => void;
-  updateMeasurementScreenCoords: (projector: (worldPos: { x: number; y: number; z: number }) => { x: number; y: number } | null) => void;
+  updateMeasurementScreenCoords: (projector: (worldPos: { x: number; y: number; z: number }) => { x: number; y: number } | null, viewMoved?: boolean) => void;
   handlePickForSelection: (pickResult: PickResult | null) => void;
   toggleSelection: (entityId: number) => void;
   openContextMenu: (entityId: number | null, screenX: number, screenY: number) => void;
   hasPendingMeasurements: () => boolean;
   getPickOptions: () => { isStreaming: boolean; hiddenIds: Set<number>; isolatedIds: Set<number> | null };
+  /** Section face-pick: set the clip plane through a world-space face (issue #243). */
+  setSectionPlaneFromFace?: (
+    normal: [number, number, number],
+    point:  [number, number, number],
+    bounds?: { min: [number, number, number]; max: [number, number, number] },
+  ) => void;
+  /** Section face-pick: arm/disarm the "next click picks a face" mode. */
+  setSectionPickMode?: (enabled: boolean) => void;
+  /**
+   * Section face-pick: set the live hover-preview overlay (issue #243
+   * follow-up). Called by the dwell-aware hover handler in
+   * `useMouseControls.ts` when the cursor pauses ~200ms over a surface,
+   * and with `null` when the preview should hide (cursor leaves the
+   * canvas, moves to a different face, or pick mode is disarmed).
+   */
+  setSectionPickPreview?: (
+    preview: { normal: [number, number, number]; point: [number, number, number]; faceKey: string } | null,
+  ) => void;
 
   // Constants
   HOVER_SNAP_THROTTLE_MS: number;

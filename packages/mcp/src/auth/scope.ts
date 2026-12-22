@@ -12,6 +12,7 @@
  */
 
 import type { ToolScope } from '../protocol/index.js';
+import { isBlank } from '../material-naming.js';
 
 export interface AuthScope {
   scopes: ToolScope[];
@@ -30,6 +31,20 @@ export const READ_ONLY: AuthScope = {
   scopes: ['read', 'validate', 'export'],
 };
 
+/**
+ * Whether an identity field names someone: a non-blank string, as `AuthScope`
+ * types it. Anything else ('' or whitespace, or a non-string from an untyped
+ * authenticator) names nobody, so it must never own, author or match.
+ */
+export function namesPrincipal(value: unknown): value is string {
+  return typeof value === 'string' && !isBlank(value);
+}
+
+/** `scope` without a blank `user`: it names nobody, so no tool may own, author or match by it. */
+export function withNamedUser(scope: AuthScope): AuthScope {
+  return scope.user === undefined || namesPrincipal(scope.user) ? scope : { ...scope, user: undefined };
+}
+
 export function scopeAllows(scope: AuthScope, required?: ToolScope): boolean {
   if (!required) return true;
   return scope.scopes.includes(required) || scope.scopes.includes('admin');
@@ -40,10 +55,14 @@ export function modelAllowed(scope: AuthScope, modelId: string): boolean {
   return scope.modelIds.includes(modelId);
 }
 
+/* The `scopes` array is copied too, not just the wrapper object: a spread
+ * alone hands every caller the SAME array instance as the exported constant,
+ * so `readOnlyScope().scopes.push('mutate')` widens `READ_ONLY` itself and
+ * every token minted afterwards in the process gets the extra scope. */
 export function readOnlyScope(): AuthScope {
-  return { ...READ_ONLY };
+  return { ...READ_ONLY, scopes: [...READ_ONLY.scopes] };
 }
 
 export function fullScope(): AuthScope {
-  return { ...FULL_ACCESS };
+  return { ...FULL_ACCESS, scopes: [...FULL_ACCESS.scopes] };
 }

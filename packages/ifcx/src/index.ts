@@ -9,34 +9,60 @@
  * with the existing ifc-lite pipeline.
  */
 
-import type { IfcxFile, ComposedNode } from './types.js';
-import { composeIfcx, findRoots } from './composition.js';
-import { extractEntities } from './entity-extractor.js';
-import { extractProperties, isQuantityProperty } from './property-extractor.js';
-import { extractGeometry, type MeshData } from './geometry-extractor.js';
-import { extractPointClouds, type PointCloudExtraction } from './pointcloud-extractor.js';
-import { buildHierarchy } from './hierarchy-builder.js';
-import {
-  StringTable,
-  RelationshipGraphBuilder,
-  RelationshipType,
-  QuantityTableBuilder,
-} from '@ifc-lite/data';
-import type { SpatialHierarchy, EntityTable, PropertyTable, QuantityTable, RelationshipGraph } from '@ifc-lite/data';
+import type { IfcxFile } from './types.js';
+import type { IfcxParseResult, IfcxParseOptions } from './parse-result.js';
+export type { IfcxParseResult, IfcxParseOptions } from './parse-result.js';
+export type {
+  EvaluationMesh, EvaluationRequest, EvaluationResult, Evaluator, ParamDiagnostic,
+} from './param/evaluator.js';
+import { composeIfcx } from './composition.js';
+import { finalizeIfcx, finalizeFederatedResult } from './finalize.js';
+import { safeUtf8Decode } from '@ifc-lite/data';
 
 // Federated composition imports
-import { LayerStack, createLayerStack, type IfcxLayer, type LayerSource } from './layer-stack.js';
-import { PathIndex, createPathIndex, parsePath, type ParsedPath, type PathEntry } from './path-resolver.js';
-import {
-  composeFederated,
-  type ComposeOptions,
-  type FederatedCompositionResult,
-  type ComposedNodeWithSources,
-} from './federated-composition.js';
+import { LayerStack, createLayerStack } from './layer-stack.js';
+import { PathIndex } from './path-resolver.js';
+import { composeFederated } from './federated-composition.js';
+import type { AttributeOpinions } from './opinions.js';
 
-// Re-export types
+// Re-exported so the IFCX version constant can be imported from the package
+// that owns the format. Defined in @ifc-lite/data for dependency reasons —
+// see the comment on IFCX_VERSION itself.
+export { IFCX_VERSION } from '@ifc-lite/data';
+
+export { detectFormat } from './detect-format.js';
 export * from './types.js';
+export { storedBakeDiagnostics } from './param/stored-bake-diagnostics.js';
+export { EXPORTED_VALUES_PREFIX } from './param/parameter-values.js';
+export { encodeIfcxImage, IFCX_APPEARANCE, IFCX_IMAGE, IFCX_APPEARANCE_SCHEMAS, type IfcxPixels, type IfcxEncodedImage } from './appearance-wire.js';
 export { composeIfcx, findRoots, getDescendants } from './composition.js';
+export { applyTombstones, isTombstoned } from './tombstones.js';
+export { bakeLayers, type BakeOptions } from './bake.js';
+export {
+  canonicalStringify,
+  canonicalizeLayer,
+  computeLayerId,
+  computeStackHash,
+  blake3Digest,
+} from './canonical.js';
+export {
+  PROVENANCE_VERSION,
+  createProvenanceManifest,
+  getProvenance,
+  setProvenance,
+  validateProvenance,
+  type AuthorKind,
+  type ProvenanceAuthor,
+  type ProvenanceBase,
+  type ProvenanceCheck,
+  type ProvenanceInit,
+  type ProvenanceManifest,
+  type ProvenanceSignature,
+  type IdentityMapEntry,
+  type MergeRecord, type MergeResolution,
+  type WaivedCheck,
+} from './provenance.js';
+export { readProvenance, type StoredProvenance, type StoredProvenanceAuthor } from './provenance-read.js';
 export { extractEntities } from './entity-extractor.js';
 export { extractProperties, isQuantityProperty } from './property-extractor.js';
 export { extractGeometry, type MeshData } from './geometry-extractor.js';
@@ -45,6 +71,7 @@ export {
   type PointCloudExtraction,
 } from './pointcloud-extractor.js';
 export { buildHierarchy } from './hierarchy-builder.js';
+export { IFCX_LENGTH_UNIT_SCALE } from './units.js';
 export {
   findTraversalRoots,
   findTraversalSeeds,
@@ -76,6 +103,12 @@ export {
   type FederatedCompositionResult,
   type ComposedNodeWithSources,
 } from './federated-composition.js';
+export {
+  findDivergentAttributes,
+  type AttributeOpinion,
+  type AttributeOpinions,
+  type DivergentAttribute,
+} from './opinions.js';
 
 // IFCX writer for export
 export {
@@ -87,46 +120,6 @@ export {
 } from './writer.js';
 
 /**
- * Result of parsing an IFCX file.
- * Compatible with existing ifc-lite data structures.
- */
-export interface IfcxParseResult {
-  /** Columnar entity table */
-  entities: EntityTable;
-  /** Columnar property table */
-  properties: PropertyTable;
-  /** Columnar quantity table */
-  quantities: QuantityTable;
-  /** Relationship graph */
-  relationships: RelationshipGraph;
-  /** Spatial hierarchy */
-  spatialHierarchy: SpatialHierarchy;
-  /** String table for interned strings */
-  strings: StringTable;
-  /** Pre-tessellated geometry meshes */
-  meshes: MeshData[];
-  /** Decoded point clouds (pcd::base64, points::array, points::base64) */
-  pointClouds: PointCloudExtraction[];
-  /** Mapping from IFCX path to express ID */
-  pathToId: Map<string, number>;
-  /** Mapping from express ID to IFCX path */
-  idToPath: Map<number, string>;
-  /** Schema version */
-  schemaVersion: 'IFC5';
-  /** File size in bytes */
-  fileSize: number;
-  /** Number of entities */
-  entityCount: number;
-  /** Parse time in milliseconds */
-  parseTime: number;
-}
-
-export interface IfcxParseOptions {
-  /** Progress callback */
-  onProgress?: (progress: { phase: string; percent: number }) => void;
-}
-
-/**
  * Parse an IFCX file and return data compatible with existing ifc-lite pipeline.
  */
 export async function parseIfcx(
@@ -135,9 +128,10 @@ export async function parseIfcx(
 ): Promise<IfcxParseResult> {
   const startTime = performance.now();
 
-  // Phase 1: Parse JSON
+  // Phase 1: Parse JSON. SAB-safe in case the upload entry path streamed
+  // the file directly into a SharedArrayBuffer.
   options.onProgress?.({ phase: 'parse', percent: 0 });
-  const text = new TextDecoder().decode(buffer);
+  const text = safeUtf8Decode(new Uint8Array(buffer));
   let file: IfcxFile;
 
   try {
@@ -158,193 +152,7 @@ export async function parseIfcx(
   const composed = composeIfcx(file);
   options.onProgress?.({ phase: 'compose', percent: 100 });
 
-  // Phase 3: Extract entities
-  options.onProgress?.({ phase: 'entities', percent: 0 });
-  const strings = new StringTable();
-  const { entities, pathToId, idToPath } = extractEntities(composed, strings);
-  options.onProgress?.({ phase: 'entities', percent: 100 });
-
-  // Phase 4: Extract properties
-  options.onProgress?.({ phase: 'properties', percent: 0 });
-  const properties = extractProperties(composed, pathToId, strings);
-  options.onProgress?.({ phase: 'properties', percent: 100 });
-
-  // Phase 5: Extract geometry
-  options.onProgress?.({ phase: 'geometry', percent: 0 });
-  const meshes = extractGeometry(composed, pathToId);
-  const pointClouds = extractPointClouds(composed, pathToId);
-  options.onProgress?.({ phase: 'geometry', percent: 100 });
-
-  // Phase 6: Build hierarchy
-  options.onProgress?.({ phase: 'hierarchy', percent: 0 });
-  const spatialHierarchy = buildHierarchy(composed, pathToId);
-  options.onProgress?.({ phase: 'hierarchy', percent: 100 });
-
-  // Phase 7: Build relationships
-  options.onProgress?.({ phase: 'relationships', percent: 0 });
-  const relationships = buildRelationships(composed, pathToId);
-  options.onProgress?.({ phase: 'relationships', percent: 100 });
-
-  // Phase 8: Build quantities (from properties that look like quantities)
-  const quantities = buildQuantities(composed, pathToId, strings);
-
-  const parseTime = performance.now() - startTime;
-
-  return {
-    entities,
-    properties,
-    quantities,
-    relationships,
-    spatialHierarchy,
-    strings,
-    meshes,
-    pointClouds,
-    pathToId,
-    idToPath,
-    schemaVersion: 'IFC5',
-    fileSize: buffer.byteLength,
-    entityCount: entities.count,
-    parseTime,
-  };
-}
-
-/**
- * Build relationship graph from composed nodes.
- * In IFCX, relationships are implicit in the children structure.
- */
-function buildRelationships(
-  composed: Map<string, ComposedNode>,
-  pathToId: Map<string, number>
-): RelationshipGraph {
-  const builder = new RelationshipGraphBuilder();
-  let relId = 1;
-
-  for (const node of composed.values()) {
-    const parentId = pathToId.get(node.path);
-    if (parentId === undefined) continue;
-
-    for (const child of node.children.values()) {
-      const childId = pathToId.get(child.path);
-      if (childId !== undefined) {
-        // Determine relationship type based on node types
-        const relType = determineRelationshipType(node, child);
-        builder.addEdge(parentId, childId, relType, relId++);
-      }
-    }
-  }
-
-  return builder.build();
-}
-
-/**
- * Determine relationship type based on parent and child node types.
- */
-function determineRelationshipType(
-  parent: ComposedNode,
-  child: ComposedNode
-): RelationshipType {
-  const parentClass = (parent.attributes.get('bsi::ifc::class') as { code?: string })?.code;
-  const childClass = (child.attributes.get('bsi::ifc::class') as { code?: string })?.code;
-
-  // Spatial containment
-  if (isSpatialElement(parentClass) && !isSpatialElement(childClass)) {
-    return RelationshipType.ContainsElements;
-  }
-
-  // Aggregation (spatial structure hierarchy)
-  if (isSpatialElement(parentClass) && isSpatialElement(childClass)) {
-    return RelationshipType.Aggregates;
-  }
-
-  // Default to containment
-  return RelationshipType.ContainsElements;
-}
-
-function isSpatialElement(typeCode: string | undefined): boolean {
-  if (!typeCode) return false;
-  const spatialTypes = ['IfcProject', 'IfcSite', 'IfcBuilding', 'IfcBuildingStorey', 'IfcSpace'];
-  return spatialTypes.includes(typeCode);
-}
-
-/**
- * Build quantity table from properties that appear to be quantities.
- * Uses the isQuantityProperty helper to identify quantity-like properties.
- */
-function buildQuantities(
-  composed: Map<string, ComposedNode>,
-  pathToId: Map<string, number>,
-  strings: StringTable
-): QuantityTable {
-  const builder = new QuantityTableBuilder(strings);
-
-  // Map property names to quantity types
-  const getQuantityType = (propName: string): number => {
-    // Volume types
-    if (propName === 'Volume' || propName.endsWith('Volume')) return 2; // QuantityType.Volume
-    // Area types
-    if (propName === 'Area' || propName.endsWith('Area')) return 1; // QuantityType.Area
-    // Count types
-    if (propName === 'Count' || propName.endsWith('Count')) return 3; // QuantityType.Count
-    // Weight types
-    if (propName === 'Weight' || propName === 'Mass' ||
-        propName.endsWith('Weight') || propName.endsWith('Mass')) return 4; // QuantityType.Weight
-    // Default to length for dimension-like quantities
-    return 0; // QuantityType.Length
-  };
-
-  for (const node of composed.values()) {
-    const expressId = pathToId.get(node.path);
-    if (expressId === undefined) continue;
-
-    // Get the IFC class to use as context for qset naming
-    const ifcClass = (node.attributes.get('bsi::ifc::class') as { code?: string })?.code;
-    const qsetName = ifcClass ? `Qto_${ifcClass.replace('Ifc', '')}BaseQuantities` : 'BaseQuantities';
-
-    for (const [key, value] of node.attributes) {
-      // Check if this looks like a quantity
-      const propName = key.split('::').pop() ?? '';
-
-      if (typeof value === 'number' && isQuantityProperty(propName)) {
-        builder.add({
-          entityId: expressId,
-          qsetName,
-          quantityName: propName,
-          quantityType: getQuantityType(propName),
-          value,
-        });
-      }
-    }
-  }
-
-  return builder.build();
-}
-
-/**
- * Detect if a buffer contains IFCX (JSON), IFC (STEP), or GLB (binary glTF) format.
- */
-export function detectFormat(buffer: ArrayBuffer): 'ifcx' | 'ifc' | 'glb' | 'unknown' {
-  // Check GLB magic bytes first (binary format, 4-byte magic: 0x46546C67 = 'glTF')
-  if (buffer.byteLength >= 4) {
-    const magic = new DataView(buffer).getUint32(0, true);
-    if (magic === 0x46546c67) {
-      return 'glb';
-    }
-  }
-
-  const bytes = new Uint8Array(buffer, 0, Math.min(100, buffer.byteLength));
-  const start = new TextDecoder().decode(bytes).trim();
-
-  // IFCX is JSON starting with {
-  if (start.startsWith('{')) {
-    return 'ifcx';
-  }
-
-  // IFC STEP starts with ISO-10303-21
-  if (start.includes('ISO-10303-21') || start.startsWith('ISO')) {
-    return 'ifc';
-  }
-
-  return 'unknown';
+  return finalizeIfcx(composed, buffer.byteLength, startTime, options);
 }
 
 // ============================================================================
@@ -365,6 +173,11 @@ export interface FederatedFileInput {
 export interface FederatedParseOptions extends IfcxParseOptions {
   /** Maximum inheritance depth (default: 10) */
   maxInheritDepth?: number;
+  /**
+   * Keep every layer's own value per attribute, not only the winner, and
+   * return them as `attributeOpinions`. Off by default.
+   */
+  retainOpinions?: boolean;
 }
 
 /**
@@ -384,6 +197,13 @@ export interface FederatedIfcxParseResult extends IfcxParseResult {
   };
   /** Map from path to layer IDs that define it */
   pathToLayers: Map<string, string[]>;
+  /**
+   * Path → attribute key → every layer's own value, weakest first,
+   * strongest last. Present only with `retainOpinions`; paths are those of
+   * the composed result (tombstoned nodes are gone). Feed it to
+   * `findDivergentAttributes` to list where layers disagree.
+   */
+  attributeOpinions?: Map<string, AttributeOpinions>;
 }
 
 /**
@@ -428,7 +248,7 @@ export async function parseFederatedIfcx(
     const { buffer, name } = files[i];
     totalSize += buffer.byteLength;
 
-    const text = new TextDecoder().decode(buffer);
+    const text = safeUtf8Decode(new Uint8Array(buffer));
     let file: IfcxFile;
 
     try {
@@ -464,79 +284,18 @@ export async function parseFederatedIfcx(
       options.onProgress?.({ phase: `compose-${phase}`, percent });
     },
     maxInheritDepth: options.maxInheritDepth,
+    retainOpinions: options.retainOpinions,
   });
 
   options.onProgress?.({ phase: 'compose', percent: 100 });
 
-  // Convert composed nodes to standard ComposedNode format for extractors
-  const composed = new Map<string, ComposedNode>();
-  for (const [path, node] of compositionResult.composed) {
-    composed.set(path, node as ComposedNode);
-  }
-
-  // Phase 3: Extract entities
-  options.onProgress?.({ phase: 'entities', percent: 0 });
-  const strings = new StringTable();
-  const { entities, pathToId, idToPath } = extractEntities(composed, strings);
-  options.onProgress?.({ phase: 'entities', percent: 100 });
-
-  // Phase 4: Extract properties
-  options.onProgress?.({ phase: 'properties', percent: 0 });
-  const properties = extractProperties(composed, pathToId, strings);
-  options.onProgress?.({ phase: 'properties', percent: 100 });
-
-  // Phase 5: Extract geometry
-  options.onProgress?.({ phase: 'geometry', percent: 0 });
-  const meshes = extractGeometry(composed, pathToId);
-  const pointClouds = extractPointClouds(composed, pathToId);
-  options.onProgress?.({ phase: 'geometry', percent: 100 });
-
-  // Phase 6: Build hierarchy
-  options.onProgress?.({ phase: 'hierarchy', percent: 0 });
-  const spatialHierarchy = buildHierarchy(composed, pathToId);
-  options.onProgress?.({ phase: 'hierarchy', percent: 100 });
-
-  // Phase 7: Build relationships
-  options.onProgress?.({ phase: 'relationships', percent: 0 });
-  const relationships = buildRelationships(composed, pathToId);
-  options.onProgress?.({ phase: 'relationships', percent: 100 });
-
-  // Phase 8: Build quantities
-  const quantities = buildQuantities(composed, pathToId, strings);
-
-  // Build path-to-layers map
-  const pathToLayers = new Map<string, string[]>();
-  for (const [path, node] of compositionResult.composed) {
-    pathToLayers.set(path, Array.from(node.contributingLayers));
-  }
-
-  const parseTime = performance.now() - startTime;
-
-  return {
-    entities,
-    properties,
-    quantities,
-    relationships,
-    spatialHierarchy,
-    strings,
-    meshes,
-    pointClouds,
-    pathToId,
-    idToPath,
-    schemaVersion: 'IFC5',
-    fileSize: totalSize,
-    entityCount: entities.count,
-    parseTime,
-    // Federated-specific fields
+  return finalizeFederatedResult(
     layerStack,
-    pathIndex: compositionResult.pathIndex,
-    compositionStats: {
-      layersUsed: compositionResult.stats.layersUsed,
-      inheritanceResolutions: compositionResult.stats.inheritanceResolutions,
-      crossLayerReferences: compositionResult.stats.crossLayerReferences,
-    },
-    pathToLayers,
-  };
+    compositionResult,
+    totalSize,
+    startTime,
+    options
+  );
 }
 
 /**
@@ -549,8 +308,8 @@ export async function addIfcxOverlay(
   overlayName: string,
   options: FederatedParseOptions = {}
 ): Promise<FederatedIfcxParseResult> {
-  // Parse overlay file
-  const text = new TextDecoder().decode(overlayBuffer);
+  // Parse overlay file (SAB-safe).
+  const text = safeUtf8Decode(new Uint8Array(overlayBuffer));
   let file: IfcxFile;
 
   try {
@@ -565,21 +324,46 @@ export async function addIfcxOverlay(
   }
 
   // Add to layer stack (at top = strongest)
-  baseResult.layerStack.addLayer(file, overlayBuffer, overlayName, {
+  const layerStack = baseResult.layerStack;
+  const addedLayerId = layerStack.addLayer(file, overlayBuffer, overlayName, {
     type: 'file',
     filename: overlayName,
     size: overlayBuffer.byteLength,
   });
 
-  // Re-compose with new layer
-  // Collect all files from the layer stack
-  const files: FederatedFileInput[] = baseResult.layerStack
-    .getLayers()
-    .map((layer) => ({
-      buffer: layer.buffer,
-      name: layer.name,
-    }))
-    .reverse(); // Reverse because layers are stored strongest-first
+  // Failed composition or extraction must leave the previous result usable
+  // (#6824). Successful overlays keep the existing shared-stack semantics.
+  try {
+    // Re-compose with the new layer directly from the already-parsed stack.
+    // Avoid round-tripping every layer buffer back through parseFederatedIfcx
+    // (re-JSON.parsing all prior layers), which would make the k-th overlay
+    // cost O(total bytes of all layers).
+    const startTime = performance.now();
+    options.onProgress?.({ phase: 'compose', percent: 0 });
+    const compositionResult = composeFederated(layerStack, {
+      onProgress: (phase, percent) => {
+        options.onProgress?.({ phase: `compose-${phase}`, percent });
+      },
+      maxInheritDepth: options.maxInheritDepth,
+      retainOpinions: options.retainOpinions,
+    });
+    options.onProgress?.({ phase: 'compose', percent: 100 });
 
-  return parseFederatedIfcx(files, options);
+    // fileSize reflects the total bytes of every layer (matching parseFederatedIfcx).
+    let totalSize = 0;
+    for (const layer of layerStack.getLayers()) {
+      totalSize += layer.buffer.byteLength;
+    }
+
+    return await finalizeFederatedResult(
+      layerStack,
+      compositionResult,
+      totalSize,
+      startTime,
+      options
+    );
+  } catch (error) {
+    layerStack.removeLayer(addedLayerId);
+    throw error;
+  }
 }

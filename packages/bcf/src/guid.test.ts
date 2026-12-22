@@ -15,9 +15,15 @@ import {
 describe('IFC GUID utilities', () => {
   describe('uuidToIfcGuid', () => {
     it('should convert a known UUID to correct IFC GUID', () => {
-      // Test case from buildingSMART documentation
+      // UUID from buildingSMART documentation. The previous version of this
+      // test only checked length and first-character range, which a wrong
+      // (but internally self-consistent) IFC_GUID_CHARS alphabet also
+      // satisfies - see packages/encoding/src/guid.test.ts for the mutation
+      // evidence. The expected value below is independent of this repo's
+      // encoder. It matches IfcOpenShell's guid test:https://github.com/IfcOpenShell/IfcOpenShell/blob/ced7b3575c5f98941a27afe3971c249b81bc406a/src/ifcopenshell-python/test/test_guid.py
       const uuid = '3d2b2fa4-3b2f-11e0-b7a7-00163e7a5e00';
       const ifcGuid = uuidToIfcGuid(uuid);
+      expect(ifcGuid).toBe('0zAo_aEoyHuBUd01O_Ubu0');
       // IFC GUIDs are 22 characters
       expect(ifcGuid.length).toBe(22);
       // First character should be 0-3 (only 2 bits used)

@@ -1,3 +1,7 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import wasm from 'vite-plugin-wasm';
@@ -27,6 +31,7 @@ export default defineConfig({
       '@': path.resolve(__dirname, '../viewer/src'),
       '@ifc-lite/parser': path.resolve(__dirname, '../../packages/parser/src'),
       '@ifc-lite/geometry': path.resolve(__dirname, '../../packages/geometry/src'),
+      '@ifc-lite/renderer/core': path.resolve(__dirname, '../../packages/renderer/src/core.ts'),
       '@ifc-lite/renderer': path.resolve(__dirname, '../../packages/renderer/src'),
       '@ifc-lite/query': path.resolve(__dirname, '../../packages/query/src'),
       '@ifc-lite/server-client': path.resolve(__dirname, '../../packages/server-client/src'),
@@ -34,6 +39,7 @@ export default defineConfig({
       '@ifc-lite/data': path.resolve(__dirname, '../../packages/data/src'),
       '@ifc-lite/bcf': path.resolve(__dirname, '../../packages/bcf/src'),
       '@ifc-lite/cache': path.resolve(__dirname, '../../packages/cache/src'),
+      '@ifc-lite/collab': path.resolve(__dirname, '../../packages/collab/src'),
       '@ifc-lite/drawing-2d': path.resolve(__dirname, '../../packages/drawing-2d/src'),
       '@ifc-lite/export': path.resolve(__dirname, '../../packages/export/src'),
       '@ifc-lite/ids': path.resolve(__dirname, '../../packages/ids/src'),
@@ -47,7 +53,8 @@ export default defineConfig({
       '@ifc-lite/lens': path.resolve(__dirname, '../../packages/lens/src'),
       '@ifc-lite/lists': path.resolve(__dirname, '../../packages/lists/src'),
       '@ifc-lite/create': path.resolve(__dirname, '../../packages/create/src'),
-      '@ifc-lite/wasm': path.resolve(__dirname, '../../packages/wasm/pkg/ifc-lite.js'),
+      // The embed never carries the retained kernel (#7955 M2).
+      '@ifc-lite/viewer-retained': path.resolve(__dirname, '../viewer/src/lib/retained/off.ts'),
     },
   },
   server: {

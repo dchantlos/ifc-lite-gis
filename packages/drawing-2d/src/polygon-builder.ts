@@ -12,31 +12,18 @@
  * - Floating point tolerance for vertex matching
  */
 
-import type { Point2D, Polygon2D, CutSegment, DrawingPolygon, EntityKey } from './types.js';
+import type { Point2D, CutSegment, DrawingPolygon, EntityKey } from './types.js';
 import { makeEntityKey } from './types.js';
-import {
-  EPSILON,
-  point2DDistance,
-  point2DEquals,
-  polygonSignedArea,
-  ensureCCW,
-  ensureCW,
-} from './math.js';
+import type { OpenSurfaceIndex } from './open-surface.js';
+import { findOpenChainSegments } from './open-chains.js';
+import { layerKey, layerStamp } from './cut-layer.js';
+import { polygonSignedArea } from './math.js';
 
-// ═══════════════════════════════════════════════════════════════════════════
-// TYPES
-// ═══════════════════════════════════════════════════════════════════════════
+import { removeCollinearRingVertices } from './polygon-helpers.js';
+import { closeOpenBands, type PolygonLoop } from './polygon-open-bands.js';
+import { buildSingleLoop, classifyLoops, type Segment2D } from './polygon-loop-assembly.js';
 
-interface Segment2D {
-  start: Point2D;
-  end: Point2D;
-  used: boolean;
-}
-
-interface Loop {
-  points: Point2D[];
-  area: number;
-}
+export { simplifyPolygon, polygonBounds } from './polygon-helpers.js';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // POLYGON BUILDER CLASS
@@ -45,16 +32,86 @@ interface Loop {
 export class PolygonBuilder {
   /** Tolerance for vertex matching */
   private tolerance: number;
+  /**
+   * Float32 rounding noise of the entity being processed (`maxAbs · 2⁻²²`,
+   * set by `withScaleAwareTolerance`). Floors the collinear-vertex tolerance.
+   */
+  private float32NoiseFloor = 0;
 
   constructor(tolerance: number = 0.0001) {
     this.tolerance = tolerance;
   }
 
   /**
+   * Run `fn` with `this.tolerance` floored to the float32 noise floor of
+   * `segments`' own LOCAL (pre-origin) coordinate magnitude
+   * (`localMaxCoord · 2⁻²²`), restoring the constructor tolerance
+   * afterward.
+   *
+   * `seg.p0_2d`/`p1_2d` are WORLD-frame (the section cutter lifts vertices
+   * by the per-mesh RTC `origin` before projecting to 2D, and never
+   * subtracts it back out) — so their magnitude is the element's distance
+   * from the model origin, NOT its own extent. Sizing the tolerance off
+   * that world magnitude would give a small element sitting at a large RTC
+   * origin a tolerance scaled to that distance, wide enough to weld
+   * genuinely distinct nearby vertices (#2622). `SectionCutter` attaches
+   * `localMaxCoord` — measured on the source triangle's `Float32Array`
+   * values BEFORE `origin` was added, over only what the 2D points read
+   * (`cutPointNoiseCoord`) — for exactly this reason; that's what float32
+   * rounding noise actually scales with. This is scoped per
+   * entity, computed from that entity's own segments, not the whole
+   * drawing's. A short element a few metres across leaves the floor at the
+   * constructor's default untouched (bit-identical); only an element whose
+   * own extent is large enough that float32 rounding of its cut
+   * coordinates approaches the default 0.1mm weld tolerance gets a wider
+   * one — exactly the "same physical vertex, two independently-rounded
+   * float32 copies" case that a fixed tolerance can't absorb past that
+   * scale.
+   *
+   * Segments not produced by `SectionCutter` (e.g. hand-built test
+   * fixtures) carry no `localMaxCoord`; those fall back to the segment's
+   * own 2D coordinate magnitude, preserving prior behaviour for callers
+   * that never had an origin to begin with.
+   */
+  private withScaleAwareTolerance<T>(segments: CutSegment[], fn: () => T): T {
+    let maxAbs = 0;
+    for (const seg of segments) {
+      if (seg.localMaxCoord !== undefined) {
+        if (seg.localMaxCoord > maxAbs) maxAbs = seg.localMaxCoord;
+        continue;
+      }
+      const a = seg.p0_2d;
+      const b = seg.p1_2d;
+      if (Math.abs(a.x) > maxAbs) maxAbs = Math.abs(a.x);
+      if (Math.abs(a.y) > maxAbs) maxAbs = Math.abs(a.y);
+      if (Math.abs(b.x) > maxAbs) maxAbs = Math.abs(b.x);
+      if (Math.abs(b.y) > maxAbs) maxAbs = Math.abs(b.y);
+    }
+    const original = this.tolerance;
+    const originalFloor = this.float32NoiseFloor;
+    this.float32NoiseFloor = maxAbs * 2 ** -22;
+    this.tolerance = Math.max(original, this.float32NoiseFloor);
+    try {
+      return fn();
+    } finally {
+      this.tolerance = original;
+      this.float32NoiseFloor = originalFloor;
+    }
+  }
+
+  /**
    * Build polygons from cut segments
    * Groups segments by entity and reconstructs closed loops
+   *
+   * `openSurfaces` names the entities whose mesh has free edges (#8664). Their open
+   * chains bound no area, so they are routed into `openSurfaceSegments`, to be drawn
+   * as lines, and everything else builds as usual.
    */
-  buildPolygons(segments: CutSegment[]): DrawingPolygon[] {
+  buildPolygons(
+    segments: CutSegment[],
+    openSurfaces?: OpenSurfaceIndex,
+    openSurfaceSegments: Set<CutSegment> = new Set(),
+  ): DrawingPolygon[] {
     // Group segments by entity
     const byEntity = new Map<EntityKey, CutSegment[]>();
 
@@ -70,7 +127,9 @@ export class PolygonBuilder {
     const polygonArrays: DrawingPolygon[][] = [];
 
     for (const [key, entitySegments] of byEntity) {
-      const entityPolygons = this.buildEntityPolygons(entitySegments);
+      const entityPolygons = this.withScaleAwareTolerance(entitySegments, () =>
+        this.buildEntityPolygons(this.routeOpenChains(key, entitySegments, openSurfaces, openSurfaceSegments)),
+      );
       polygonArrays.push(entityPolygons);
     }
 
@@ -78,11 +137,100 @@ export class PolygonBuilder {
   }
 
   /**
-   * Build polygons for a single entity
+   * Build the OPAQUE BASE cross-section for every MULTI-material entity — its
+   * full solid section, ignoring the per-layer colour split.
+   *
+   * Combining all of one entity's cut segments drops the (open) interface
+   * boundaries and leaves only the wall's outer skin, which — because #1311 made
+   * the union of layer bands watertight — is a set of CLOSED rings (the solid
+   * chunks, with openings as holes/separate rings). So this needs no interface
+   * stitching: the ordinary closed-loop builder resolves it robustly. Drawn
+   * behind the per-layer fills in the 3D overlay, it guarantees a cut never reads
+   * hollow even where the per-layer reconstruction has to fall back. Single-
+   * material entities are skipped — their normal `cutPolygons` already fill solid.
+   */
+  buildBasePolygons(segments: CutSegment[], openSurfaces?: OpenSurfaceIndex): DrawingPolygon[] {
+    const byEntity = new Map<EntityKey, CutSegment[]>();
+    for (const seg of segments) {
+      const key = makeEntityKey(seg.modelIndex, seg.entityId);
+      let bucket = byEntity.get(key);
+      if (!bucket) { bucket = []; byEntity.set(key, bucket); }
+      bucket.push(seg);
+    }
+
+    const out: DrawingPolygon[][] = [];
+    for (const [key, allSegments] of byEntity) {
+      const entitySegments = this.withScaleAwareTolerance(allSegments, () =>
+        this.routeOpenChains(key, allSegments, openSurfaces, new Set()),
+      );
+      // Only entities that cut into >1 material get per-layer fills (hence a base).
+      const colors = new Set(entitySegments.map(layerKey));
+      if (colors.size < 2) continue;
+      // Colourless build ⇒ closed-loop path (the combined section is closed).
+      const base = this.withScaleAwareTolerance(allSegments, () =>
+        this.buildColorGroupPolygons(entitySegments, undefined),
+      ).map((p) => ({ ...p, isLayerBase: true }));
+      if (base.length > 0) out.push(base);
+    }
+    return out.flat();
+  }
+
+  /** An entity's segments without those on chains through an open surface (#8664). */
+  private routeOpenChains(
+    key: EntityKey,
+    segments: CutSegment[],
+    openSurfaces: OpenSurfaceIndex | undefined,
+    openOut: Set<CutSegment>,
+  ): CutSegment[] {
+    if (!openSurfaces?.cutsOpen(key, segments)) return segments;
+    const open = findOpenChainSegments(segments, this.tolerance);
+    for (const seg of open) openOut.add(seg);
+    return segments.filter((seg) => !open.has(seg));
+  }
+
+  /**
+   * Build polygons for a single entity.
+   *
+   * Sub-groups the entity's segments by layer (colour and `IfcMaterial`), so an
+   * `IfcMaterialLayerSet` wall/slab (one sub-mesh per layer) reconstructs as one
+   * polygon set per layer carrying its colour and material, even when two layers
+   * share a colour. A single-material entity yields exactly one group and is built
+   * as before, with no fill colour stamped (renderers keep their per-`ifcType` / per-entity fill).
    */
   private buildEntityPolygons(segments: CutSegment[]): DrawingPolygon[] {
     if (segments.length === 0) return [];
 
+    const byColor = new Map<string, CutSegment[]>();
+    for (const seg of segments) {
+      const key = layerKey(seg);
+      let bucket = byColor.get(key);
+      if (!bucket) {
+        bucket = [];
+        byColor.set(key, bucket);
+      }
+      bucket.push(seg);
+    }
+
+    // Only a genuinely multi-layer cut (≥2 colour/material keys) gets per-layer fills;
+    // ordinary elements stay colourless so existing fill rules apply.
+    const multiMaterial = byColor.size > 1;
+
+    const out: DrawingPolygon[] = [];
+    for (const groupSegments of byColor.values()) {
+      const layer = groupSegments[0];
+      for (const p of this.buildColorGroupPolygons(groupSegments, multiMaterial ? layer.color : undefined)) out.push({ ...p, ...layerStamp(layer) });
+    }
+    return out;
+  }
+
+  /**
+   * Reconstruct closed polygons from one colour group's segments, stamping the
+   * given fill colour (when present) on each result.
+   */
+  private buildColorGroupPolygons(
+    segments: CutSegment[],
+    color: [number, number, number, number] | undefined,
+  ): DrawingPolygon[] {
     const first = segments[0];
     const { entityId, ifcType, modelIndex } = first;
 
@@ -93,13 +241,27 @@ export class PolygonBuilder {
       used: false,
     }));
 
-    // Build closed loops
-    const loops = this.buildLoops(segments2D);
+    // Build closed loops. Multi-material (per-layer) groups additionally STITCH
+    // disconnected open band segments at the interface chords (see `buildLoops`).
+    // Tessellation splits (a triangle edge crossing the cut plane) leave
+    // collinear vertices on straight faces; drop them so ring vertices are real
+    // corners. The tolerance is far below the weld tolerance so finely
+    // tessellated arcs keep their vertices, but never below the float32
+    // rounding noise of the source coordinates: an origin-less element ~100 m
+    // out rounds each coordinate by a few µm, which pushes a split point on a
+    // sloped face off its chord by more than 1% of the weld tolerance. The
+    // floor uses the same LOCAL magnitude as the weld floor, so an element
+    // placed far away through its RTC origin is not given a looser one.
+    const collinearTolerance = Math.max(this.tolerance * 0.01, this.float32NoiseFloor);
+    const loops = this.buildLoops(segments2D, color !== undefined).map((loop) => ({
+      ...loop,
+      points: removeCollinearRingVertices(loop.points, collinearTolerance),
+    }));
 
     if (loops.length === 0) return [];
 
     // Classify loops as outer boundaries or holes
-    const classified = this.classifyLoops(loops);
+    const classified = classifyLoops(loops);
 
     // Build final polygons
     return classified.map((c) => ({
@@ -111,242 +273,48 @@ export class PolygonBuilder {
       ifcType,
       modelIndex,
       isCut: true,
+      ...(color ? { color } : {}),
     }));
   }
 
   /**
-   * Build closed loops from segments using a greedy chain-building algorithm
+   * Build closed loops from segments using a greedy chain-building algorithm.
+   *
+   * `stitchOpen` (multi-material / per-layer groups only): an INTERIOR layer band
+   * of a 3+ layer wall has no wall face — its plan section is two disconnected
+   * end strips that no single chain can close. Such fragments are collected and
+   * stitched end-to-end at the interface chords (`stitchOpenChains`) so the core
+   * layer still fills. Chains that close into a non-degenerate loop on their own
+   * (a 2-layer U-band, the finish-on-both-faces case) stay separate, preserving
+   * existing per-loop behaviour.
    */
-  private buildLoops(segments: Segment2D[]): Loop[] {
-    const loops: Loop[] = [];
+  private buildLoops(segments: Segment2D[], stitchOpen: boolean): PolygonLoop[] {
+    const loops: PolygonLoop[] = [];
+    const fragments: Point2D[][] = [];
 
-    // Keep building loops until no more unused segments
     while (true) {
-      // Find first unused segment
       const startIdx = segments.findIndex((s) => !s.used);
       if (startIdx === -1) break;
 
-      const loop = this.buildSingleLoop(segments, startIdx);
-      if (loop && loop.length >= 3) {
-        const area = polygonSignedArea(loop);
-        loops.push({ points: loop, area });
+      const chain = buildSingleLoop(segments, startIdx, this.tolerance);
+      if (!chain) continue;
+
+      const standalone =
+        chain.points.length >= 3 &&
+        (chain.closed || Math.abs(polygonSignedArea(chain.points)) > 1e-9);
+
+      if (standalone) {
+        loops.push({ points: chain.points, area: polygonSignedArea(chain.points) });
+      } else if (stitchOpen) {
+        fragments.push(chain.points); // too short/degenerate to close alone — stitch it
       }
+      // else (single-material, sub-loop fragment): dropped, as before.
+    }
+
+    if (stitchOpen && fragments.length > 0) {
+      loops.push(...closeOpenBands(fragments, this.tolerance));
     }
 
     return loops;
   }
-
-  /**
-   * Build a single closed loop starting from a segment
-   */
-  private buildSingleLoop(segments: Segment2D[], startIdx: number): Point2D[] | null {
-    const points: Point2D[] = [];
-    const startSeg = segments[startIdx];
-    startSeg.used = true;
-
-    points.push(startSeg.start);
-    let currentEnd = startSeg.end;
-    const loopStart = startSeg.start;
-
-    const maxIterations = segments.length;
-    let iterations = 0;
-
-    while (iterations < maxIterations) {
-      iterations++;
-
-      // Check if we've closed the loop
-      if (point2DDistance(currentEnd, loopStart) < this.tolerance) {
-        return points;
-      }
-
-      // Find next connecting segment
-      const nextIdx = this.findConnectingSegment(segments, currentEnd);
-      if (nextIdx === -1) {
-        // Can't close loop - mark remaining as unused and return partial
-        // This can happen with open geometry or numerical issues
-        break;
-      }
-
-      const nextSeg = segments[nextIdx];
-      nextSeg.used = true;
-
-      // Determine which end connects
-      if (point2DDistance(nextSeg.start, currentEnd) < this.tolerance) {
-        points.push(nextSeg.start);
-        currentEnd = nextSeg.end;
-      } else {
-        points.push(nextSeg.end);
-        currentEnd = nextSeg.start;
-      }
-    }
-
-    // Loop didn't close - return points anyway for potential use
-    // Some entities may have open cross-sections
-    return points.length >= 3 ? points : null;
-  }
-
-  /**
-   * Find an unused segment that connects to the given point
-   */
-  private findConnectingSegment(segments: Segment2D[], point: Point2D): number {
-    let bestIdx = -1;
-    let bestDist = this.tolerance;
-
-    for (let i = 0; i < segments.length; i++) {
-      if (segments[i].used) continue;
-
-      const seg = segments[i];
-
-      // Check start point
-      const distStart = point2DDistance(seg.start, point);
-      if (distStart < bestDist) {
-        bestDist = distStart;
-        bestIdx = i;
-      }
-
-      // Check end point
-      const distEnd = point2DDistance(seg.end, point);
-      if (distEnd < bestDist) {
-        bestDist = distEnd;
-        bestIdx = i;
-      }
-    }
-
-    return bestIdx;
-  }
-
-  /**
-   * Classify loops as outer boundaries or holes
-   * Uses containment testing and area sign
-   */
-  private classifyLoops(loops: Loop[]): Array<{ outer: Point2D[]; holes: Point2D[][] }> {
-    if (loops.length === 0) return [];
-
-    // Sort by absolute area (largest first)
-    const sorted = [...loops].sort((a, b) => Math.abs(b.area) - Math.abs(a.area));
-
-    const result: Array<{ outer: Point2D[]; holes: Point2D[][] }> = [];
-    const assigned = new Set<number>();
-
-    for (let i = 0; i < sorted.length; i++) {
-      if (assigned.has(i)) continue;
-
-      const outer = sorted[i];
-
-      // Ensure outer boundary is CCW
-      const outerPoints = ensureCCW(outer.points);
-
-      // Find holes (smaller loops contained within this one)
-      const holes: Point2D[][] = [];
-
-      for (let j = i + 1; j < sorted.length; j++) {
-        if (assigned.has(j)) continue;
-
-        const inner = sorted[j];
-
-        // Check if inner is contained in outer
-        if (this.isLoopContainedIn(inner.points, outerPoints)) {
-          // Ensure hole is CW (opposite winding)
-          holes.push(ensureCW(inner.points));
-          assigned.add(j);
-        }
-      }
-
-      assigned.add(i);
-      result.push({ outer: outerPoints, holes });
-    }
-
-    return result;
-  }
-
-  /**
-   * Check if a loop is contained within another loop
-   * Uses point-in-polygon test on the first point
-   */
-  private isLoopContainedIn(inner: Point2D[], outer: Point2D[]): boolean {
-    // Test the first point of inner against outer
-    const testPoint = inner[0];
-    return this.pointInPolygon(testPoint, outer);
-  }
-
-  /**
-   * Ray casting point-in-polygon test
-   */
-  private pointInPolygon(point: Point2D, polygon: Point2D[]): boolean {
-    let inside = false;
-    const n = polygon.length;
-
-    for (let i = 0, j = n - 1; i < n; j = i++) {
-      const pi = polygon[i];
-      const pj = polygon[j];
-
-      if (
-        pi.y > point.y !== pj.y > point.y &&
-        point.x < ((pj.x - pi.x) * (point.y - pi.y)) / (pj.y - pi.y) + pi.x
-      ) {
-        inside = !inside;
-      }
-    }
-
-    return inside;
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// HELPER FUNCTIONS
-// ═══════════════════════════════════════════════════════════════════════════
-
-/**
- * Simplify polygon by removing collinear points
- */
-export function simplifyPolygon(points: Point2D[], tolerance: number = 0.001): Point2D[] {
-  if (points.length < 3) return points;
-
-  const result: Point2D[] = [];
-
-  for (let i = 0; i < points.length; i++) {
-    const prev = points[(i - 1 + points.length) % points.length];
-    const curr = points[i];
-    const next = points[(i + 1) % points.length];
-
-    // Check if current point is on the line between prev and next
-    if (!isCollinear(prev, curr, next, tolerance)) {
-      result.push(curr);
-    }
-  }
-
-  return result.length >= 3 ? result : points;
-}
-
-/**
- * Check if three points are collinear
- */
-function isCollinear(a: Point2D, b: Point2D, c: Point2D, tolerance: number): boolean {
-  // Area of triangle formed by the three points
-  const area = Math.abs((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y));
-  return area < tolerance;
-}
-
-/**
- * Compute polygon bounds
- */
-export function polygonBounds(
-  points: Point2D[]
-): { min: Point2D; max: Point2D } {
-  let minX = Infinity,
-    minY = Infinity;
-  let maxX = -Infinity,
-    maxY = -Infinity;
-
-  for (const p of points) {
-    minX = Math.min(minX, p.x);
-    minY = Math.min(minY, p.y);
-    maxX = Math.max(maxX, p.x);
-    maxY = Math.max(maxY, p.y);
-  }
-
-  return {
-    min: { x: minX, y: minY },
-    max: { x: maxX, y: maxY },
-  };
 }

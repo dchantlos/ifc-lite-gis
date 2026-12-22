@@ -6,6 +6,8 @@
  * English translations for IDS validation
  */
 
+import { auditEn } from './audit-en.js';
+
 export const en = {
   // ============================================================================
   // Status
@@ -38,11 +40,15 @@ export const en = {
   // ============================================================================
   relations: {
     IfcRelAggregates: 'part of',
+    IfcRelAssignsToGroup: 'grouped in',
     IfcRelContainedInSpatialStructure: 'contained in',
     IfcRelNests: 'nested in',
     IfcRelVoidsElement: 'voiding',
     IfcRelFillsElement: 'filling',
+    'IfcRelVoidsElement IfcRelFillsElement': 'connected through an opening to',
   },
+  /** A partOf without a relation: any partOf relation, followed recursively (#7401). */
+  anyRelation: 'part of',
 
   // ============================================================================
   // Constraint Descriptions
@@ -50,6 +56,8 @@ export const en = {
   constraints: {
     simpleValue: '"{value}"',
     pattern: 'matching pattern "{pattern}"',
+    /** Joins facets declared in the same `<xs:restriction>`, which are conjunctive. */
+    conjunction: '{first} and {second}',
     enumeration: {
       single: '"{value}"',
       multiple: 'one of [{values}]',
@@ -60,6 +68,21 @@ export const en = {
       atMost: 'at most {max}',
       greaterThan: 'greater than {min}',
       lessThan: 'less than {max}',
+      /** xs:length, xs:minLength and xs:maxLength: characters in the value's text. */
+      length: 'exactly {count} characters long',
+      minLength: 'at least {count} characters long',
+      maxLength: 'at most {count} characters long',
+      /** xs:totalDigits and xs:fractionDigits. */
+      totalDigits: 'at most {count} digits long',
+      fractionDigits: 'given to at most {count} decimal places',
+      /** The same five when the count is 1. */
+      lengthOne: 'exactly {count} character long',
+      minLengthOne: 'at least {count} character long',
+      maxLengthOne: 'at most {count} character long',
+      totalDigitsOne: 'at most {count} digit long',
+      fractionDigitsOne: 'given to at most {count} decimal place',
+      /** A facet whose value cannot be read; the restriction then rejects every value. */
+      unreadable: 'within a restriction that cannot be read ({facets})',
     },
   },
 
@@ -171,6 +194,7 @@ export const en = {
     propertyValueMismatch: 'Property "{pset}.{property}" is "{actual}", expected {expected}',
     propertyPatternMismatch: 'Property "{pset}.{property}" value "{actual}" does not match {expected}',
     propertyDatatypeMismatch: 'Property "{pset}.{property}" data type is "{actual}", expected {expected}',
+    propertyDatatypeUnknown: 'Property "{pset}.{property}" has no known data type, so it cannot be checked against {expected}',
     propertyOutOfBounds: 'Property "{pset}.{property}" value {actual} is out of range {expected}',
     propertyProhibited: 'Prohibited property "{pset}.{property}" exists with value "{actual}"',
 
@@ -181,9 +205,12 @@ export const en = {
     classificationValueMismatch: 'Classification code "{actual}" does not match expected {expected}',
     classificationValueMissingAvailable: 'Classification code {expected} not found. Available: {available}',
     classificationProhibited: 'Prohibited classification "{actual}" exists in system "{system}"',
+    classificationUnresolved: 'Entity is classified, but classification details cannot be read from this data source',
+    classificationPresenceUnresolved: 'Whether this entity is classified cannot be determined from this data source',
 
     // Material failures
     materialMissing: 'No material assigned',
+    materialUnresolved: 'Entity has a material, but its details cannot be read from this data source',
     materialValueMismatch: 'Material "{actual}" does not match expected {expected}',
     materialValueMissingAvailable: 'Material {expected} not found. Available: {available}',
     materialProhibited: 'Prohibited material "{actual}" is assigned',
@@ -239,6 +266,9 @@ export const en = {
     runValidation: 'Run validation',
     clearResults: 'Clear results',
   },
-};
 
-export type TranslationKey = keyof typeof en;
+  // ============================================================================
+  // IDS Document Audit
+  // ============================================================================
+  audit: auditEn,
+};

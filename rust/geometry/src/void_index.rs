@@ -11,87 +11,14 @@
 //! - RelatingBuildingElement: The host (wall, slab, beam, etc.)
 //! - RelatedOpeningElement: The opening (IfcOpeningElement)
 
-use ifc_lite_core::{EntityDecoder, EntityScanner, IfcType};
+mod aggregates;
+
+pub use aggregates::{
+    build_aggregate_children_index, compute_parts_to_skip, propagate_voids_to_parts,
+    propagate_voids_via_aggregates,
+};
+use ifc_lite_core::EntityDecoder;
 use rustc_hash::FxHashMap;
-
-/// Propagate void (opening) relationships from aggregate parents to their children.
-///
-/// In IFC, multilayer walls use `IfcRelAggregates` to decompose a parent `IfcWall`
-/// into child `IfcBuildingElementPart` entities (one per material layer). The
-/// `IfcRelVoidsElement` relationships reference the parent wall, but the individual
-/// layer parts also need void subtraction to cut windows/doors through each layer.
-///
-/// This function scans for `IfcRelAggregates` where the parent has voids and copies
-/// those void relationships to every child part that has geometry.
-pub fn propagate_voids_to_parts(
-    void_index: &mut FxHashMap<u32, Vec<u32>>,
-    content: &str,
-    decoder: &mut EntityDecoder,
-) {
-    let mut scanner = EntityScanner::new(content);
-    let mut propagations: Vec<(u32, Vec<u32>)> = Vec::new();
-
-    while let Some((id, type_name, start, end)) = scanner.next_entity() {
-        if type_name != "IFCRELAGGREGATES" {
-            continue;
-        }
-        let entity = match decoder.decode_at_with_id(id, start, end) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-
-        // IfcRelAggregates: attr 4 = RelatingObject, attr 5 = RelatedObjects
-        let parent_id = match entity.get_ref(4) {
-            Some(id) => id,
-            None => continue,
-        };
-
-        if !void_index.contains_key(&parent_id) {
-            continue;
-        }
-
-        let children_attr = match entity.get(5) {
-            Some(attr) => attr,
-            None => continue,
-        };
-        let children: Vec<u32> = match children_attr.as_list() {
-            Some(list) => list
-                .iter()
-                .filter_map(|item| item.as_entity_ref())
-                .collect(),
-            None => continue,
-        };
-
-        let mut eligible_children = Vec::new();
-        for child_id in children {
-            if let Ok(child) = decoder.decode_by_id(child_id) {
-                if child.ifc_type == IfcType::IfcBuildingElementPart {
-                    let has_repr = child.get(6).map(|a| !a.is_null()).unwrap_or(false);
-                    if has_repr {
-                        eligible_children.push(child_id);
-                    }
-                }
-            }
-        }
-
-        if !eligible_children.is_empty() {
-            propagations.push((parent_id, eligible_children));
-        }
-    }
-
-    for (parent_id, children) in propagations {
-        let parent_voids = match void_index.get(&parent_id) {
-            Some(v) => v.clone(),
-            None => continue,
-        };
-        for child_id in children {
-            void_index
-                .entry(child_id)
-                .or_default()
-                .extend(parent_voids.iter().copied());
-        }
-    }
-}
 
 /// Index mapping host elements to their voids
 ///
@@ -120,7 +47,10 @@ impl VoidIndex {
     /// Build void index from IFC content
     ///
     /// Scans the content for `IfcRelVoidsElement` entities and builds
-    /// the host-to-void mapping.
+    /// the host-to-void mapping with the production void fold
+    /// (`void_rels::for_each_void_rel`). Direct relationships only, in file
+    /// order: the index production cuts with (aggregate propagation plus
+    /// canonical opening order) is [`crate::void_index_from_content`].
     ///
     /// # Arguments
     /// * `content` - The raw IFC file content
@@ -128,27 +58,15 @@ impl VoidIndex {
     ///
     /// # Returns
     /// A populated VoidIndex
-    pub fn from_content(content: &str, decoder: &mut EntityDecoder) -> Self {
+    pub fn from_content<T>(content: &T, decoder: &mut EntityDecoder) -> Self
+    where
+        T: AsRef<[u8]> + ?Sized,
+    {
         let mut index = Self::new();
-        let mut scanner = EntityScanner::new(content);
-
-        while let Some((_id, type_name, start, end)) = scanner.next_entity() {
-            // Look for IfcRelVoidsElement relationships
-            if type_name == "IFCRELVOIDSELEMENT" {
-                if let Ok(entity) = decoder.decode_at(start, end) {
-                    // IfcRelVoidsElement structure:
-                    // #id = IFCRELVOIDSELEMENT(GlobalId, OwnerHistory, Name, Description,
-                    //                          RelatingBuildingElement, RelatedOpeningElement);
-                    // Indices: 0=GlobalId, 1=OwnerHistory, 2=Name, 3=Description,
-                    //          4=RelatingBuildingElement, 5=RelatedOpeningElement
-
-                    if let (Some(host_id), Some(void_id)) = (entity.get_ref(4), entity.get_ref(5)) {
-                        index.add_relationship(host_id, void_id);
-                    }
-                }
-            }
-        }
-
+        let (void_spans, _) = crate::void_rels::scan_rel_spans(content.as_ref(), true, false);
+        crate::void_rels::for_each_void_rel(&void_spans, decoder, |host_id, void_id| {
+            index.add_relationship(host_id, void_id);
+        });
         index
     }
 
@@ -237,150 +155,6 @@ impl Default for VoidIndex {
     }
 }
 
-/// Statistics about void distribution in a model
-#[derive(Debug, Clone)]
-pub struct VoidStatistics {
-    /// Total number of hosts with voids
-    pub hosts_with_voids: usize,
-    /// Total number of void relationships
-    pub total_voids: usize,
-    /// Maximum voids on a single host
-    pub max_voids_per_host: usize,
-    /// Average voids per host (that has voids)
-    pub avg_voids_per_host: f64,
-    /// Number of hosts with many voids (>10)
-    pub hosts_with_many_voids: usize,
-}
-
-impl VoidStatistics {
-    /// Compute statistics from a void index
-    pub fn from_index(index: &VoidIndex) -> Self {
-        let hosts_with_voids = index.host_count();
-        let total_voids = index.total_relationships();
-
-        let max_voids_per_host = index
-            .host_to_voids
-            .values()
-            .map(|v| v.len())
-            .max()
-            .unwrap_or(0);
-
-        let avg_voids_per_host = if hosts_with_voids > 0 {
-            total_voids as f64 / hosts_with_voids as f64
-        } else {
-            0.0
-        };
-
-        let hosts_with_many_voids = index
-            .host_to_voids
-            .values()
-            .filter(|v| v.len() > 10)
-            .count();
-
-        Self {
-            hosts_with_voids,
-            total_voids,
-            max_voids_per_host,
-            avg_voids_per_host,
-            hosts_with_many_voids,
-        }
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_void_index_basic() {
-        let mut index = VoidIndex::new();
-
-        // Add some relationships
-        index.add_relationship(100, 200);
-        index.add_relationship(100, 201);
-        index.add_relationship(101, 202);
-
-        // Test lookups
-        assert_eq!(index.get_voids(100), &[200, 201]);
-        assert_eq!(index.get_voids(101), &[202]);
-        assert!(index.get_voids(999).is_empty());
-
-        // Test reverse lookup
-        assert_eq!(index.get_host(200), Some(100));
-        assert_eq!(index.get_host(202), Some(101));
-        assert_eq!(index.get_host(999), None);
-
-        // Test counts
-        assert_eq!(index.void_count(100), 2);
-        assert_eq!(index.void_count(101), 1);
-        assert_eq!(index.host_count(), 2);
-        assert_eq!(index.total_relationships(), 3);
-    }
-
-    #[test]
-    fn test_void_index_has_voids() {
-        let mut index = VoidIndex::new();
-        index.add_relationship(100, 200);
-
-        assert!(index.has_voids(100));
-        assert!(!index.has_voids(999));
-    }
-
-    #[test]
-    fn test_void_index_is_void() {
-        let mut index = VoidIndex::new();
-        index.add_relationship(100, 200);
-
-        assert!(index.is_void(200));
-        assert!(!index.is_void(100));
-        assert!(!index.is_void(999));
-    }
-
-    #[test]
-    fn test_void_index_hosts_with_voids() {
-        let mut index = VoidIndex::new();
-        index.add_relationship(100, 200);
-        index.add_relationship(101, 201);
-        index.add_relationship(102, 202);
-
-        let hosts = index.hosts_with_voids();
-        assert_eq!(hosts.len(), 3);
-        assert!(hosts.contains(&100));
-        assert!(hosts.contains(&101));
-        assert!(hosts.contains(&102));
-    }
-
-    #[test]
-    fn test_void_statistics() {
-        let mut index = VoidIndex::new();
-
-        // Host 100 has 3 voids
-        index.add_relationship(100, 200);
-        index.add_relationship(100, 201);
-        index.add_relationship(100, 202);
-
-        // Host 101 has 1 void
-        index.add_relationship(101, 203);
-
-        let stats = VoidStatistics::from_index(&index);
-
-        assert_eq!(stats.hosts_with_voids, 2);
-        assert_eq!(stats.total_voids, 4);
-        assert_eq!(stats.max_voids_per_host, 3);
-        assert!((stats.avg_voids_per_host - 2.0).abs() < 0.01);
-        assert_eq!(stats.hosts_with_many_voids, 0);
-    }
-
-    #[test]
-    fn test_void_statistics_many_voids() {
-        let mut index = VoidIndex::new();
-
-        // Host 100 has 15 voids (> 10 threshold)
-        for i in 0..15 {
-            index.add_relationship(100, 200 + i);
-        }
-
-        let stats = VoidStatistics::from_index(&index);
-        assert_eq!(stats.hosts_with_many_voids, 1);
-    }
-}
+#[path = "void_index_tests.rs"]
+mod tests;

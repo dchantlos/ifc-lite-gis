@@ -9,8 +9,14 @@
  * viewer-specific types (PropertySet/QuantitySet with mutation tracking).
  */
 
-// Re-export core encoding functions from the package
-export { decodeIfcString, parsePropertyValue } from '@ifc-lite/encoding';
+// Re-export core encoding functions from the package.
+//
+// `decodeIfcString` is deliberately NOT re-exported. Everything the viewer
+// displays has already been decoded once, at the parse boundary, and correct
+// decoding is not idempotent — a second pass collapses `\\` again (#2323
+// follow-up). Anything that genuinely holds raw STEP bytes should import the
+// decoder from `@ifc-lite/encoding` directly and say why.
+export { parsePropertyValue } from '@ifc-lite/encoding';
 export type { ParsedPropertyValue } from '@ifc-lite/encoding';
 
 // ============================================================================
@@ -19,13 +25,22 @@ export type { ParsedPropertyValue } from '@ifc-lite/encoding';
 
 export interface PropertySet {
   name: string;
-  properties: Array<{ name: string; value: unknown; isMutated?: boolean }>;
+  globalId?: string;
+  /** `type` is the PropertyValueType (numeric enum) carried from the mutation
+   *  view so the inline editor knows e.g. an *unset* Boolean is still a Boolean
+   *  (it can't infer that from a null value alone). Optional — base/loaded
+   *  properties may omit it and fall back to value inference. */
+  properties: Array<{ name: string; value: unknown; isMutated?: boolean; type?: number; dataType?: string; unit?: string }>;
   isNewPset?: boolean;
+  /** A door or window lining / panel set: its values are attributes of the IFC record, so the card shows it read-only. */
+  predefined?: true;
   /** Where this property set originates from: 'instance' (occurrence) or 'type' (inherited from IfcTypeObject) */
   source?: 'instance' | 'type';
 }
 
 export interface QuantitySet {
   name: string;
-  quantities: Array<{ name: string; value: number; type: number }>;
+  /** The `IfcElementQuantity`'s GlobalId, when the set came from a file. */
+  globalId?: string;
+  quantities: ReturnType<typeof import('@ifc-lite/parser').extractQuantitiesOnDemand>[number]['quantities'];
 }

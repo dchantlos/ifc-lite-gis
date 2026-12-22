@@ -9,6 +9,8 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { TextAnnotation2D } from '@/store/slices/drawing2DSlice';
+import { useTranslation } from '@/i18n';
+import { Textarea } from '@/components/ui/textarea';
 
 interface TextAnnotationEditorProps {
   /** The text annotation being edited */
@@ -29,6 +31,7 @@ export function TextAnnotationEditor({
   onConfirm,
   onCancel,
 }: TextAnnotationEditorProps): React.ReactElement {
+  const { t } = useTranslation();
   const [text, setText] = useState(annotation.text);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   // Guard against blur firing during the initial click that created this editor.
@@ -78,6 +81,8 @@ export function TextAnnotationEditor({
   }, [text, annotation.id, onConfirm, onCancel]);
 
   return (
+    // The wrapper only stops canvas click placement; the textarea and buttons own keyboard interaction.
+    // eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions
     <div
       className="absolute z-20 pointer-events-auto"
       style={{
@@ -88,14 +93,15 @@ export function TextAnnotationEditor({
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
     >
-      <textarea
+      <Textarea
         ref={textareaRef}
         value={text}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={handleKeyDown}
         onBlur={handleBlur}
-        placeholder="Type annotation text..."
-        className="min-w-[120px] max-w-[300px] min-h-[32px] px-2 py-1 text-sm border-2 border-blue-500 rounded resize shadow-lg outline-none"
+        placeholder={t('textAnnotationEditor.placeholder')}
+        aria-label={t('textAnnotationEditor.inputLabel')}
+        className="min-h-8 w-auto min-w-30 max-w-75 resize rounded border-2 border-line-strong px-2 py-1 shadow-lg placeholder:text-current/50 focus-visible:ring-0"
         rows={2}
         style={{
           fontSize: annotation.fontSize,
@@ -104,8 +110,8 @@ export function TextAnnotationEditor({
           caretColor: '#000000',
         }}
       />
-      <div className="text-[10px] text-muted-foreground mt-0.5 bg-white/80 px-1 rounded">
-        Enter to confirm · Shift+Enter for newline · Esc to cancel
+      <div className="text-2xs text-muted-foreground mt-0.5 bg-popover/80 px-1 rounded">
+        {t('textAnnotationEditor.hint')}
       </div>
     </div>
   );

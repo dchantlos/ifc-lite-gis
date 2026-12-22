@@ -14,142 +14,24 @@
  */
 
 import type { StateCreator } from 'zustand';
-import type {
-  DrawingSheet,
-  TitleBlockField,
-  TitleBlockLogo,
-  RevisionEntry,
-  SheetCreationOptions,
-  FrameStyle,
-  TitleBlockLayout,
-  ScaleBarConfig,
-  NorthArrowConfig,
-  FrameMargins,
-  DrawingScale,
-} from '@ifc-lite/drawing-2d';
+import type { DrawingSheet } from '@ifc-lite/drawing-2d';
 import {
   PAPER_SIZE_REGISTRY,
   FRAME_PRESETS,
-  TITLE_BLOCK_PRESETS,
-  DEFAULT_TITLE_BLOCK_FIELDS,
-  DEFAULT_SCALE_BAR,
-  DEFAULT_NORTH_ARROW,
-  COMMON_SCALES,
   calculateViewportBounds,
   calculateOptimalScaleBarLength,
 } from '@ifc-lite/drawing-2d';
+import { nextSheetTemplateId } from './sheetSlice.persistence';
+import {
+  createDefaultSheet,
+  getClearedSheetState,
+  getDefaultState,
+  type SheetSlice,
+} from './sheetSlice.defaults.js';
+import { createSheetTitleBlockActions } from './sheetSlice.titleBlock.js';
 
-// ═══════════════════════════════════════════════════════════════════════════
-// STATE TYPES
-// ═══════════════════════════════════════════════════════════════════════════
-
-export interface SheetState {
-  /** Current active sheet configuration */
-  activeSheet: DrawingSheet | null;
-  /** Sheet enabled for export (vs raw drawing) */
-  sheetEnabled: boolean;
-  /** Sheet setup panel visibility */
-  sheetPanelVisible: boolean;
-  /** Title block editor visibility */
-  titleBlockEditorVisible: boolean;
-  /** Saved sheet templates */
-  savedSheetTemplates: DrawingSheet[];
-}
-
-export interface SheetSlice extends SheetState {
-  // Sheet Actions
-  createSheet: (options?: SheetCreationOptions) => void;
-  updateSheet: (updates: Partial<DrawingSheet>) => void;
-  clearSheet: () => void;
-  setSheetEnabled: (enabled: boolean) => void;
-  toggleSheetEnabled: () => void;
-
-  // Paper/Frame Actions
-  setPaperSize: (paperId: string) => void;
-  setFrameStyle: (style: FrameStyle) => void;
-  updateFrameMargins: (margins: Partial<FrameMargins>) => void;
-  setDrawingScale: (scale: DrawingScale) => void;
-
-  // Title Block Actions
-  setTitleBlockLayout: (layout: TitleBlockLayout) => void;
-  updateTitleBlockField: (fieldId: string, value: string) => void;
-  addTitleBlockField: (field: TitleBlockField) => void;
-  removeTitleBlockField: (fieldId: string) => void;
-  setTitleBlockLogo: (logo: TitleBlockLogo | null) => void;
-  addRevision: (revision: RevisionEntry) => void;
-  removeRevision: (index: number) => void;
-
-  // Scale Bar Actions
-  updateScaleBar: (updates: Partial<ScaleBarConfig>) => void;
-  toggleScaleBar: () => void;
-  autoCalculateScaleBar: () => void;
-
-  // North Arrow Actions
-  updateNorthArrow: (updates: Partial<NorthArrowConfig>) => void;
-  toggleNorthArrow: () => void;
-
-  // Panel Visibility
-  setSheetPanelVisible: (visible: boolean) => void;
-  toggleSheetPanel: () => void;
-  setTitleBlockEditorVisible: (visible: boolean) => void;
-  toggleTitleBlockEditor: () => void;
-
-  // Template Management
-  saveAsTemplate: (name: string) => void;
-  loadTemplate: (templateId: string) => void;
-  deleteTemplate: (templateId: string) => void;
-
-  // Auto-populate from model metadata
-  autoPopulateTitleBlock: (metadata: Record<string, unknown>) => void;
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// HELPER FUNCTIONS
-// ═══════════════════════════════════════════════════════════════════════════
-
-function createDefaultSheet(options?: SheetCreationOptions): DrawingSheet {
-  const paper = PAPER_SIZE_REGISTRY[options?.paperId || 'A3_LANDSCAPE'];
-  const frameStyle = (options?.frameStyle || 'professional') as FrameStyle;
-  const framePreset = FRAME_PRESETS[frameStyle];
-  const titleBlockLayout = (options?.titleBlockLayout || 'standard') as TitleBlockLayout;
-  const titleBlockPreset = TITLE_BLOCK_PRESETS[titleBlockLayout];
-  const scale = options?.scale || COMMON_SCALES.find((s) => s.factor === 100) || COMMON_SCALES[6];
-
-  const frame = { style: frameStyle, ...framePreset };
-  const titleBlock = {
-    ...titleBlockPreset,
-    fields: DEFAULT_TITLE_BLOCK_FIELDS.map((f) => ({ ...f })),
-    logo: null,
-  };
-
-  const viewportBounds = calculateViewportBounds(paper, frame, titleBlock);
-
-  return {
-    id: `sheet-${Date.now()}`,
-    name: 'Drawing Sheet',
-    paper,
-    frame,
-    titleBlock,
-    scaleBar: {
-      ...DEFAULT_SCALE_BAR,
-      totalLengthM: calculateOptimalScaleBarLength(scale.factor, viewportBounds.width * 0.3),
-    },
-    scale,
-    northArrow: { ...DEFAULT_NORTH_ARROW },
-    viewportBounds,
-    revisions: [],
-  };
-}
-
-function getDefaultState(): SheetState {
-  return {
-    activeSheet: null,
-    sheetEnabled: false,
-    sheetPanelVisible: false,
-    titleBlockEditorVisible: false,
-    savedSheetTemplates: [],
-  };
-}
+export type { SheetState, SheetSlice } from './sheetSlice.defaults.js';
+export { createDefaultSheet, getClearedSheetState } from './sheetSlice.defaults.js';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SLICE CREATOR
@@ -177,7 +59,9 @@ export const createSheetSlice: StateCreator<SheetSlice, [], [], SheetSlice> = (
     set({ activeSheet: { ...current, ...updates } });
   },
 
-  clearSheet: () => set(getDefaultState()),
+  // Resets the *active* sheet/panel state, not the user's saved template
+  // library — same explicit field list `sheetSlice.teardown.ts` uses.
+  clearSheet: () => set(getClearedSheetState()),
 
   setSheetEnabled: (enabled) => {
     if (enabled && !get().activeSheet) {
@@ -262,7 +146,11 @@ export const createSheetSlice: StateCreator<SheetSlice, [], [], SheetSlice> = (
     const current = get().activeSheet;
     if (!current) return;
 
-    // Auto-recalculate scale bar when scale changes
+    const fields = current.titleBlock.fields.map((field) =>
+      field.autoPopulate && field.autoPopulateSource === 'drawing.scale'
+        ? { ...field, value: `1:${scale.factor}` }
+        : field
+    );
     const optimalLength = calculateOptimalScaleBarLength(
       scale.factor,
       current.viewportBounds.width * 0.3
@@ -272,122 +160,8 @@ export const createSheetSlice: StateCreator<SheetSlice, [], [], SheetSlice> = (
       activeSheet: {
         ...current,
         scale,
-        scaleBar: {
-          ...current.scaleBar,
-          totalLengthM: optimalLength,
-        },
-      },
-    });
-
-    // Update scale field in title block
-    get().updateTitleBlockField('scale', `1:${scale.factor}`);
-  },
-
-  // ═══════════════════════════════════════════════════════════════════════════
-  // TITLE BLOCK ACTIONS
-  // ═══════════════════════════════════════════════════════════════════════════
-
-  setTitleBlockLayout: (layout) => {
-    const current = get().activeSheet;
-    if (!current) return;
-    const preset = TITLE_BLOCK_PRESETS[layout];
-    if (!preset) return;
-
-    const titleBlock = {
-      ...current.titleBlock,
-      ...preset,
-    };
-    const viewportBounds = calculateViewportBounds(
-      current.paper,
-      current.frame,
-      titleBlock
-    );
-    set({
-      activeSheet: {
-        ...current,
-        titleBlock,
-        viewportBounds,
-      },
-    });
-  },
-
-  updateTitleBlockField: (fieldId, value) => {
-    const current = get().activeSheet;
-    if (!current) return;
-
-    const fields = current.titleBlock.fields.map((f) =>
-      f.id === fieldId ? { ...f, value } : f
-    );
-    set({
-      activeSheet: {
-        ...current,
+        scaleBar: { ...current.scaleBar, totalLengthM: optimalLength },
         titleBlock: { ...current.titleBlock, fields },
-      },
-    });
-  },
-
-  addTitleBlockField: (field) => {
-    const current = get().activeSheet;
-    if (!current) return;
-
-    set({
-      activeSheet: {
-        ...current,
-        titleBlock: {
-          ...current.titleBlock,
-          fields: [...current.titleBlock.fields, field],
-        },
-      },
-    });
-  },
-
-  removeTitleBlockField: (fieldId) => {
-    const current = get().activeSheet;
-    if (!current) return;
-
-    set({
-      activeSheet: {
-        ...current,
-        titleBlock: {
-          ...current.titleBlock,
-          fields: current.titleBlock.fields.filter((f) => f.id !== fieldId),
-        },
-      },
-    });
-  },
-
-  setTitleBlockLogo: (logo) => {
-    const current = get().activeSheet;
-    if (!current) return;
-
-    set({
-      activeSheet: {
-        ...current,
-        titleBlock: { ...current.titleBlock, logo },
-      },
-    });
-  },
-
-  addRevision: (revision) => {
-    const current = get().activeSheet;
-    if (!current) return;
-
-    set({
-      activeSheet: {
-        ...current,
-        revisions: [revision, ...current.revisions],
-      },
-    });
-  },
-
-  removeRevision: (index) => {
-    const current = get().activeSheet;
-    if (!current) return;
-
-    set({
-      activeSheet: {
-        ...current,
-        revisions: current.revisions.filter((_, i) => i !== index),
       },
     });
   },
@@ -449,7 +223,8 @@ export const createSheetSlice: StateCreator<SheetSlice, [], [], SheetSlice> = (
     set({
       activeSheet: {
         ...current,
-        northArrow: { ...current.northArrow, ...updates },
+        // A rotation set here is the user's: a plan then stops following the model's TrueNorth (#12571).
+        northArrow: { ...current.northArrow, ...updates, ...(updates.rotation !== undefined ? { rotationManual: true } : {}) },
       },
     });
   },
@@ -486,10 +261,9 @@ export const createSheetSlice: StateCreator<SheetSlice, [], [], SheetSlice> = (
   saveAsTemplate: (name) => {
     const current = get().activeSheet;
     if (!current) return;
-
     const template: DrawingSheet = {
       ...current,
-      id: `template-${Date.now()}`,
+      id: nextSheetTemplateId(get().savedSheetTemplates),
       name,
     };
     set((s) => ({
@@ -518,48 +292,8 @@ export const createSheetSlice: StateCreator<SheetSlice, [], [], SheetSlice> = (
   },
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // AUTO-POPULATE
+  // TITLE BLOCK & AUTO-POPULATE ACTIONS
   // ═══════════════════════════════════════════════════════════════════════════
 
-  autoPopulateTitleBlock: (metadata) => {
-    const current = get().activeSheet;
-    if (!current) return;
-
-    const fields = current.titleBlock.fields.map((field) => {
-      if (!field.autoPopulate || !field.autoPopulateSource) return field;
-
-      // Handle special sources
-      if (field.autoPopulateSource === 'date.today') {
-        return { ...field, value: new Date().toLocaleDateString() };
-      }
-
-      if (field.autoPopulateSource === 'drawing.scale') {
-        return { ...field, value: `1:${current.scale.factor}` };
-      }
-
-      // Navigate metadata path
-      const path = field.autoPopulateSource.split('.');
-      let value: unknown = metadata;
-      for (const key of path) {
-        if (value && typeof value === 'object' && key in value) {
-          value = (value as Record<string, unknown>)[key];
-        } else {
-          value = undefined;
-          break;
-        }
-      }
-
-      if (typeof value === 'string') {
-        return { ...field, value };
-      }
-      return field;
-    });
-
-    set({
-      activeSheet: {
-        ...current,
-        titleBlock: { ...current.titleBlock, fields },
-      },
-    });
-  },
+  ...createSheetTitleBlockActions(set, get),
 });

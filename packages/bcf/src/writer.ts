@@ -8,25 +8,28 @@
  * Creates .bcfzip files from BCFProject structure
  */
 
-import JSZip from 'jszip';
 import type {
   BCFProject,
   BCFTopic,
-  BCFComment,
   BCFViewpoint,
-  BCFComponents,
-  BCFComponent,
-  BCFVisibility,
-  BCFColoring,
-  BCFPerspectiveCamera,
-  BCFOrthogonalCamera,
-  BCFLine,
-  BCFClippingPlane,
-  BCFBitmap,
-  BCFPoint,
-  BCFDirection,
 } from './types.js';
+import {
+  requireCameraChoice,
+  writeOrthogonalCamera,
+  writePerspectiveCamera,
+} from './writer-camera.js';
+import {
+  writeLine,
+  writeClippingPlane,
+  writeBitmap,
+} from './writer-markup-elements.js';
+import { escapeXml } from './xml-text.js';
 import { generateUuid } from '@ifc-lite/encoding';
+import { assertNoCaseOnlyGuidClashes, bcfGuid } from './xsd-guid.js';
+import { viewpointFileName, type ViewpointFileName } from './writer-viewpoint-filename.js';
+import { BcfArchive, sanitizeZipComponent } from './writer-archive.js';
+import { writeComponents } from './writer-components.js';
+import { resolveSnapshotBytes, snapshotExt, writeMarkupFile } from './writer-markup.js';
 
 /**
  * Write a BCFProject to a .bcfzip file
@@ -35,35 +38,46 @@ import { generateUuid } from '@ifc-lite/encoding';
  * @returns Blob containing the .bcfzip file
  */
 export async function writeBCF(project: BCFProject): Promise<Blob> {
-  const zip = new JSZip();
+  const zip = new BcfArchive();
 
   // Write version file
   writeVersionFile(zip, project.version);
 
   // Write project file (optional)
   if (project.projectId || project.name) {
-    writeProjectFile(zip, project);
+    writeProjectFile(zip, project, project.version);
   }
 
   // Write topics
-  for (const [guid, topic] of project.topics) {
-    await writeTopicFolder(zip, topic);
+  const usedFolderNames = new Set<string>();
+  assertNoCaseOnlyGuidClashes(project.topics.values(), project.version);
+  for (const topic of project.topics.values()) {
+    await writeTopicFolder(zip, topic, project.version, usedFolderNames);
   }
 
-  // Generate zip file
-  return zip.generateAsync({
-    type: 'blob',
-    compression: 'DEFLATE',
-    compressionOptions: { level: 6 },
-  });
+  return zip.toBlob();
 }
 
 /**
  * Write bcf.version file
  * Uses buildingSMART standard format with both xsi and xsd namespaces
+ *
+ * BCF 2.1's version.xsd declares `<DetailedVersion>` as an optional
+ * (minOccurs="0") child of `<Version>`. BCF 3.0's version.xsd redefines
+ * `<Version>` with ONLY a required `VersionId` attribute and no content
+ * model at all (empty content type) -- emitting `<DetailedVersion>` there,
+ * or even just the whitespace/newline of a non-self-closing `<Version>...
+ * </Version>` pair, produces "Character content is not allowed, because the
+ * content type is empty" (libxml2 treats incidental whitespace as character
+ * content against an empty content model). So for 3.0 the element must be
+ * self-closing with no child content at all, not merely omit DetailedVersion.
  */
-function writeVersionFile(zip: JSZip, version: '2.1' | '3.0'): void {
-  const content = `<?xml version="1.0" encoding="UTF-8"?>
+function writeVersionFile(zip: BcfArchive, version: '2.1' | '3.0'): void {
+  const content =
+    version === '3.0'
+      ? `<?xml version="1.0" encoding="UTF-8"?>
+<Version xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" VersionId="${version}"/>`
+      : `<?xml version="1.0" encoding="UTF-8"?>
 <Version xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" VersionId="${version}">
   <DetailedVersion>${version}</DetailedVersion>
 </Version>`;
@@ -74,170 +88,128 @@ function writeVersionFile(zip: JSZip, version: '2.1' | '3.0'): void {
 /**
  * Write project.bcfp file
  * Uses buildingSMART standard format
+ *
+ * The root element is renamed between versions: 2.1's project.xsd declares
+ * root element `<ProjectExtension>` as the sequence `Project?`,
+ * `ExtensionSchema` -- where `ExtensionSchema` is an `xs:anyURI` with no
+ * `minOccurs`, so it is REQUIRED; 3.0's project.xsd instead declares root
+ * element `<ProjectInfo>` containing just a required `<Project>`, and has no
+ * `ProjectExtension`/`ExtensionSchema` concept at all. The inner
+ * `<Project ProjectId="...">`/`<Name>` shape is unchanged between versions.
+ *
+ * `<ExtensionSchema>` used to be omitted entirely, which made `project.bcfp`
+ * fail 2.1 validation ("Element 'ProjectExtension': Missing child element(s).
+ * Expected is ( ExtensionSchema )") in EVERY 2.1 archive this package writes
+ * -- 2.1 is the default version and `createBCFProject` always sets a project
+ * id, so the file is always present. It is now emitted empty. An empty
+ * `xs:anyURI` is a valid instance of the type (verified against the vendored
+ * schema), and it is the honest value here: this writer ships no
+ * `extensions.xsd`, and `BCFProject.extensions` is not serialized, so there is
+ * no extension schema to point at. Naming a file we do not write would trade
+ * the schema error for a dangling reference; omitting the element keeps the
+ * schema error. Empty does neither.
  */
-function writeProjectFile(zip: JSZip, project: BCFProject): void {
+function writeProjectFile(zip: BcfArchive, project: BCFProject, version: '2.1' | '3.0'): void {
   const projectId = project.projectId || generateUuid();
   const nameElement = project.name ? `\n    <Name>${escapeXml(project.name)}</Name>` : '';
+  const rootElement = version === '3.0' ? 'ProjectInfo' : 'ProjectExtension';
+  const extensionSchema = version === '3.0' ? '' : '\n  <ExtensionSchema/>';
 
   const content = `<?xml version="1.0" encoding="UTF-8"?>
-<ProjectExtension xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
-  <Project ProjectId="${projectId}">${nameElement}
-  </Project>
-</ProjectExtension>`;
+<${rootElement} xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <Project ProjectId="${escapeXml(projectId)}">${nameElement}
+  </Project>${extensionSchema}
+</${rootElement}>`;
 
   zip.file('project.bcfp', content);
 }
 
-/**
- * Write a topic folder with all its contents
- */
-async function writeTopicFolder(zip: JSZip, topic: BCFTopic): Promise<void> {
-  const folder = zip.folder(topic.guid);
-  if (!folder) return;
+/** Write a topic folder with all its contents. */
+async function writeTopicFolder(
+  zip: BcfArchive,
+  topic: BCFTopic,
+  version: '2.1' | '3.0',
+  usedFolderNames: Set<string>,
+): Promise<void> {
+  const folderName = sanitizeZipComponent(bcfGuid(topic.guid, version), usedFolderNames, 'topic');
+
+  // Sanitize each viewpoint GUID once, up front, so the markup <Viewpoint>
+  // reference (written below) and the zip entry (written in
+  // writeViewpointFiles) always agree on the same file name. A topic-scoped
+  // usedNames set disambiguates viewpoint GUIDs that sanitize identically,
+  // the same way topic folders are disambiguated above.
+  const usedViewpointNames = new Set<string>();
+  const viewpointBaseNames = topic.viewpoints.map((vp) =>
+    sanitizeZipComponent(bcfGuid(vp.guid, version), usedViewpointNames, 'viewpoint'),
+  );
+
+  // Derive the actual archive file names ONCE, so viewpointXml (markup) and
+  // writeViewpointFiles (archive entry) can never disagree (#3612).
+  const viewpointFileNames = viewpointBaseNames.map((baseName, i) => viewpointFileName(baseName, i));
+
+  // Resolve each viewpoint's snapshot ONCE, before markup.bcf is written, so
+  // the `<Snapshot>` reference and the archive entry it names are driven off
+  // the SAME decode attempt and can never disagree (#3962): previously the
+  // reference was written based on `viewpoint.snapshot`/`snapshotData`'s mere
+  // presence, and the actual file write -- which could fail decoding a
+  // malformed `data:` URL -- happened later, independently.
+  const snapshotBytes = topic.viewpoints.map((vp) => resolveSnapshotBytes(vp));
 
   // Write markup.bcf
-  writeMarkupFile(folder, topic);
+  writeMarkupFile(zip, folderName, topic, version, viewpointFileNames, snapshotBytes);
 
   // Write viewpoints
   for (let i = 0; i < topic.viewpoints.length; i++) {
-    const viewpoint = topic.viewpoints[i];
-    const isDefault = i === 0;
-    await writeViewpointFiles(folder, viewpoint, isDefault);
+    await writeViewpointFiles(zip, folderName, topic.viewpoints[i], viewpointFileNames[i], version, snapshotBytes[i]);
   }
-}
-
-/**
- * Write markup.bcf file
- * Uses buildingSMART standard format
- */
-function writeMarkupFile(folder: JSZip, topic: BCFTopic): void {
-  let content = `<?xml version="1.0" encoding="UTF-8"?>
-<Markup xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
-  <Topic Guid="${topic.guid}"${topic.topicType ? ` TopicType="${escapeXml(topic.topicType)}"` : ''}${topic.topicStatus ? ` TopicStatus="${escapeXml(topic.topicStatus)}"` : ''}>
-    <Title>${escapeXml(topic.title)}</Title>`;
-
-  if (topic.description) {
-    content += `\n    <Description>${escapeXml(topic.description)}</Description>`;
-  }
-
-  if (topic.priority) {
-    content += `\n    <Priority>${escapeXml(topic.priority)}</Priority>`;
-  }
-
-  if (topic.index !== undefined) {
-    content += `\n    <Index>${topic.index}</Index>`;
-  }
-
-  content += `\n    <CreationDate>${topic.creationDate}</CreationDate>`;
-  content += `\n    <CreationAuthor>${escapeXml(topic.creationAuthor)}</CreationAuthor>`;
-
-  if (topic.modifiedDate) {
-    content += `\n    <ModifiedDate>${topic.modifiedDate}</ModifiedDate>`;
-    // BCF spec requires ModifiedAuthor when ModifiedDate is present
-    const modifiedAuthor = topic.modifiedAuthor || topic.creationAuthor;
-    content += `\n    <ModifiedAuthor>${escapeXml(modifiedAuthor)}</ModifiedAuthor>`;
-  }
-
-  if (topic.dueDate) {
-    content += `\n    <DueDate>${topic.dueDate}</DueDate>`;
-  }
-
-  if (topic.assignedTo) {
-    content += `\n    <AssignedTo>${escapeXml(topic.assignedTo)}</AssignedTo>`;
-  }
-
-  if (topic.stage) {
-    content += `\n    <Stage>${escapeXml(topic.stage)}</Stage>`;
-  }
-
-  if (topic.labels && topic.labels.length > 0) {
-    for (const label of topic.labels) {
-      content += `\n    <Labels>${escapeXml(label)}</Labels>`;
-    }
-  }
-
-  if (topic.relatedTopics && topic.relatedTopics.length > 0) {
-    for (const relatedGuid of topic.relatedTopics) {
-      content += `\n    <RelatedTopic Guid="${relatedGuid}"/>`;
-    }
-  }
-
-  content += `\n  </Topic>`;
-
-  // Write viewpoint references
-  for (let i = 0; i < topic.viewpoints.length; i++) {
-    const viewpoint = topic.viewpoints[i];
-    // Use standard buildingSMART naming convention: Viewpoint_<guid>.bcfv
-    const filename = `Viewpoint_${viewpoint.guid}.bcfv`;
-    const snapshotName = `Snapshot_${viewpoint.guid}.png`;
-
-    content += `\n  <Viewpoints Guid="${viewpoint.guid}">`;
-    content += `\n    <Viewpoint>${filename}</Viewpoint>`;
-    if (viewpoint.snapshot || viewpoint.snapshotData) {
-      content += `\n    <Snapshot>${snapshotName}</Snapshot>`;
-    }
-    content += `\n  </Viewpoints>`;
-  }
-
-  // Write comments
-  for (const comment of topic.comments) {
-    content += `\n  <Comment Guid="${comment.guid}">`;
-    content += `\n    <Date>${comment.date}</Date>`;
-    content += `\n    <Author>${escapeXml(comment.author)}</Author>`;
-    content += `\n    <Comment>${escapeXml(comment.comment)}</Comment>`;
-    if (comment.viewpointGuid) {
-      content += `\n    <Viewpoint Guid="${comment.viewpointGuid}"/>`;
-    }
-    if (comment.modifiedDate) {
-      content += `\n    <ModifiedDate>${comment.modifiedDate}</ModifiedDate>`;
-    }
-    if (comment.modifiedAuthor) {
-      content += `\n    <ModifiedAuthor>${escapeXml(comment.modifiedAuthor)}</ModifiedAuthor>`;
-    }
-    content += `\n  </Comment>`;
-  }
-
-  content += `\n</Markup>`;
-
-  folder.file('markup.bcf', content);
 }
 
 /**
  * Write viewpoint files (bcfv and snapshot)
  */
 async function writeViewpointFiles(
-  folder: JSZip,
+  zip: BcfArchive, folderName: string,
   viewpoint: BCFViewpoint,
-  _isDefault: boolean
+  fileNames: ViewpointFileName,
+  version: '2.1' | '3.0',
+  snapshot: Uint8Array | undefined,
 ): Promise<void> {
-  // Use standard buildingSMART naming convention: Viewpoint_<guid>.bcfv
-  const filename = `Viewpoint_${viewpoint.guid}.bcfv`;
-  const snapshotName = `Snapshot_${viewpoint.guid}.png`;
+  // Shared viewpointFileName() result (#3612) -- the SAME one the caller
+  // wrote into the markup reference, so the two can never disagree.
+  const filename = fileNames.viewpointFile;
+  const snapshotName = `${fileNames.snapshotBase}.${snapshotExt(viewpoint)}`;
 
   // Write viewpoint XML - use buildingSMART standard format
   let content = `<?xml version="1.0" encoding="UTF-8"?>
-<VisualizationInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" Guid="${viewpoint.guid}">`;
+<VisualizationInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" Guid="${escapeXml(bcfGuid(viewpoint.guid, version))}">`;
 
   // Write components
   if (viewpoint.components) {
-    content += writeComponents(viewpoint.components);
+    content += writeComponents(viewpoint.components, version);
   }
 
-  // Write perspective camera
-  if (viewpoint.perspectiveCamera) {
-    content += writePerspectiveCamera(viewpoint.perspectiveCamera);
-  }
+  // Every number below reaches an XSD numeric type, so each goes through
+  // `numeric.ts`'s write-side guards; `where` is what puts the offending
+  // viewpoint's guid in the error, as the camera checks already do.
+  const where = `viewpoint "${viewpoint.guid}"`;
 
-  // Write orthogonal camera
+  // Write the cameras. ORTHOGONAL FIRST -- see requireCameraChoice for why the
+  // order is not free, and for the 3.0 cardinality rule enforced here.
+  requireCameraChoice(viewpoint, version);
+
   if (viewpoint.orthogonalCamera) {
-    content += writeOrthogonalCamera(viewpoint.orthogonalCamera);
+    content += writeOrthogonalCamera(viewpoint.orthogonalCamera, version, viewpoint.guid);
+  }
+
+  if (viewpoint.perspectiveCamera) {
+    content += writePerspectiveCamera(viewpoint.perspectiveCamera, version, viewpoint.guid);
   }
 
   // Write lines
   if (viewpoint.lines && viewpoint.lines.length > 0) {
     content += `\n  <Lines>`;
     for (const line of viewpoint.lines) {
-      content += writeLine(line);
+      content += writeLine(line, where);
     }
     content += `\n  </Lines>`;
   }
@@ -246,282 +218,43 @@ async function writeViewpointFiles(
   if (viewpoint.clippingPlanes && viewpoint.clippingPlanes.length > 0) {
     content += `\n  <ClippingPlanes>`;
     for (const plane of viewpoint.clippingPlanes) {
-      content += writeClippingPlane(plane);
+      content += writeClippingPlane(plane, where);
     }
     content += `\n  </ClippingPlanes>`;
   }
 
   // Write bitmaps
+  //
+  // The wrapper and inner shape both change between versions (v2_1/visinfo.xsd
+  // vs v3_0/visinfo.xsd):
+  // - 2.1: `<Bitmap>` entries sit DIRECTLY under `<VisualizationInfo>`, no
+  //   wrapping element (there is no `<Bitmaps>` in the 2.1 schema at all).
+  // - 3.0: entries are wrapped in a `<Bitmaps>` container.
+  // See {@link writeBitmap} for the further divergence inside each entry.
   if (viewpoint.bitmaps && viewpoint.bitmaps.length > 0) {
-    content += `\n  <Bitmaps>`;
-    for (const bitmap of viewpoint.bitmaps) {
-      content += writeBitmap(bitmap);
+    if (version === '3.0') {
+      content += `\n  <Bitmaps>`;
+      for (const bitmap of viewpoint.bitmaps) {
+        content += writeBitmap(bitmap, version, where);
+      }
+      content += `\n  </Bitmaps>`;
+    } else {
+      for (const bitmap of viewpoint.bitmaps) {
+        content += writeBitmap(bitmap, version, where);
+      }
     }
-    content += `\n  </Bitmaps>`;
   }
 
   content += `\n</VisualizationInfo>`;
 
-  folder.file(filename, content);
+  zip.file(`${folderName}/${filename}`, content);
 
-  // Write snapshot
-  if (viewpoint.snapshotData) {
-    folder.file(snapshotName, viewpoint.snapshotData);
-  } else if (viewpoint.snapshot && viewpoint.snapshot.startsWith('data:')) {
-    // Convert data URL to binary
-    const base64Data = viewpoint.snapshot.split(',')[1];
-    const binaryString = atob(base64Data);
-    const bytes = new Uint8Array(binaryString.length);
-    for (let i = 0; i < binaryString.length; i++) {
-      bytes[i] = binaryString.charCodeAt(i);
-    }
-    folder.file(snapshotName, bytes);
+  // Write the snapshot the caller already resolved (see writeTopicFolder /
+  // resolveSnapshotBytes) -- this function no longer decodes the `data:` URL
+  // itself, so it can never write a file that the markup reference (written
+  // earlier, off the same resolution) disagrees with (#3962).
+  if (snapshot !== undefined) {
+    zip.file(`${folderName}/${snapshotName}`, snapshot);
   }
 }
 
-/**
- * Write components XML
- *
- * BCF 2.1 schema order (MUST follow this order):
- * 1. ViewSetupHints (optional)
- * 2. Selection (optional)
- * 3. Visibility (REQUIRED)
- * 4. Coloring (optional)
- */
-function writeComponents(components: BCFComponents): string {
-  let content = `\n  <Components>`;
-
-  // 1. Write ViewSetupHints (if present in visibility)
-  if (components.visibility?.viewSetupHints) {
-    const hints = components.visibility.viewSetupHints;
-    content += `\n    <ViewSetupHints`;
-    if (hints.spacesVisible !== undefined) {
-      content += ` SpacesVisible="${hints.spacesVisible}"`;
-    }
-    if (hints.spaceBoundariesVisible !== undefined) {
-      content += ` SpaceBoundariesVisible="${hints.spaceBoundariesVisible}"`;
-    }
-    if (hints.openingsVisible !== undefined) {
-      content += ` OpeningsVisible="${hints.openingsVisible}"`;
-    }
-    content += `/>`;
-  }
-
-  // 2. Write selection (before visibility per schema)
-  if (components.selection && components.selection.length > 0) {
-    content += `\n    <Selection>`;
-    for (const component of components.selection) {
-      content += writeComponent(component);
-    }
-    content += `\n    </Selection>`;
-  }
-
-  // 3. Write visibility (REQUIRED by schema)
-  content += writeVisibility(components.visibility);
-
-  // 4. Write coloring
-  if (components.coloring && components.coloring.length > 0) {
-    content += `\n    <Coloring>`;
-    for (const coloring of components.coloring) {
-      content += writeColoringEntry(coloring);
-    }
-    content += `\n    </Coloring>`;
-  }
-
-  content += `\n  </Components>`;
-  return content;
-}
-
-/**
- * Write visibility XML
- *
- * Per BCF 2.1 schema:
- * - Visibility is REQUIRED inside Components
- * - DefaultVisibility attribute defaults to false
- * - Exceptions contains Component elements (entities to show/hide opposite of default)
- * - ViewSetupHints is NOT inside Visibility (moved to Components level)
- */
-function writeVisibility(visibility: BCFVisibility | undefined): string {
-  // Default visibility to true (show all) if not specified
-  const defaultVis = visibility?.defaultVisibility ?? true;
-
-  let content = `\n    <Visibility DefaultVisibility="${defaultVis}">`;
-
-  if (visibility?.exceptions && visibility.exceptions.length > 0) {
-    content += `\n      <Exceptions>`;
-    for (const component of visibility.exceptions) {
-      content += writeComponent(component, '        ');
-    }
-    content += `\n      </Exceptions>`;
-  }
-
-  content += `\n    </Visibility>`;
-  return content;
-}
-
-/**
- * Write a single component XML
- *
- * Per BCF 2.1 schema:
- * - IfcGuid is an ATTRIBUTE (required for IFC objects)
- * - OriginatingSystem is a child ELEMENT (optional)
- * - AuthoringToolId is a child ELEMENT (optional)
- */
-function writeComponent(component: BCFComponent, indent = '      '): string {
-  const hasChildren = component.originatingSystem || component.authoringToolId;
-
-  let content = `\n${indent}<Component`;
-
-  if (component.ifcGuid) {
-    content += ` IfcGuid="${component.ifcGuid}"`;
-  }
-
-  if (hasChildren) {
-    content += `>`;
-    if (component.originatingSystem) {
-      content += `\n${indent}  <OriginatingSystem>${escapeXml(component.originatingSystem)}</OriginatingSystem>`;
-    }
-    if (component.authoringToolId) {
-      content += `\n${indent}  <AuthoringToolId>${escapeXml(component.authoringToolId)}</AuthoringToolId>`;
-    }
-    content += `\n${indent}</Component>`;
-  } else {
-    content += `/>`;
-  }
-
-  return content;
-}
-
-/**
- * Write coloring entry XML
- */
-function writeColoringEntry(coloring: BCFColoring): string {
-  let content = `\n      <Color Color="${coloring.color}">`;
-  for (const component of coloring.components) {
-    content += writeComponent(component, '        ');
-  }
-  content += `\n      </Color>`;
-  return content;
-}
-
-/**
- * Write perspective camera XML
- */
-function writePerspectiveCamera(camera: BCFPerspectiveCamera): string {
-  return `\n  <PerspectiveCamera>
-    <CameraViewPoint>
-      <X>${camera.cameraViewPoint.x}</X>
-      <Y>${camera.cameraViewPoint.y}</Y>
-      <Z>${camera.cameraViewPoint.z}</Z>
-    </CameraViewPoint>
-    <CameraDirection>
-      <X>${camera.cameraDirection.x}</X>
-      <Y>${camera.cameraDirection.y}</Y>
-      <Z>${camera.cameraDirection.z}</Z>
-    </CameraDirection>
-    <CameraUpVector>
-      <X>${camera.cameraUpVector.x}</X>
-      <Y>${camera.cameraUpVector.y}</Y>
-      <Z>${camera.cameraUpVector.z}</Z>
-    </CameraUpVector>
-    <FieldOfView>${camera.fieldOfView}</FieldOfView>
-  </PerspectiveCamera>`;
-}
-
-/**
- * Write orthogonal camera XML
- */
-function writeOrthogonalCamera(camera: BCFOrthogonalCamera): string {
-  return `\n  <OrthogonalCamera>
-    <CameraViewPoint>
-      <X>${camera.cameraViewPoint.x}</X>
-      <Y>${camera.cameraViewPoint.y}</Y>
-      <Z>${camera.cameraViewPoint.z}</Z>
-    </CameraViewPoint>
-    <CameraDirection>
-      <X>${camera.cameraDirection.x}</X>
-      <Y>${camera.cameraDirection.y}</Y>
-      <Z>${camera.cameraDirection.z}</Z>
-    </CameraDirection>
-    <CameraUpVector>
-      <X>${camera.cameraUpVector.x}</X>
-      <Y>${camera.cameraUpVector.y}</Y>
-      <Z>${camera.cameraUpVector.z}</Z>
-    </CameraUpVector>
-    <ViewToWorldScale>${camera.viewToWorldScale}</ViewToWorldScale>
-  </OrthogonalCamera>`;
-}
-
-/**
- * Write line XML
- */
-function writeLine(line: BCFLine): string {
-  return `\n    <Line>
-      <StartPoint>
-        <X>${line.startPoint.x}</X>
-        <Y>${line.startPoint.y}</Y>
-        <Z>${line.startPoint.z}</Z>
-      </StartPoint>
-      <EndPoint>
-        <X>${line.endPoint.x}</X>
-        <Y>${line.endPoint.y}</Y>
-        <Z>${line.endPoint.z}</Z>
-      </EndPoint>
-    </Line>`;
-}
-
-/**
- * Write clipping plane XML
- */
-function writeClippingPlane(plane: BCFClippingPlane): string {
-  return `\n    <ClippingPlane>
-      <Location>
-        <X>${plane.location.x}</X>
-        <Y>${plane.location.y}</Y>
-        <Z>${plane.location.z}</Z>
-      </Location>
-      <Direction>
-        <X>${plane.direction.x}</X>
-        <Y>${plane.direction.y}</Y>
-        <Z>${plane.direction.z}</Z>
-      </Direction>
-    </ClippingPlane>`;
-}
-
-/**
- * Write bitmap XML
- */
-function writeBitmap(bitmap: BCFBitmap): string {
-  return `\n    <Bitmap>
-      <Format>${bitmap.format}</Format>
-      <Reference>${escapeXml(bitmap.reference)}</Reference>
-      <Location>
-        <X>${bitmap.location.x}</X>
-        <Y>${bitmap.location.y}</Y>
-        <Z>${bitmap.location.z}</Z>
-      </Location>
-      <Normal>
-        <X>${bitmap.normal.x}</X>
-        <Y>${bitmap.normal.y}</Y>
-        <Z>${bitmap.normal.z}</Z>
-      </Normal>
-      <Up>
-        <X>${bitmap.up.x}</X>
-        <Y>${bitmap.up.y}</Y>
-        <Z>${bitmap.up.z}</Z>
-      </Up>
-      <Height>${bitmap.height}</Height>
-    </Bitmap>`;
-}
-
-/**
- * Escape XML special characters
- */
-function escapeXml(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}

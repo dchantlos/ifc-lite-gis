@@ -8,10 +8,12 @@
  * Generate lightweight LOD artifacts from an IFC file.
  */
 
-import { readFile, writeFile } from 'node:fs/promises';
+import { guardOutputs } from '../same-file.js';
+import { writeFile } from 'node:fs/promises';
 import { extname } from 'node:path';
-import { generateLod0, generateLod1, type GenerateLod1Options } from '@ifc-lite/export';
-import { getFlag, hasFlag, fatal, printJson, writeOutput } from '../output.js';
+import { generateLod0, generateLod1 } from '@ifc-lite/export';
+import { getFlag, hasFlag, fatal, printJson, writeOutput, routeConsoleDiagnosticsToStderr, positionals } from '../output.js';
+import { localModelPath, readModelInput } from '../model-input.js';
 
 type LodLevel = '0' | '1';
 
@@ -29,28 +31,26 @@ function parseLevel(value: string | undefined): LodLevel {
   return level;
 }
 
-function parseQuality(value: string | undefined): GenerateLod1Options['quality'] {
-  if (!value) return undefined;
-  // Keep the CLI's user-facing quality vocabulary while accepting the generator terms too.
-  if (value === 'low' || value === 'fast') return 'fast' as GenerateLod1Options['quality'];
-  if (value === 'medium' || value === 'balanced') return 'balanced' as GenerateLod1Options['quality'];
-  if (value === 'high') return 'high' as GenerateLod1Options['quality'];
-  fatal(`Invalid --quality "${value}". Supported values: low, medium, high, fast, balanced`);
-}
+/** Flags that take a value: the value is never the model path (`--out x.ifc m.ifc`). */
+const LOD_VALUE_FLAGS = new Set(['--level', '--meta', '--out']);
 
 export async function lodCommand(args: string[]): Promise<void> {
-  const filePath = args.find(arg => !arg.startsWith('-'));
+  // stdout carries this command's payload, so redirect console diagnostics
+  // BEFORE the first parse/geometry init (see the function's own docstring).
+  routeConsoleDiagnosticsToStderr();
+  const [filePath] = positionals(args, LOD_VALUE_FLAGS);
   if (!filePath) {
-    fatal('Usage: ifc-lite lod <file.ifc> --level 0|1 [--out file] [--meta file] [--quality low|medium|high] [--json]');
+    fatal('Usage: ifc-lite lod <file.ifc> --level 0|1 [--out file] [--meta file] [--json]');
   }
 
   const level = parseLevel(getFlag(args, '--level'));
   const outPath = getFlag(args, '--out');
   const metaPath = getFlag(args, '--meta');
   const jsonOutput = hasFlag(args, '--json');
-  const quality = parseQuality(getFlag(args, '--quality'));
 
-  const input = await readFile(filePath);
+  const resolvedMetaPath = level === '1' && outPath ? metaPath ?? inferMetaPath(outPath) : undefined;
+  guardOutputs([localModelPath(filePath)], { '--out': outPath, '--meta': resolvedMetaPath });
+  const input = (await readModelInput(filePath)).bytes;
   const bytes = input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength) as ArrayBuffer;
 
   if (level === '0') {
@@ -60,11 +60,13 @@ export async function lodCommand(args: string[]): Promise<void> {
     if (outPath) await writeOutput(content, outPath);
     else process.stdout.write(content + '\n');
 
-    if (jsonOutput) {
+    // Without --out the LOD0 document itself is stdout's JSON; a second
+    // summary document after it would make the stream unparseable.
+    if (jsonOutput && outPath) {
       printJson({
         level: 0,
         file: filePath,
-        output: outPath ?? null,
+        output: outPath,
         elementCount: lod0.elements.length,
       });
     } else {
@@ -73,12 +75,11 @@ export async function lodCommand(args: string[]): Promise<void> {
     return;
   }
 
-  if (!outPath) {
+  if (!outPath || resolvedMetaPath === undefined) {
     fatal('--out is required for LOD1 output');
   }
 
-  const result = await generateLod1(bytes, { quality });
-  const resolvedMetaPath = metaPath ?? inferMetaPath(outPath);
+  const result = await generateLod1(bytes);
 
   await writeFile(outPath, result.glb);
   await writeFile(resolvedMetaPath, JSON.stringify(result.meta, null, 2), 'utf-8');

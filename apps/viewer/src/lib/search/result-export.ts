@@ -10,6 +10,10 @@
  * the same module but isolated from the formatters.
  */
 
+import { trackExportCompleted } from '@/lib/analytics';
+import { escapeCsvCell as escapeCsvCellShared } from '@ifc-lite/export';
+import { downloadFile, sanitizeFilename } from '../export/download.js';
+
 export interface ExportResult {
   columns: string[];
   rows: unknown[][];
@@ -32,13 +36,16 @@ function cellToString(v: unknown): string {
   }
 }
 
-/** RFC-4180-style escaping: quote any cell containing comma, quote, or
- *  newline; double-up embedded quotes inside the wrapped cell. */
+/** RFC-4180 quoting + the CWE-1236 formula-injection guard.
+ *
+ *  Delegates to `@ifc-lite/export`'s single escaper — the copy that used to
+ *  live here bought its invisible-handling by DELETING the leading run of
+ *  `\p{Cf}\p{Z}`. `\p{Z}` includes U+0020, so every exported cell silently lost
+ *  its leading spaces, against RFC 4180 §2.4 ("Spaces are considered part of a
+ *  field and should not be ignored"). The shared escaper looks *past* the run
+ *  instead of removing it, guarding the same payloads without touching data. */
 function escapeCsvCell(raw: string): string {
-  if (raw.length === 0) return '';
-  const needsQuotes = raw.includes(',') || raw.includes('"') || raw.includes('\n') || raw.includes('\r');
-  if (!needsQuotes) return raw;
-  return `"${raw.replace(/"/g, '""')}"`;
+  return escapeCsvCellShared(raw, { delimiter: ',' });
 }
 
 /** Serialize a result set to CSV (UTF-8). Trailing newline included. */
@@ -69,36 +76,20 @@ export function formatJson(result: ExportResult): string {
   return JSON.stringify(out, null, 2);
 }
 
-/** Sanitise a stem for use as a download filename — strip path-unsafe
- *  characters, fall back to `query`. */
-function sanitiseFilenameStem(stem: string): string {
-  const cleaned = stem.replace(/[^a-zA-Z0-9_\-]+/g, '_').replace(/^_+|_+$/g, '');
-  return cleaned.length > 0 ? cleaned.slice(0, 60) : 'query';
-}
-
-/** Build the `Blob` + temporary `<a>` download flow for a result. The
- *  caller passes a "stem" that becomes the filename root (`stem.csv`).
- *  Browser-only — does nothing useful when `document` is missing. */
+/** Build the `Blob` + download flow for a result. The caller passes a "stem"
+ *  that becomes the filename root (`stem.csv`). Browser-only — does nothing
+ *  useful when `document` is missing. */
 export function downloadResult(
   result: ExportResult,
   format: 'csv' | 'json',
   filenameStem = 'ifc-query',
 ): void {
-  if (typeof document === 'undefined' || typeof URL === 'undefined') return;
-
   const content = format === 'csv' ? formatCsv(result) : formatJson(result);
   const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${sanitiseFilenameStem(filenameStem)}.${format}`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  const name = sanitizeFilename(filenameStem, { fallback: 'query' });
+  downloadFile(content, `${name}.${format}`, mime);
+  trackExportCompleted({ format, surface: 'search_panel' });
 }
 
 /** Exposed for tests. */
-export const __internal = { escapeCsvCell, cellToString, sanitiseFilenameStem };
+export const __internal = { escapeCsvCell, cellToString };

@@ -6,111 +6,55 @@
  * Shared types for the viewer store
  */
 
-// ============================================================================
-// Measurement Types
-// ============================================================================
+import type { MeshData } from '@ifc-lite/geometry';
+import type { InteractionMode as ControlsMode } from '@ifc-lite/renderer';
+import type { AuthoringOverlayChannel } from './federation-types.js';
 
-export interface MeasurePoint {
-  x: number;
-  y: number;
-  z: number;
-  screenX: number;
-  screenY: number;
-}
+export {
+  ANGLE_REQUIRED_PICKS,
+  type ActiveAngle,
+  type ActiveMeasurement,
+  type ActivePolyline,
+  type ActiveRadius,
+  type AngleKind,
+  type AngleMeasurement,
+  type AnglePick,
+  type EdgeLockState,
+  type MeasureMode,
+  type MeasurePoint,
+  type Measurement,
+  type MeasurementConstraintEdge,
+  type OrthogonalAxis,
+  type PointerInput,
+  type PolylineMeasurement,
+  type RadiusMeasurement,
+  type Vec3,
+} from './measurement-types.js';
 
-export interface Measurement {
-  id: string;
-  start: MeasurePoint;
-  end: MeasurePoint;
-  distance: number;
-}
-
-/** Active measurement for drag-based interaction */
-export interface ActiveMeasurement {
-  start: MeasurePoint;
-  current: MeasurePoint;
-  distance: number;
-}
-
-/** Orthogonal constraint axis type */
-export type OrthogonalAxis = 'axis1' | 'axis2' | 'axis3';
-
-/** Vec3 type for constraint calculations */
-export interface Vec3 {
-  x: number;
-  y: number;
-  z: number;
-}
-
-/** Orthogonal constraint for measurements (shift+drag) */
-export interface MeasurementConstraintEdge {
-  /** Three orthogonal axes for constraint snapping */
-  axes: {
-    axis1: Vec3;
-    axis2: Vec3;
-    axis3: Vec3;
-  };
-  /** Axis colors for visualization */
-  colors: {
-    axis1: string;
-    axis2: string;
-    axis3: string;
-  };
-  /** Currently active constraint axis (computed from cursor direction) */
-  activeAxis: OrthogonalAxis | null;
-}
-
-// ============================================================================
-// Edge Lock Types (Magnetic Snapping)
-// ============================================================================
-
-export interface EdgeLockState {
-  /** The locked edge vertices (in world space) */
-  edge: { v0: { x: number; y: number; z: number }; v1: { x: number; y: number; z: number } } | null;
-  /** Which mesh the edge belongs to */
-  meshExpressId: number | null;
-  /** Current position along the edge (0-1, where 0 = v0, 1 = v1) */
-  edgeT: number;
-  /** Lock strength (increases over time while locked, affects escape threshold) */
-  lockStrength: number;
-  /** Is this a corner (vertex where 2+ edges meet)? */
-  isCorner: boolean;
-  /** Number of edges meeting at corner (valence) */
-  cornerValence: number;
-}
+export type {
+  AuthoringOverlayChannel,
+  EntityRef,
+  FederatedModel,
+  GeometryLoadState,
+  MetadataLoadState,
+  ModelSourceFile,
+  PreAlignmentSnapshot,
+  SchemaVersion,
+} from './federation-types.js';
 
 // ============================================================================
 // Section Plane Types
 // ============================================================================
-
 /** Semantic axis names: down (Y), front (Z), side (X) for intuitive user experience */
 export type SectionPlaneAxis = 'down' | 'front' | 'side';
-
 // Re-export the renderer's canonical cap-styling types so the viewer store and
 // the WebGPU renderer share a single source of truth. Adding a new hatch
 // pattern only requires editing `packages/renderer/src/section-cap-style.ts`.
 export type { HatchPatternId as SectionCapHatchId, SectionCapStyle } from '@ifc-lite/renderer';
-import type { SectionCapStyle } from '@ifc-lite/renderer';
-
-export interface SectionPlane {
-  axis: SectionPlaneAxis;
-  /** 0-100 percentage of model bounds */
-  position: number;
-  enabled: boolean;
-  /** If true, show the opposite side of the cut */
-  flipped: boolean;
-  /** Whether to render the filled, hatched cap surface at the plane. Defaults to true. */
-  showCap: boolean;
-  /**
-   * Whether to draw polygon outlines on top of the cut (the crisp black
-   * line the architect expects around each sliced element). Independent
-   * from `showCap` so users can have a hatched fill without outlines,
-   * or vice versa. Defaults to true.
-   */
-  showOutlines: boolean;
-  /** User-defined colour + hatch for the cut surface. */
-  capStyle: SectionCapStyle;
-}
+// Same reasoning: the embed `controls` param (#2934) restricts orbit/pan/zoom
+// at the renderer's `Camera`, so the store shares the renderer's own type.
+export type { InteractionMode as ControlsMode } from '@ifc-lite/renderer';
+export type { CustomSectionPlane, SectionPlane, SectionBox, SectionBoxFace } from './section-types';
 
 // ============================================================================
 // Hover & Context Menu Types
@@ -120,6 +64,14 @@ export interface HoverState {
   entityId: number | null;
   screenX: number;
   screenY: number;
+  /**
+   * World-space hit position from the GPU pick (depth readback + inverse view-projection).
+   * Unset when the picker couldn't recover one (e.g. `pointCount === 0` clear, or the pick
+   * fell on the background). Useful for point-cloud hover tooltips where the synthetic
+   * entity has no surface property to display.
+   */
+  worldXYZ?: { x: number; y: number; z: number };
+  modelIndex?: number; // model of the picked entity (federation), for the hover outline (#5390)
 }
 
 export interface ContextMenuState {
@@ -151,11 +103,43 @@ export interface SnapVisualization {
 export interface TypeVisibility {
   /** IfcSpace - off by default */
   spaces: boolean;
+  /**
+   * IfcSpatialZone (modelled GFA volumes) - off by default, its own toggle
+   * separate from `spaces` so net (room) and gross (zone) areas can be shown
+   * independently (issue #1075).
+   */
+  spatialZones: boolean;
   /** IfcOpeningElement - off by default */
   openings: boolean;
+  /**
+   * IfcVirtualElement - off by default. Non-physical placeholders (space
+   * boundaries, "free space"/clearance volumes around stairs) that carry
+   * geometry in some exports but aren't real building elements; rendering them
+   * clutters the view with translucent boxes (issue #1133).
+   */
+  virtualElements: boolean;
   /** IfcSite - on by default (when has geometry) */
   site: boolean;
+  /** IfcAnnotation (2D symbolic curves) - on by default when present */
+  ifcAnnotations: boolean;
+  /**
+   * IfcGrid axis lines + bubble tags — split from `ifcAnnotations`
+   * (issue #862). Default true to match the legacy combined behaviour;
+   * users with dense grids that obscure components can hide grids while
+   * keeping annotations on. Unlike `ifcAnnotations`, grids are also
+   * section-clipped when a 3D section plane is active so each storey's
+   * grid lines only show for storeys near the cut.
+   */
+  ifcGrid: boolean;
+  /**
+   * Support and load glyphs of a structural analysis model (#9668). On by
+   * default; draws nothing for a model with no supports or loads. Like
+   * `ifcGrid`, a scene overlay rather than an IFC class, so it gates no mesh.
+   */
+  structuralGlyphs: boolean;
 }
+
+export type StructuralViewMode = 'both' | 'physical' | 'analytical';
 
 // ============================================================================
 // Camera Types
@@ -179,203 +163,113 @@ export interface CameraViewpoint {
 
 export interface CameraCallbacks {
   setPresetView?: (view: 'top' | 'bottom' | 'front' | 'back' | 'left' | 'right') => void;
+  /** ViewCube edge/corner: camera offset in the face frame (+X right, +Y top, +Z front). */
+  setPresetDirection?: (direction: { x: number; y: number; z: number }) => void;
   fitAll?: () => void;
   home?: () => void;
   zoomIn?: () => void;
   zoomOut?: () => void;
-  frameSelection?: () => void;
+  /** Rotate the camera exactly 90° around the vertical axis. */
+  rotateLeft?: () => void;
+  /** Rotate the camera exactly 90° around the vertical axis. */
+  rotateRight?: () => void;
+  frameSelection?: (durationMs?: number) => void;
+  /**
+   * Frame an explicit world box keeping the current view direction and projection. `padding` is a
+   * multiple of the box (1 = edge to edge, default 1.2); resolves false when the box is unusable.
+   */
+  frameBounds?: (min: { x: number; y: number; z: number }, max: { x: number; y: number; z: number }, options?: { padding?: number; durationMs?: number }) => Promise<boolean>;
+  /** The world AABB `frameSelection` would frame (same id resolution), or `null` with nothing framable. */
+  selectionBounds?: () => { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } } | null;
+  /**
+   * Resolve ids to what the 3D renderer can actually highlight, expanding a
+   * geometry-less `IfcRelAggregates` assembly (own id has no mesh) to its
+   * geometry-bearing parts — the same resolution `frameSelection` applies to
+   * decide what to frame. For a selection entry point that assigns
+   * `selectedEntityId`/`selectedEntityIds` directly (search modal, programmatic
+   * select) rather than a 3D pick, calling this before setting the selection
+   * keeps "camera moved here" and "this is highlighted" in agreement. Returns
+   * `[]` for an id with neither geometry nor renderable parts.
+   */
+  resolveHighlightIds?: (ids: number[]) => number[];
+  /**
+   * Frame the camera on the bounds of an explicit id set, keeping the current
+   * view direction. Ids are federated GLOBAL ids — the id space the scene
+   * meshes carry (single model: global === express).
+   */
+  frameEntities?: (ids: number[]) => void;
+  /**
+   * Frame the camera on the building shell - the bounds of all rendered
+   * geometry EXCLUDING IfcSite/terrain and IfcSpace, so a georeferenced model
+   * frames the building rather than the much larger site extent.
+   */
+  frameBuildingExtent?: () => void;
+  /**
+   * Replace one authoring channel's ghost meshes (a command
+   * preview; `useAuthoringOverlay.ts`). They bypass geometryResult so per-edit
+   * updates can't trip the streaming reclassifier. [] (or clear) removes them.
+   */
+  setAuthoringOverlayMeshes?: (channel: AuthoringOverlayChannel, meshes: MeshData[]) => void;
+  /** Remove one authoring channel's overlay ghost meshes from the scene. */
+  clearAuthoringOverlayMeshes?: (channel: AuthoringOverlayChannel) => void;
+  /**
+   * Frame an explicit world-space box (min/max corners) from the canonical
+   * isometric view, animating there. Used to frame a focused clash's contact
+   * region head-on (#1466) rather than `frameSelection`, which unions the
+   * selected elements' full bounds and keeps the current (often top-down) view
+   * direction, so a long clashing member dominates and the overlap reads small.
+   */
+  frameClashRegion?: (min: { x: number; y: number; z: number }, max: { x: number; y: number; z: number }) => void;
   orbit?: (deltaX: number, deltaY: number) => void;
+  /**
+   * Place the camera at an ABSOLUTE orientation (degrees, same convention as
+   * `cameraRotation` and the renderer's `Camera.getRotation`), keeping the
+   * current target and orbit distance.
+   *
+   * Every other orientation callback here is relative (`orbit`, `rotateLeft`,
+   * `rotateRight`) or names a direction (`setPresetView`), so a caller holding
+   * an angle pair — the embed API's `SET_CAMERA` — had nothing to call and the
+   * store write went nowhere (#2934). Driven from `setCameraRotation` in
+   * cameraSlice, mirroring how `setProjectionMode` drives its own callback.
+   */
+  setCameraRotation?: (rotation: CameraRotation) => void;
+  /** Restrict interactive orbit/pan/zoom (embed `?controls=`, #2934). Does
+   *  not gate programmatic moves — `setCameraRotation`/`setPresetView`/etc. */
+  setInteractionMode?: (mode: ControlsMode) => void;
   projectToScreen?: (worldPos: { x: number; y: number; z: number }) => { x: number; y: number } | null;
+  /**
+   * Unproject a screen pixel onto the horizontal plane at the
+   * specified world Y. Used by drag handles (wall endpoints,
+   * georeference move) to convert a cursor position back into
+   * world coordinates on the storey floor. Returns null when the
+   * camera ray is parallel to the plane or points the wrong way.
+   */
+  unprojectToFloor?: (clientX: number, clientY: number, worldY: number) => { x: number; y: number; z: number } | null;
   setProjectionMode?: (mode: ProjectionMode) => void;
   toggleProjectionMode?: () => void;
   getProjectionMode?: () => ProjectionMode;
   getViewpoint?: () => CameraViewpoint | null;
+  /**
+   * True while a timed camera tween (preset view, frame, home) has started and
+   * its final pose has not been applied yet. Unlike comparing two
+   * `getViewpoint()` reads, it cannot mistake an intermediate pose for the
+   * final one when the render loop is stalled (#5841).
+   */
+  isCameraTweening?: () => boolean;
   applyViewpoint?: (viewpoint: CameraViewpoint, animate?: boolean, durationMs?: number) => void;
 }
 
-// ============================================================================
-// Multi-Model Federation Types
-// ============================================================================
-
-import type { IfcDataStore } from '@ifc-lite/parser';
-import type { GeometryResult } from '@ifc-lite/geometry';
-
-/** Compound identifier for entities across multiple models */
-export interface EntityRef {
-  modelId: string;
-  expressId: number;
-}
-
-/** IFC schema version enum for type safety */
-export type SchemaVersion = 'IFC2X3' | 'IFC4' | 'IFC4X3' | 'IFC5';
-
-export type GeometryLoadState =
-  | 'pending'
-  | 'opening'
-  | 'streaming'
-  | 'interactive'
-  | 'complete'
-  | 'error';
-
-export type MetadataLoadState =
-  | 'idle'
-  | 'bootstrapping'
-  | 'spatial-ready'
-  | 'lazy'
-  | 'querying'
-  | 'complete'
-  | 'error';
-
-export interface NativeMetadataProperty {
-  name: string;
-  value: string | number | boolean | null;
-  type?: number;
-}
-
-export interface NativeMetadataPropertySet {
-  name: string;
-  globalId?: string;
-  properties: NativeMetadataProperty[];
-}
-
-export interface NativeMetadataQuantity {
-  name: string;
-  value: number;
-  type?: number;
-}
-
-export interface NativeMetadataQuantitySet {
-  name: string;
-  quantities: NativeMetadataQuantity[];
-}
-
-export interface NativeMetadataEntitySummary {
-  expressId: number;
-  type: string;
-  name: string;
-  globalId?: string | null;
-  kind: 'spatial' | 'element';
-  hasChildren: boolean;
-  elementCount?: number;
-  elevation?: number | null;
-}
-
-export interface NativeMetadataSpatialNode extends NativeMetadataEntitySummary {
-  children: NativeMetadataSpatialNode[];
-  elements: NativeMetadataEntitySummary[];
-}
-
-export interface NativeMetadataSpatialInfo {
-  storeyId?: number | null;
-  storeyName?: string | null;
-  elevation?: number | null;
-  height?: number | null;
-}
-
-export interface NativeMetadataEntityDetails {
-  summary: NativeMetadataEntitySummary;
-  typeSummary?: NativeMetadataEntitySummary | null;
-  spatial?: NativeMetadataSpatialInfo | null;
-  properties: NativeMetadataPropertySet[];
-  quantities: NativeMetadataQuantitySet[];
-}
-
-export interface NativeMetadataSnapshot {
-  mode: 'desktop-lazy';
-  cacheKey: string;
-  filePath: string;
-  schemaVersion: SchemaVersion;
-  entityCount: number;
-  spatialTree: NativeMetadataSpatialNode | null;
-}
-
-export type ModelSourceFile = File | {
-  path: string;
-  name: string;
-  size: number;
-  modifiedMs?: number | null;
-};
-
-/** Complete model container for federation */
-export interface FederatedModel {
-  /** Unique identifier (UUID generated on load) */
-  id: string;
-  /** Display name (filename by default, user can rename) */
-  name: string;
-  /** Parsed IFC data model */
-  ifcDataStore: IfcDataStore | null;
-  /** Pre-tessellated geometry (with globalIds, not original expressIds) */
-  geometryResult: GeometryResult | null;
-  /** Model-level visibility toggle */
-  visible: boolean;
-  /** UI collapse state in hierarchy panel */
-  collapsed: boolean;
-  /** IFC schema version */
-  schemaVersion: SchemaVersion;
-  /** Load timestamp */
-  loadedAt: number;
-  /** Original file size in bytes */
-  fileSize: number;
-  /** Original source handle used for explicit reload/reposition operations. */
-  sourceFile?: ModelSourceFile;
-  /**
-   * ID offset for this model (from FederationRegistry)
-   * All mesh expressIds are globalIds = originalExpressId + idOffset
-   * Use this to convert back to original IDs for property lookup
-   */
-  idOffset: number;
-  /** Maximum original expressId in this model (for range validation) */
-  maxExpressId: number;
-  /** Unified ingest lifecycle state. */
-  loadState?: 'pending' | 'streaming-geometry' | 'hydrating-metadata' | 'complete' | 'error';
-  /** Geometry-first readiness for large desktop loads. */
-  geometryLoadState?: GeometryLoadState;
-  /** Metadata availability state for lazy desktop loads. */
-  metadataLoadState?: MetadataLoadState;
-  /** True once the model is visibly interactive in the viewport. */
-  interactiveReady?: boolean;
-  /** Optional sparse desktop metadata snapshot for huge native loads. */
-  nativeMetadata?: NativeMetadataSnapshot | null;
-  /** Cache state for the current load session. */
-  cacheState?: 'none' | 'hit' | 'miss' | 'writing';
-  /** Optional load error for this model. */
-  loadError?: string | null;
-  /**
-   * Renderer handle for a streamed point cloud (LAS/LAZ) attached to
-   * this model. Stored as a plain number so the field stays JSON-safe.
-   * The viewport's removal effect calls `renderer.removePointCloudAsset`
-   * when the model is dropped from the store.
-   */
-  pointCloudHandleId?: number;
-}
-
-/** Convert EntityRef to string for use as Map/Set key */
-export function entityRefToString(ref: EntityRef): string {
-  return `${ref.modelId}:${ref.expressId}`;
-}
-
-/** Parse string back to EntityRef */
-export function stringToEntityRef(str: string): EntityRef {
-  const colonIndex = str.indexOf(':');
-  if (colonIndex === -1) {
-    // Invalid format - return a sentinel value
-    return { modelId: '', expressId: -1 };
-  }
-  const modelId = str.substring(0, colonIndex);
-  const expressId = parseInt(str.substring(colonIndex + 1), 10);
-  // Handle NaN case (malformed expressId)
-  if (Number.isNaN(expressId)) {
-    return { modelId, expressId: -1 };
-  }
-  return { modelId, expressId };
-}
-
-/** Check if two EntityRefs are equal */
-export function entityRefEquals(a: EntityRef | null, b: EntityRef | null): boolean {
-  if (a === null && b === null) return true;
-  if (a === null || b === null) return false;
-  return a.modelId === b.modelId && a.expressId === b.expressId;
-}
+/**
+ * Convert EntityRef to string for use as Map/Set key.
+ *
+ * NOTE: `packages/sdk/src/types.ts` carries a second implementation of this
+ * pair with a THROWING contract and a LAST-colon split. Deliberate, not
+ * drift: this side decodes untrusted DOM/state strings on hot paths and
+ * must not throw (a sentinel `{ modelId: '', expressId: -1 }` instead), and
+ * a published API is free to fail loudly at the corruption site. Keep the
+ * two in step on *bugs*, not on contract.
+ */
+export { entityRefEquals, entityRefToString, stringToEntityRef } from './entity-ref.js';
 
 /**
  * Type guard to check if a data store has IFC5 schema version.

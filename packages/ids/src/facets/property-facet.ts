@@ -12,10 +12,28 @@ import type {
   PropertySetInfo,
 } from '../types.js';
 import type { FacetCheckResult } from './index.js';
-import { matchConstraint, formatConstraint, type MatchOptions } from '../constraints/index.js';
+import { matchConstraint, formatConstraint, constraintName, formatPropertyPath } from '../constraints/index.js';
+import { dataTypeFailure, dataTypePasses } from './property-datatype.js';
+import {
+  availablePsetNames,
+  availablePropertyNames,
+  qualifiedPropertyNames,
+  passesCastGate,
+  isAbsentPropertyValue,
+  isStringOnlyValue,
+} from './property-facet-helpers.js';
 
-/** IFC data type names (IFCLABEL, IFCREAL, etc.) are case-insensitive */
-const DATATYPE_OPTS: MatchOptions = { caseInsensitive: true };
+export { propertyFacetPasses } from './property-facet-helpers.js';
+
+// Shared shape for the two "absent value" failures in `checkSingleProperty`.
+function emptyValueFailure(pset: PropertySetInfo, prop: PropertySetInfo['properties'][number], expectedValue: string): FacetCheckResult {
+  return {
+    passed: false,
+    actualValue: '(empty)',
+    expectedValue,
+    failure: { type: 'PROPERTY_EMPTY', field: `${pset.name}.${prop.name}`, actual: '(empty)', expected: expectedValue },
+  };
+}
 
 /**
  * Check if an entity matches a property facet
@@ -31,10 +49,10 @@ export function checkPropertyFacet(
   if (propertySets.length === 0) {
     return {
       passed: false,
-      expectedValue: `property "${formatConstraint(facet.baseName)}" in "${formatConstraint(facet.propertySet)}"`,
+      expectedValue: `property ${formatConstraint(facet.baseName)} in ${formatConstraint(facet.propertySet)}`,
       failure: {
         type: 'PSET_MISSING',
-        field: formatConstraint(facet.propertySet),
+        field: constraintName(facet.propertySet),
         expected: formatConstraint(facet.propertySet),
       },
     };
@@ -46,14 +64,15 @@ export function checkPropertyFacet(
   );
 
   if (matchingPsets.length === 0) {
-    const availablePsets = propertySets.map((p) => p.name).join(', ');
+    const availablePsets = availablePsetNames(propertySets);
     return {
       passed: false,
       actualValue: availablePsets || '(none)',
       expectedValue: formatConstraint(facet.propertySet),
       failure: {
         type: 'PSET_MISSING',
-        field: 'propertySet',
+        // The required set, not the facet key (#8306).
+        field: constraintName(facet.propertySet),
         actual: availablePsets,
         expected: formatConstraint(facet.propertySet),
         context: { availablePsets },
@@ -61,42 +80,61 @@ export function checkPropertyFacet(
     };
   }
 
-  // Check each matching property set for the property
-  // Track the most specific failure so we can return it instead of a generic PROPERTY_MISSING
-  let lastFailure: FacetCheckResult | undefined;
+  // Per IDS spec, when the property-set baseName matches multiple sets
+  // (pattern / enumeration cases), ALL of them must satisfy the
+  // requirement. A single-set match collapses to the same iteration
+  // with one element, so the semantics are uniform.
+  let lastPass: FacetCheckResult | undefined;
+  let firstFailure: FacetCheckResult | undefined;
 
   for (const pset of matchingPsets) {
-    const result = checkPropertyInPset(facet, pset);
+    const result = checkPropertyInPset(facet, pset, accessor.getSchemaVersion?.());
     if (result.passed) {
-      return result;
+      lastPass = result;
+      continue;
     }
-    // Keep the most specific failure (value/datatype mismatch over property-missing)
-    if (
-      !lastFailure ||
-      (result.failure?.type !== 'PROPERTY_MISSING' && lastFailure.failure?.type === 'PROPERTY_MISSING')
+    if (!firstFailure) {
+      firstFailure = result;
+    } else if (
+      firstFailure.failure?.type === 'PROPERTY_MISSING' &&
+      result.failure?.type !== 'PROPERTY_MISSING'
     ) {
-      lastFailure = result;
+      // Prefer the more specific failure for reporting.
+      firstFailure = result;
     }
   }
 
-  // Return the most specific failure if we have one (e.g., value or datatype mismatch)
-  if (lastFailure && lastFailure.failure?.type !== 'PROPERTY_MISSING') {
-    return lastFailure;
+  if (firstFailure) {
+    if (firstFailure.failure?.type !== 'PROPERTY_MISSING') {
+      return firstFailure;
+    }
+    // Only PROPERTY_MISSING failures with no passing pset → fall
+    // through to the generic missing-property error below so the
+    // available-property list reflects every pset we checked.
+    if (!lastPass) {
+      // proceed to PROPERTY_MISSING fallthrough below
+    } else {
+      // Some psets passed and some are missing the property —
+      // iteration must report the missing-pset failure.
+      return firstFailure;
+    }
+  } else if (lastPass) {
+    return lastPass;
   }
 
   // Property not found in any matching pset
   const psetNames = matchingPsets.map((p) => p.name).join(', ');
   const availableProps = matchingPsets
-    .flatMap((pset) => pset.properties.map((p) => `${pset.name}.${p.name}`))
+    .map((pset) => qualifiedPropertyNames(pset))
     .join(', ');
 
   return {
     passed: false,
     actualValue: availableProps || '(none)',
-    expectedValue: `${formatConstraint(facet.propertySet)}.${formatConstraint(facet.baseName)}`,
+    expectedValue: formatPropertyPath(facet.propertySet, facet.baseName),
     failure: {
       type: 'PROPERTY_MISSING',
-      field: formatConstraint(facet.baseName),
+      field: constraintName(facet.baseName),
       expected: formatConstraint(facet.baseName),
       context: {
         propertySet: psetNames,
@@ -113,7 +151,8 @@ export function checkPropertyFacet(
  */
 function checkPropertyInPset(
   facet: IDSPropertyFacet,
-  pset: PropertySetInfo
+  pset: PropertySetInfo,
+  schemaVersion: string | undefined
 ): FacetCheckResult {
   // Find matching properties
   const matchingProps = pset.properties.filter((prop) =>
@@ -125,35 +164,42 @@ function checkPropertyInPset(
       passed: false,
       failure: {
         type: 'PROPERTY_MISSING',
-        field: formatConstraint(facet.baseName),
+        field: constraintName(facet.baseName),
         expected: formatConstraint(facet.baseName),
         context: {
           propertySet: pset.name,
-          availableProperties: pset.properties.map((p) => p.name).join(', '),
+          availableProperties: availablePropertyNames(pset),
         },
       },
     };
   }
 
-  // Check each matching property — try all, return first pass, track best failure
-  let bestFailure: FacetCheckResult | undefined;
+  // Per IDS spec: when the baseName constraint matches multiple
+  // properties (pattern / enumeration cases), ALL of them must satisfy
+  // the value constraint — not just one. Iterate every matching
+  // property and only report `pass` if every check passes.
+  let lastPass: FacetCheckResult | undefined;
+  let firstFailure: FacetCheckResult | undefined;
 
   for (const prop of matchingProps) {
-    const result = checkSingleProperty(facet, pset, prop);
+    const result = checkSingleProperty(facet, pset, prop, schemaVersion);
     if (result.passed) {
-      return result;
+      lastPass = result;
+      continue;
     }
-
-    // Prefer value/bounds/datatype failures over generic missing
-    if (
-      !bestFailure ||
-      (result.failure?.type !== 'PROPERTY_MISSING' && bestFailure.failure?.type === 'PROPERTY_MISSING')
+    if (!firstFailure) {
+      firstFailure = result;
+    } else if (
+      firstFailure.failure?.type === 'PROPERTY_MISSING' &&
+      result.failure?.type !== 'PROPERTY_MISSING'
     ) {
-      bestFailure = result;
+      // Prefer the more specific failure when reporting back.
+      firstFailure = result;
     }
   }
 
-  return bestFailure!;
+  if (firstFailure) return firstFailure;
+  return lastPass!;
 }
 
 /**
@@ -162,57 +208,75 @@ function checkPropertyInPset(
 function checkSingleProperty(
   facet: IDSPropertyFacet,
   pset: PropertySetInfo,
-  prop: PropertySetInfo['properties'][number]
+  prop: PropertySetInfo['properties'][number],
+  schemaVersion: string | undefined
 ): FacetCheckResult {
-  // Check data type if specified (IFC type names are case-insensitive)
-  if (facet.dataType) {
-    if (!matchConstraint(facet.dataType, prop.dataType, DATATYPE_OPTS)) {
-      return {
-        passed: false,
-        actualValue: `${pset.name}.${prop.name} (${prop.dataType})`,
-        expectedValue: `dataType ${formatConstraint(facet.dataType)}`,
-        failure: {
-          type: 'PROPERTY_DATATYPE_MISMATCH',
-          field: `${pset.name}.${prop.name}`,
-          actual: prop.dataType,
-          expected: formatConstraint(facet.dataType),
-        },
-      };
-    }
+  // `PROPERTY_EMPTY` still fails REQUIRED, but `checkRequirement` reads
+  // it as "missing" under `optional` (#6117).
+  if (isAbsentPropertyValue(prop.value, prop.dataType)) {
+    const expected = facet.value ? formatConstraint(facet.value) : `property "${pset.name}.${prop.name}" must have a value`;
+    return emptyValueFailure(pset, prop, expected);
+  }
+  // Check data type if specified; an unknown type fails (#5224).
+  if (facet.dataType && !dataTypePasses(facet.dataType, prop)) {
+    return dataTypeFailure(facet.dataType, pset.name, prop);
   }
 
   // Check value if specified
   if (facet.value) {
     const propValue = prop.value;
 
-    if (propValue === null || propValue === undefined) {
-      return {
-        passed: false,
-        actualValue: '(empty)',
-        expectedValue: formatConstraint(facet.value),
-        failure: {
-          type: 'PROPERTY_VALUE_MISMATCH',
-          field: `${pset.name}.${prop.name}`,
-          actual: '(empty)',
-          expected: formatConstraint(facet.value),
-        },
-      };
+    // Same `PROPERTY_EMPTY` reasoning as above.
+    if (isAbsentPropertyValue(propValue, prop.dataType)) {
+      return emptyValueFailure(pset, prop, formatConstraint(facet.value));
     }
 
-    if (!matchConstraint(facet.value, propValue)) {
-      const failureType =
-        facet.value.type === 'bounds'
-          ? 'PROPERTY_OUT_OF_BOUNDS'
-          : 'PROPERTY_VALUE_MISMATCH';
-
+    // Strict XSD-cast gate, mirroring the attribute facet. Shared with
+    // `singlePropertyPasses` rather than repeated: the two must return the
+    // same verdict, and a second copy is what lets them drift.
+    if (
+      facet.value.type === 'simpleValue' &&
+      !passesCastGate(facet.value, prop.dataType, schemaVersion)
+    ) {
       return {
         passed: false,
         actualValue: String(propValue),
         expectedValue: formatConstraint(facet.value),
         failure: {
-          type: failureType,
+          type: 'PROPERTY_VALUE_MISMATCH',
           field: `${pset.name}.${prop.name}`,
           actual: String(propValue),
+          expected: formatConstraint(facet.value),
+        },
+      };
+    }
+
+    // Multi-valued IFC properties (IfcPropertyEnumeratedValue,
+    // IfcPropertyListValue) pass if ANY individual value satisfies the
+    // constraint, per upstream ifctester semantics.
+    const stringOnly = isStringOnlyValue(facet, prop, schemaVersion);
+    const candidateValues = prop.values && prop.values.length > 0 ? prop.values : [propValue];
+    const anyMatch = candidateValues.some((v) => matchConstraint(facet.value!, v, { stringOnly }));
+
+    if (!anyMatch) {
+      const failureType =
+        facet.value.type === 'bounds'
+          ? 'PROPERTY_OUT_OF_BOUNDS'
+          : 'PROPERTY_VALUE_MISMATCH';
+
+      const actualDisplay =
+        prop.values && prop.values.length > 0
+          ? prop.values.join(', ')
+          : String(propValue);
+
+      return {
+        passed: false,
+        actualValue: actualDisplay,
+        expectedValue: formatConstraint(facet.value),
+        failure: {
+          type: failureType,
+          field: `${pset.name}.${prop.name}`,
+          actual: actualDisplay,
           expected: formatConstraint(facet.value),
         },
       };

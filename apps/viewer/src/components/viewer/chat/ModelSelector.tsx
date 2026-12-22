@@ -20,6 +20,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { useViewerStore } from '@/store';
+import { useTranslation } from '@/i18n';
 import { FREE_MODELS, getModelById, getByokModelsForSource } from '@/lib/llm/models';
 import type { LLMModel } from '@/lib/llm/types';
 import { hasAnthropicKey, hasOpenaiKey, subscribeApiKeys } from '@/services/api-keys';
@@ -31,11 +32,12 @@ function formatContextWindow(tokens: number): string {
 
 function CostBadge({ cost }: { cost?: LLMModel['cost'] }) {
   if (!cost) return null;
-  const color = cost === '$$$' ? 'text-amber-500' : cost === '$$' ? 'text-blue-500' : 'text-emerald-500';
-  return <span className={`text-[10px] font-mono ${color}`}>{cost}</span>;
+  const color = cost === '$$$' ? 'text-foreground' : cost === '$$' ? 'text-foreground' : 'text-foreground';
+  return <span className={`text-2xs font-mono ${color}`}>{cost}</span>;
 }
 
 export function ModelSelector() {
+  const { t } = useTranslation();
   const activeModel = useViewerStore((s) => s.chatActiveModel);
   const setActiveModel = useViewerStore((s) => s.setChatActiveModel);
 
@@ -50,20 +52,23 @@ export function ModelSelector() {
     return subscribeApiKeys(refresh);
   }, []);
 
+  // Radix emits '' when the active id is not among the items (e.g. the
+  // unconfigured fallback once free models exist); never clear the choice.
   const handleChange = useCallback((value: string) => {
-    setActiveModel(value);
+    if (value) setActiveModel(value);
   }, [setActiveModel]);
 
   const current = getModelById(activeModel);
+  const needsModel = !current;
   const anthropicModels = getByokModelsForSource('anthropic');
   const openaiModels = getByokModelsForSource('openai');
 
   return (
     <Select value={activeModel} onValueChange={handleChange}>
-      <SelectTrigger className="h-6 text-xs w-auto min-w-[140px] gap-1 border-0 bg-transparent hover:bg-muted/50">
+      <SelectTrigger className={`h-6 text-xs w-auto max-w-full min-w-35 gap-1 bg-transparent hover:bg-muted/50 ${needsModel ? 'text-primary border-primary/50' : 'border-0'}`}>
         <SelectValue>
           <span className="truncate flex items-center gap-1">
-            {current?.name ?? activeModel}
+            {current?.name ?? t('chat.modelSelector.choose')}
             <CostBadge cost={current?.cost} />
           </span>
         </SelectValue>
@@ -72,15 +77,15 @@ export function ModelSelector() {
         {/* Free tier */}
         {FREE_MODELS.length > 0 && (
           <>
-            <div className="px-2 py-1 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">
-              Free
+            <div className="px-2 py-1 text-2xs font-semibold text-muted-foreground uppercase tracking-wider">
+              {t('chat.modelSelector.free')}
             </div>
             {FREE_MODELS.map((m) => (
               <SelectItem key={m.id} value={m.id} className="text-xs">
                 <span className="flex items-center gap-1.5">
                   <span>{m.name}</span>
-                  <span className="text-muted-foreground text-[10px]">{m.provider}</span>
-                  <span className="text-muted-foreground/50 text-[10px]">{formatContextWindow(m.contextWindow)}</span>
+                  <span className="text-muted-foreground text-2xs">{m.provider}</span>
+                  <span className="text-muted-foreground text-2xs">{formatContextWindow(m.contextWindow)}</span>
                 </span>
               </SelectItem>
             ))}
@@ -90,10 +95,10 @@ export function ModelSelector() {
         {/* Anthropic BYOK */}
         {anthropicModels.length > 0 && (
           <>
-            <div className="px-2 py-1 mt-1 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-1">
-              Anthropic
+            <div className="px-2 py-1 mt-1 text-2xs font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-1">
+              {t('chat.modelSelector.anthropic')}
               {hasAnthropic
-                ? <Check className="h-2.5 w-2.5 text-emerald-500" />
+                ? <Check className="h-2.5 w-2.5 text-foreground" />
                 : <Key className="h-2.5 w-2.5" />
               }
             </div>
@@ -102,7 +107,7 @@ export function ModelSelector() {
                 <span className="flex items-center gap-1.5">
                   <span>{m.name}</span>
                   <CostBadge cost={m.cost} />
-                  <span className="text-muted-foreground/50 text-[10px]">{formatContextWindow(m.contextWindow)}</span>
+                  <span className="text-muted-foreground text-2xs">{formatContextWindow(m.contextWindow)}</span>
                   {!hasAnthropic && <Key className="h-3 w-3 text-muted-foreground/50" />}
                 </span>
               </SelectItem>
@@ -113,10 +118,10 @@ export function ModelSelector() {
         {/* OpenAI BYOK */}
         {openaiModels.length > 0 && (
           <>
-            <div className="px-2 py-1 mt-1 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-1">
-              OpenAI
+            <div className="px-2 py-1 mt-1 text-2xs font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-1">
+              {t('chat.modelSelector.openai')}
               {hasOpenai
-                ? <Check className="h-2.5 w-2.5 text-emerald-500" />
+                ? <Check className="h-2.5 w-2.5 text-foreground" />
                 : <Key className="h-2.5 w-2.5" />
               }
             </div>
@@ -125,7 +130,7 @@ export function ModelSelector() {
                 <span className="flex items-center gap-1.5">
                   <span>{m.name}</span>
                   <CostBadge cost={m.cost} />
-                  <span className="text-muted-foreground/50 text-[10px]">{formatContextWindow(m.contextWindow)}</span>
+                  <span className="text-muted-foreground text-2xs">{formatContextWindow(m.contextWindow)}</span>
                   {!hasOpenai && <Key className="h-3 w-3 text-muted-foreground/50" />}
                 </span>
               </SelectItem>

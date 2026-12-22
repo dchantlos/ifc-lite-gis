@@ -2,13 +2,17 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { IfcParser, parseIfcx, type IfcDataStore, type PointCloudExtraction } from '@ifc-lite/parser';
-import { GeometryProcessor, GeometryQuality, type CoordinateInfo, type DynamicBatchConfig, type GeometryResult, type MeshData, type PointCloudAsset } from '@ifc-lite/geometry';
-import { loadGLBToMeshData } from '@ifc-lite/cache';
+import { sourceWatermark } from '../../utils/source-watermark.js';
+import { buildIfcxDataStore, createSyntheticDataStore, type IfcDataStore, type PointCloudExtraction } from '@ifc-lite/parser';
+import type { IfcxParseOptions, IfcxParseResult } from '@ifc-lite/ifcx';
+import { type GeometryResult, type MeshData, type PointCloudAsset } from '@ifc-lite/geometry';
+import { parseGLB, parseGLBToMeshData, parseGLBImageResources } from '@ifc-lite/cache';
 import type { SchemaVersion } from '../../store/types.js';
-import { calculateMeshBounds, calculateStoreyHeights, createCoordinateInfo, normalizeColor } from '../../utils/localParsingUtils.js';
+import type { ContainerVisibilityPlan } from '../../lib/container-visibility.js';
+import { calculateMeshBounds, createCoordinateInfo, expandBoundsForPointClouds, normalizeColor, updateBoundsFromPositions } from '../../utils/localParsingUtils.js';
+import { withIfcxParamEvaluation } from './ifcxParamEvaluation.js';
 
-type RgbaColor = [number, number, number, number];
+export { buildIfcxDataStore };
 
 interface RawIfcxMesh {
   expressId?: number;
@@ -20,46 +24,55 @@ interface RawIfcxMesh {
   color?: [number, number, number, number] | [number, number, number];
   ifcType?: string;
   ifc_type?: string;
+  uvs?: Float32Array;
+  texture?: MeshData['texture'];
 }
 
 export interface ViewerModelPayload {
   dataStore: IfcDataStore;
   geometryResult: GeometryResult;
   schemaVersion: SchemaVersion;
+  /** Encoded GLB base-colour images, retained through the canonical load owner. */
+  originalResources?: Map<string, Uint8Array>;
+  /** IFCX path ↔ expressId maps (only present for IFCX-parsed models). */
+  pathToId?: Map<string, number>;
+  idToPath?: Map<number, string>;
+  /**
+   * Model-local express ids the source file states are hidden. Nothing here
+   * applies them: the format's own `loadFile` branch does, through
+   * `applyInitialHiddenState`, once `finalizeModel` has registered the model
+   * and its express id range. A format whose file says nothing about
+   * visibility leaves this out. Only the `.3dm` branch sets it today; a second
+   * format setting it would have to call the same helper.
+   */
+  hiddenExpressIds?: number[];
+  /** How the source's container rows hide and show their subtree; the `.3dm` branch puts it on the model after `finalizeModel`. */
+  containerVisibility?: ContainerVisibilityPlan;
 }
 
-export interface StepBatchEvent {
-  batchIndex: number;
-  estimatedTotal: number;
-  totalSoFar: number;
-  meshes: MeshData[];
-  coordinateInfo?: CoordinateInfo | null;
+export interface ParseIfcxOptions {
+  /**
+   * Allow reconstructing a model from IFCX that carries entities but no inline
+   * geometry (used by collab recipients, whose geometry arrives via blobs).
+   * Without this, geometry-less IFCX throws `overlay-only-ifcx`.
+   */
+  allowEmptyGeometry?: boolean;
+  /**
+   * Re-evaluate stale parametric occurrences (default true). Collab turns it off for the
+   * seed and every reconstruct, so a room holds the file's stored bakes; parametric
+   * collab is M1c (#13035).
+   */
+  paramEvaluation?: boolean;
+  /** False once the load is no longer wanted (a newer load replaced it). */
+  isCurrent?: () => boolean;
 }
 
-export interface StepRtcOffsetEvent {
-  rtcOffset: { x: number; y: number; z: number };
-}
-
-export interface StepBufferIngestOptions {
-  fileName: string;
-  buffer: ArrayBuffer;
-  fileSizeMB: number;
-  getDynamicBatchSize: (fileSizeMB: number) => number | DynamicBatchConfig;
-  onProgress?: (progress: { phase: string; percent: number }) => void;
-  onBatch?: (event: StepBatchEvent) => void;
-  onColorUpdate?: (updates: Map<number, RgbaColor>) => void;
-  onSpatialReady?: (dataStore: IfcDataStore) => void;
-  onRtcOffset?: (event: StepRtcOffsetEvent) => void;
-  shouldAbort?: () => boolean;
-  /** Shared RTC offset from first federated model (IFC Z-up coords).
-   *  When set, this model uses the same RTC as the first model instead of
-   *  computing its own, ensuring all models share the same coordinate space. */
-  sharedRtcOffset?: { x: number; y: number; z: number };
-}
-
-export interface StepBufferIngestResult extends ViewerModelPayload {
-  allMeshes: MeshData[];
-  cumulativeColorUpdates: Map<number, RgbaColor>;
+export function getViewerSchemaVersion(dataStore: IfcDataStore | null): SchemaVersion {
+  if (!dataStore) return 'IFC4';
+  if (dataStore.schemaVersion === 'IFC4X3') return 'IFC4X3';
+  if (dataStore.schemaVersion === 'IFC4') return 'IFC4';
+  if (dataStore.schemaVersion === 'IFC5') return 'IFC5';
+  return 'IFC2X3';
 }
 
 export function convertIfcxMeshes(rawMeshes: RawIfcxMesh[]): MeshData[] {
@@ -73,6 +86,8 @@ export function convertIfcxMeshes(rawMeshes: RawIfcxMesh[]): MeshData[] {
       positions,
       indices,
       normals,
+      uvs: mesh.uvs,
+      texture: mesh.texture,
       color: normalizeColor(mesh.color),
       ifcType: mesh.ifcType ?? mesh.ifc_type ?? 'IfcProduct',
     };
@@ -80,102 +95,111 @@ export function convertIfcxMeshes(rawMeshes: RawIfcxMesh[]): MeshData[] {
 }
 
 export function createMinimalGlbDataStore(buffer: ArrayBuffer, meshCount: number): IfcDataStore {
-  return {
+  // A GLB carries renderable meshes but no IFC entities. Build a typed,
+  // entity-less store via the shared factory so the full `IfcDataStore`
+  // contract (including the lazy `getEntity` / `getProperties` accessors the
+  // query path calls) is compiler-enforced instead of cast away (#1004).
+  return createSyntheticDataStore({
+    schemaVersion: 'IFC4',
     fileSize: buffer.byteLength,
-    schemaVersion: 'IFC4' as const,
     entityCount: meshCount,
-    parseTime: 0,
-    source: new Uint8Array(0),
-    entityIndex: { byId: new Map(), byType: new Map() },
-    strings: { getString: () => undefined, getStringId: () => undefined, count: 0 } as unknown as IfcDataStore['strings'],
-    entities: { count: 0, getId: () => 0, getType: () => 0, getName: () => undefined, getGlobalId: () => undefined } as unknown as IfcDataStore['entities'],
-    properties: { count: 0, getPropertiesForEntity: () => [], getPropertySetForEntity: () => [] } as unknown as IfcDataStore['properties'],
-    quantities: { count: 0, getQuantitiesForEntity: () => [] } as unknown as IfcDataStore['quantities'],
-    relationships: { count: 0, getRelationships: () => [], getRelated: () => [] } as unknown as IfcDataStore['relationships'],
-    spatialHierarchy: null as unknown as IfcDataStore['spatialHierarchy'],
-  } as unknown as IfcDataStore;
+  });
 }
 
-export function normalizeDataStoreStoreys(dataStore: IfcDataStore): IfcDataStore {
-  if (dataStore.spatialHierarchy && dataStore.spatialHierarchy.storeyHeights.size === 0 && dataStore.spatialHierarchy.storeyElevations.size > 1) {
-    const calculatedHeights = calculateStoreyHeights(dataStore.spatialHierarchy.storeyElevations);
-    for (const [storeyId, height] of calculatedHeights) {
-      dataStore.spatialHierarchy.storeyHeights.set(storeyId, height);
-    }
-  }
-  return dataStore;
-}
-
-export function getMaxExpressId(dataStore: IfcDataStore, meshes: MeshData[]): number {
+/**
+ * The highest express id a model owns, the bound its federation id range is registered with. `instancedOnly`
+ * is `GeometryResult.instancedGeometryAabbs`: entities drawn only through GPU instances have no flat mesh, and a
+ * server-processed model registers before its properties (the data store) arrive, so without them an instanced
+ * entity above the highest flat id would fall outside the range and collide with the next model's ids.
+ */
+export function getMaxExpressId(
+  dataStore: IfcDataStore | null,
+  meshes: MeshData[],
+  pointClouds: readonly Pick<PointCloudAsset, 'expressId'>[] = [],
+  instancedOnly?: ReadonlyMap<number, unknown> | null,
+): number {
   const maxExpressIdFromMeshes = meshes.reduce((max, mesh) => Math.max(max, mesh.expressId), 0);
-  let maxExpressIdFromEntities = 0;
-  if (dataStore.entityIndex?.byId) {
-    for (const key of dataStore.entityIndex.byId.keys()) {
-      if (key > maxExpressIdFromEntities) {
-        maxExpressIdFromEntities = key;
-      }
-    }
-  }
-  return Math.max(maxExpressIdFromMeshes, maxExpressIdFromEntities);
+  // Same rule as the allocator floor, so the ownership bound and the floor cannot diverge.
+  const maxExpressIdFromEntities = sourceWatermark(dataStore);
+  const maxExpressIdFromPoints = pointClouds.reduce((max, asset) => Math.max(max, asset.expressId), 0);
+  let maxExpressIdFromInstances = 0;
+  for (const id of instancedOnly?.keys() ?? []) if (id > maxExpressIdFromInstances) maxExpressIdFromInstances = id;
+  return Math.max(maxExpressIdFromMeshes, maxExpressIdFromEntities, maxExpressIdFromPoints, maxExpressIdFromInstances);
 }
 
 export async function parseIfcxViewerModel(
   buffer: ArrayBuffer,
   onProgress?: (progress: { phase: string; percent: number }) => void,
+  opts?: ParseIfcxOptions,
 ): Promise<ViewerModelPayload> {
-  const ifcxResult = await parseIfcx(buffer, {
-    onProgress: (progress) => {
-      onProgress?.({
-        phase: `IFCX ${progress.phase}`,
-        percent: 10 + (progress.percent * 0.8),
-      });
-    },
-  });
+  // Dynamic: the IFCX parser carries the generated imported-geometry kernel
+  // (~600 KB). Importing it on demand keeps it out of the eager startup chunks.
+  const { parseIfcx } = await import('@ifc-lite/ifcx');
+  const parse = (param?: Pick<IfcxParseOptions, 'evaluator' | 'onParamDiagnostic'>) =>
+    parseIfcx(buffer, { ...param, onProgress: ifcxLoadProgress(onProgress) });
+  const ifcxResult = opts?.paramEvaluation === false
+    ? await parse()
+    : await withIfcxParamEvaluation(parse, { isCurrent: opts?.isCurrent });
+  return ifcxViewerPayload(ifcxResult, buffer, opts);
+}
 
+/** Maps IFCX parser progress into the load's 10-90% band. */
+export function ifcxLoadProgress(onProgress?: (progress: { phase: string; percent: number }) => void) {
+  return (progress: { phase: string; percent: number }) => onProgress?.({ phase: `IFCX ${progress.phase}`, percent: 10 + (progress.percent * 0.8) });
+}
+
+/**
+ * The viewer model of a parsed IFCX result, single file or composed layers:
+ * one mesh conversion, bounds and coordinate info for both. `buffer` becomes
+ * the store's source.
+ */
+export function ifcxViewerPayload(ifcxResult: IfcxParseResult, buffer: ArrayBuffer, opts?: ParseIfcxOptions): ViewerModelPayload {
   const meshes = convertIfcxMeshes(ifcxResult.meshes);
+  const displayOnlyMeshes = ifcxResult.displayOnlyMeshes ? convertIfcxMeshes(ifcxResult.displayOnlyMeshes) : [];
   const pointClouds = convertIfcxPointClouds(ifcxResult.pointClouds ?? []);
   // Treat as overlay-only ONLY when neither meshes nor pointclouds were extracted.
   // Files that carry just point cloud assets (the buildingSMART Point_Cloud
   // samples) still represent a renderable model on their own.
-  if (meshes.length === 0 && pointClouds.length === 0 && ifcxResult.entityCount > 0) {
+  if (
+    !opts?.allowEmptyGeometry &&
+    meshes.length === 0 &&
+    displayOnlyMeshes.length === 0 &&
+    pointClouds.length === 0 &&
+    ifcxResult.entityCount > 0
+  ) {
     throw new Error('overlay-only-ifcx');
   }
 
   const { bounds, stats } = calculateMeshBounds(meshes);
-  // Expand bounds to include point cloud asset extents so fit-to-view, the
-  // section-plane slider, and camera near/far all see the points too.
-  for (const pc of pointClouds) {
-    const { min, max } = pc.chunk.bbox;
-    bounds.min.x = Math.min(bounds.min.x, min[0]);
-    bounds.min.y = Math.min(bounds.min.y, min[1]);
-    bounds.min.z = Math.min(bounds.min.z, min[2]);
-    bounds.max.x = Math.max(bounds.max.x, max[0]);
-    bounds.max.y = Math.max(bounds.max.y, max[1]);
-    bounds.max.z = Math.max(bounds.max.z, max[2]);
+  // Fit every visible mesh without counting rejected bakes in model statistics.
+  for (const mesh of displayOnlyMeshes) updateBoundsFromPositions(bounds, mesh.positions);
+  // Empty geometry (e.g. a collab recipient reconstructing before blob hydration
+  // with `allowEmptyGeometry`): calculateMeshBounds returns ±Infinity sentinels,
+  // which make coordinateInfo invalid. Collapse to a zero box; real bounds arrive
+  // once meshes hydrate.
+  if (meshes.length === 0 && displayOnlyMeshes.length === 0 && pointClouds.length === 0) {
+    bounds.min = { x: 0, y: 0, z: 0 };
+    bounds.max = { x: 0, y: 0, z: 0 };
+  }
+  expandBoundsForPointClouds(bounds, pointClouds);
+  const dataStore = buildIfcxDataStore(ifcxResult, buffer);
+  // Only the small, development-only pilot needs a retained path map on single-file loads.
+  if (import.meta.env?.DEV && buffer.byteLength <= 262144 && ifcxResult.pathToId?.size <= 16) {
+    Object.assign(dataStore, { productPaths: ifcxResult.pathToId });
   }
   return {
-    dataStore: {
-      fileSize: ifcxResult.fileSize,
-      schemaVersion: 'IFC5' as const,
-      entityCount: ifcxResult.entityCount,
-      parseTime: ifcxResult.parseTime,
-      source: new Uint8Array(buffer),
-      entityIndex: { byId: new Map(), byType: new Map() },
-      strings: ifcxResult.strings,
-      entities: ifcxResult.entities,
-      properties: ifcxResult.properties,
-      quantities: ifcxResult.quantities,
-      relationships: ifcxResult.relationships,
-      spatialHierarchy: ifcxResult.spatialHierarchy,
-    } as unknown as IfcDataStore,
+    dataStore,
     geometryResult: {
       meshes,
+      ...(displayOnlyMeshes.length ? { displayOnlyMeshes } : {}),
       pointClouds,
       totalVertices: stats.totalVertices,
       totalTriangles: stats.totalTriangles,
       coordinateInfo: createCoordinateInfo(bounds),
     },
     schemaVersion: 'IFC5',
+    pathToId: ifcxResult.pathToId,
+    idToPath: ifcxResult.idToPath,
   };
 }
 
@@ -193,13 +217,17 @@ export function convertIfcxPointClouds(extractions: PointCloudExtraction[]): Poi
 }
 
 export async function parseGlbViewerModel(buffer: ArrayBuffer): Promise<ViewerModelPayload> {
-  const meshes = loadGLBToMeshData(new Uint8Array(buffer));
+  const { json, bin } = parseGLB(new Uint8Array(buffer));
+  if (!bin) throw new Error('GLB has no binary buffer');
+  const meshes = parseGLBToMeshData(json, bin);
+  const originalResources = parseGLBImageResources(json, bin);
   if (meshes.length === 0) {
     throw new Error('glb-empty');
   }
 
   const { bounds, stats } = calculateMeshBounds(meshes);
   return {
+    originalResources,
     dataStore: createMinimalGlbDataStore(buffer, meshes.length),
     geometryResult: {
       meshes,
@@ -208,102 +236,5 @@ export async function parseGlbViewerModel(buffer: ArrayBuffer): Promise<ViewerMo
       coordinateInfo: createCoordinateInfo(bounds),
     },
     schemaVersion: 'IFC4',
-  };
-}
-
-export async function parseStepBufferViewerModel(options: StepBufferIngestOptions): Promise<StepBufferIngestResult> {
-  const geometryProcessor = new GeometryProcessor({ quality: GeometryQuality.Balanced });
-  await geometryProcessor.init();
-
-  const parser = new IfcParser();
-  const wasmApi = geometryProcessor.getApi();
-  const allMeshes: MeshData[] = [];
-  const cumulativeColorUpdates = new Map<number, RgbaColor>();
-  let finalCoordinateInfo: CoordinateInfo | null = null;
-  let batchIndex = 0;
-  let estimatedTotal = 0;
-  let capturedRtcOffset: { x: number; y: number; z: number } | null = null;
-
-  const dataStorePromise = parser.parseColumnar(options.buffer, {
-    wasmApi,
-    onSpatialReady: (partialStore) => {
-      if (options.shouldAbort?.()) {
-        return;
-      }
-      options.onSpatialReady?.(normalizeDataStoreStoreys(partialStore));
-    },
-  });
-
-  for await (const event of geometryProcessor.processAdaptive(new Uint8Array(options.buffer), {
-    sizeThreshold: 2 * 1024 * 1024,
-    batchSize: options.getDynamicBatchSize(options.fileSizeMB),
-    sharedRtcOffset: options.sharedRtcOffset,
-  })) {
-    if (options.shouldAbort?.()) {
-      break;
-    }
-    switch (event.type) {
-      case 'start':
-        estimatedTotal = event.totalEstimate;
-        break;
-      case 'colorUpdate':
-        for (const [expressId, color] of event.updates) {
-          cumulativeColorUpdates.set(expressId, color);
-        }
-        options.onColorUpdate?.(event.updates);
-        break;
-      case 'rtcOffset':
-        if (event.hasRtc) {
-          capturedRtcOffset = event.rtcOffset;
-          options.onRtcOffset?.({ rtcOffset: event.rtcOffset });
-        }
-        break;
-      case 'batch':
-        batchIndex += 1;
-        for (let i = 0; i < event.meshes.length; i++) {
-          allMeshes.push(event.meshes[i]);
-        }
-        finalCoordinateInfo = event.coordinateInfo ?? null;
-        options.onBatch?.({
-          batchIndex,
-          estimatedTotal,
-          totalSoFar: event.totalSoFar,
-          meshes: event.meshes,
-          coordinateInfo: event.coordinateInfo ?? null,
-        });
-        options.onProgress?.({
-          phase: `Processing geometry (${event.totalSoFar} meshes)`,
-          percent: 10 + Math.min(80, (allMeshes.length / 1000) * 0.8),
-        });
-        break;
-      case 'complete':
-        finalCoordinateInfo = event.coordinateInfo ?? null;
-        break;
-    }
-  }
-
-  const dataStore = normalizeDataStoreStoreys(await dataStorePromise);
-  if (!finalCoordinateInfo) {
-    finalCoordinateInfo = createCoordinateInfo(calculateMeshBounds(allMeshes).bounds);
-  }
-  if (capturedRtcOffset) {
-    finalCoordinateInfo.wasmRtcOffset = capturedRtcOffset;
-  }
-
-  return {
-    dataStore,
-    geometryResult: {
-      meshes: allMeshes,
-      totalVertices: allMeshes.reduce((sum, mesh) => sum + mesh.positions.length / 3, 0),
-      totalTriangles: allMeshes.reduce((sum, mesh) => sum + mesh.indices.length / 3, 0),
-      coordinateInfo: finalCoordinateInfo,
-    },
-    schemaVersion: dataStore.schemaVersion === 'IFC4X3'
-      ? 'IFC4X3'
-      : dataStore.schemaVersion === 'IFC4'
-        ? 'IFC4'
-        : 'IFC2X3',
-    allMeshes,
-    cumulativeColorUpdates,
   };
 }

@@ -19,32 +19,19 @@
  *   const walls = bim.query().byType('IfcWall').toArray();
  */
 
-import { createContext, useContext, type ReactNode } from 'react';
-import type { BimContext } from '@ifc-lite/sdk';
+import { type ReactNode } from 'react';
+import type { SdkStepWriter } from './sdk-step-writer.js';
 import { useBimHost } from './useBimHost.js';
+import { BimReactContext } from './bim-context.js';
 
-const BimReactContext = createContext<BimContext | null>(null);
+export { BimReactContext, useBim, useOptionalBim } from './bim-context.js';
 
 /** Provider that initializes the SDK and makes it available via useBim() */
-export function BimProvider({ children }: { children: ReactNode }) {
-  const bim = useBimHost();
+export function BimProvider({ children, stepWriter }: { children: ReactNode; stepWriter?: SdkStepWriter }) {
+  const bim = useBimHost(stepWriter);
   return (
     <BimReactContext.Provider value={bim}>
       {children}
     </BimReactContext.Provider>
   );
-}
-
-/**
- * Access the BimContext from any component.
- * Must be rendered inside a <BimProvider>.
- *
- * @throws if used outside a BimProvider
- */
-export function useBim(): BimContext {
-  const ctx = useContext(BimReactContext);
-  if (!ctx) {
-    throw new Error('useBim() must be used within a <BimProvider>');
-  }
-  return ctx;
 }

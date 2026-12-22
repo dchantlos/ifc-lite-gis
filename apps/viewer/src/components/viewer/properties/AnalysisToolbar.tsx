@@ -16,6 +16,8 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
+import { useTranslation, type TranslationKey } from '@/i18n';
+import { Button } from '@/components/ui/button';
 import {
   Ruler,
   Square,
@@ -36,16 +38,16 @@ type AnalysisKind = 'area' | 'dimension' | 'distance' | 'lineOfSight' | 'viewshe
 
 interface ToolDef {
   kind: AnalysisKind;
-  label: string;
+  labelKey: TranslationKey;
   Icon: React.ComponentType<{ className?: string }>;
 }
 
 const TOOLS: readonly ToolDef[] = [
-  { kind: 'distance',    label: 'Distance',     Icon: Ruler },
-  { kind: 'area',        label: 'Area',         Icon: Square },
-  { kind: 'dimension',   label: 'Dimension',    Icon: GitMerge },
-  { kind: 'lineOfSight', label: 'Line of Sight', Icon: Eye },
-  { kind: 'viewshed',    label: 'Viewshed',     Icon: Mountain },
+  { kind: 'distance',    labelKey: 'section2d.tools.distance', Icon: Ruler },
+  { kind: 'area',        labelKey: 'section2d.tools.area', Icon: Square },
+  { kind: 'dimension',   labelKey: 'section2d.tools.dimension', Icon: GitMerge },
+  { kind: 'lineOfSight', labelKey: 'properties.locationMap.lineOfSight', Icon: Eye },
+  { kind: 'viewshed',    labelKey: 'properties.locationMap.viewshed', Icon: Mountain },
 ];
 
 function createAnalysis(kind: AnalysisKind) {
@@ -65,6 +67,7 @@ export interface AnalysisToolbarProps {
 }
 
 export function AnalysisToolbar({ view, size = 'default' }: AnalysisToolbarProps) {
+  const { t } = useTranslation();
   const [active, setActive] = useState<AnalysisKind | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -81,7 +84,6 @@ export function AnalysisToolbar({ view, size = 'default' }: AnalysisToolbarProps
     }
     stopActive();
 
-    console.info('[AnalysisToolbar] start', kind);
     const analysis = createAnalysis(kind);
     view.analyses.add(analysis);
 
@@ -125,7 +127,7 @@ export function AnalysisToolbar({ view, size = 'default' }: AnalysisToolbarProps
       };
       await place(controller.signal);
     } catch (err) {
-      if (!promiseUtils.isAbortError(err)) {
+      if (!(err instanceof Error && promiseUtils.isAbortError(err))) {
         console.error('[AnalysisToolbar] place failed', err);
       }
     } finally {
@@ -144,41 +146,41 @@ export function AnalysisToolbar({ view, size = 'default' }: AnalysisToolbarProps
   // Cleanup on unmount.
   useEffect(() => () => { abortRef.current?.abort(); }, []);
 
-  const btnSize = size === 'compact' ? 'h-6 px-1.5 text-[10px]' : 'h-8 px-2 text-xs';
+  const btnSize = size === 'compact' ? 'h-6 px-1.5 text-2xs' : 'h-8 px-2 text-xs';
   const iconSize = size === 'compact' ? 'h-3 w-3' : 'h-3.5 w-3.5';
 
   return (
-    <div className="flex flex-wrap items-center gap-1 p-1 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-sm border border-zinc-300 dark:border-zinc-700 rounded shadow-sm">
-      {TOOLS.map(({ kind, label, Icon }) => {
+    <div className="flex flex-wrap items-center gap-1 p-1 bg-popover/95 text-popover-foreground backdrop-blur-sm border border-border rounded shadow-sm">
+      {TOOLS.map(({ kind, labelKey, Icon }) => {
+        const label = t(labelKey);
         const isActive = active === kind;
         return (
-          <button
+          <Button
             key={kind}
             type="button"
+            variant="toggle"
             disabled={!view}
             onClick={() => (isActive ? stopActive() : startTool(kind))}
-            className={`flex items-center gap-1 ${btnSize} font-medium border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
-              isActive
-                ? 'bg-teal-600 text-white border-teal-700'
-                : 'bg-zinc-50 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-700'
-            }`}
-            title={isActive ? `${label} — click to stop` : label}
+            className={`gap-1 ${btnSize}`}
+            aria-pressed={isActive}
+            title={label}
           >
             <Icon className={iconSize} />
             {size === 'default' && <span>{label}</span>}
-          </button>
+          </Button>
         );
       })}
-      <button
+      <Button
         type="button"
+        variant="ghost"
         disabled={!view}
         onClick={clearAll}
-        className={`flex items-center gap-1 ${btnSize} font-medium border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-red-50 dark:hover:bg-red-950/40 hover:text-red-700 dark:hover:text-red-300 hover:border-red-300 dark:hover:border-red-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed ml-auto`}
-        title="Clear all analyses"
+        className={`ml-auto gap-1 hover:text-danger ${btnSize}`}
+        title={t('measure.clearAll')}
       >
         <X className={iconSize} />
-        {size === 'default' && <span>Clear</span>}
-      </button>
+        {size === 'default' && <span>{t('common.clear')}</span>}
+      </Button>
     </div>
   );
 }

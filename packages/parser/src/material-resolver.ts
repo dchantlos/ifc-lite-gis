@@ -2,45 +2,65 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-/**
- * Material resolution — extracts and resolves IFC material assignments
- * including layers, profiles, constituents, lists, and *Usage indirection.
- * Includes cycle detection for recursive material references.
- */
+/** Resolves material assignments and aggregates their weighted usage. */
 
 import { EntityExtractor } from './entity-extractor.js';
+import { readMaterialDefinition, weightMaterialMembers } from './material-members.js';
+import { materialRecordReader, materialAssignmentState, type MaterialReadView, type MaterialRecordReader } from './material-overlay.js';
+import { attachConstituentWidths } from './material-constituent-widths.js';
+import { resolveMaterial } from './material-definitions.js';
 import { RelationshipType } from '@ifc-lite/data';
 import type { IfcDataStore } from './columnar-parser.js';
+import { isIfcTypeLikeEntity } from './columnar-parser-indexes.js';
+import { resolveAllMaterialDefIds, resolveOwnMaterialDefIds } from './material-associations.js';
+export { resolveAllMaterialDefIds } from './material-associations.js';
+import type {
+    MaterialInfo,
+    MaterialLeaf,
+    MaterialUsage,
+} from './material-resolver-types.js';
+export type {
+    MaterialInfo,
+    MaterialLayerInfo,
+    MaterialProfileInfo,
+    MaterialConstituentInfo,
+    MaterialLeaf,
+    MaterialUsage,
+} from './material-resolver-types.js';
 
-export interface MaterialInfo {
-    type: 'Material' | 'MaterialLayerSet' | 'MaterialProfileSet' | 'MaterialConstituentSet' | 'MaterialList';
-    name?: string;
-    description?: string;
-    layers?: MaterialLayerInfo[];
-    profiles?: MaterialProfileInfo[];
-    constituents?: MaterialConstituentInfo[];
-    materials?: string[];
-}
-
-export interface MaterialLayerInfo {
-    materialName?: string;
-    thickness?: number;
-    isVentilated?: boolean;
-    name?: string;
-    category?: string;
-}
-
-export interface MaterialProfileInfo {
-    materialName?: string;
-    name?: string;
-    category?: string;
-}
-
-export interface MaterialConstituentInfo {
-    materialName?: string;
-    name?: string;
-    fraction?: number;
-    category?: string;
+/**
+ * Extract EVERY material association for an entity ON-DEMAND, resolved to
+ * full material structures (layers, profiles, constituents, lists). Most
+ * entities carry one; exporters that attach e.g. a layer set *and* a plain
+ * fallback IfcMaterial yield several. Order matches
+ * {@link resolveAllMaterialDefIds}. Consumers that need a single value use
+ * {@link extractMaterialsOnDemand} (=== element 0 here).
+ * An optional native view applies current assignments, aliases and material edits.
+ */
+export function extractAllMaterialsOnDemand(
+    store: IfcDataStore, entityId: number, view?: MaterialReadView | null,
+): MaterialInfo[] {
+    const { ownerId, defIds, complete } = materialAssignmentState(store, entityId, view);
+    const read = materialRecordReader(store, view);
+    const materials = defIds.map((id): MaterialInfo => {
+        const record = read(id);
+        if (!store.source?.length) {
+            const edits = view?.getEffectiveChanges?.().some(edit => {
+                if (!['attribute', 'type', 'entity-deleted'].includes(edit.kind)) return false;
+                // @raw-entity-enumeration-ok Immutable source kind identifies a current effective edit; material membership and values come from the effective reader.
+                const sourceType = store.entityIndex.byId.get(edit.entityId)?.type ?? store.deferredEntityIndex?.get(edit.entityId)?.type;
+                return edit.entityId === id || Boolean(sourceType?.toUpperCase().startsWith('IFCMATERIAL'));
+            });
+            const forwarded = complete && !edits ? store.resolvedMaterials?.get(ownerId)?.get(id) : undefined;
+            if (forwarded) return forwarded;
+            if (!record || record.type.toUpperCase() !== 'IFCMATERIAL') return { type: 'Material', unresolved: true };
+        }
+        return resolveMaterial(store, read, id, new Set(), view?.resolveBaseEntityId?.(entityId) ?? entityId) ?? { type: 'Material', unresolved: true };
+    });
+    if (store.source?.length && materials.some(info => info.constituents?.length)) {
+        attachConstituentWidths(store, view?.resolveBaseEntityId?.(entityId) ?? entityId, materials, read);
+    }
+    return materials;
 }
 
 /**
@@ -49,237 +69,273 @@ export interface MaterialConstituentInfo {
  * Falls back to relationship graph when on-demand map is not available (e.g., server-loaded models).
  * Also checks type-level material assignments via IfcRelDefinesByType.
  * Resolves the full material structure (layers, profiles, constituents, lists).
+ * Returns the entity's PRIMARY material (lowest-rel-express-id association);
+ * use {@link extractAllMaterialsOnDemand} when every association matters.
  */
-export function extractMaterialsOnDemand(
-    store: IfcDataStore,
-    entityId: number
-): MaterialInfo | null {
-    let materialId: number | undefined;
+export function extractMaterialsOnDemand(store: IfcDataStore, entityId: number, view?: MaterialReadView | null): MaterialInfo | null {
+    const first = extractAllMaterialsOnDemand(store, entityId, view)[0];
+    return first?.unresolved ? null : first ?? null;
+}
 
-    if (store.onDemandMaterialMap) {
-        materialId = store.onDemandMaterialMap.get(entityId);
-    } else if (store.relationships) {
-        // Fallback: use relationship graph (server-loaded models)
-        const related = store.relationships.getRelated(entityId, RelationshipType.AssociatesMaterial, 'inverse');
-        if (related.length > 0) materialId = related[0];
-    }
+// ============================================================================
+// Material → element usage, leaf-material resolution, and display helpers.
+//
+// Powers the viewer's "Materials" hierarchy tab and the per-material totals
+// panel (issue #978). These resolve the *base* IfcMaterial(s) reachable from
+// an element's association (a layer/profile/constituent set fans out to its
+// member materials) plus a volume *weight* per base material so the panel can
+// apportion an element's quantity across the materials it is built from.
+// ============================================================================
 
-    // Check type-level material if occurrence has none
-    if (materialId === undefined && store.relationships) {
-        const typeIds = store.relationships.getRelated(entityId, RelationshipType.DefinesByType, 'inverse');
-        for (const typeId of typeIds) {
-            if (store.onDemandMaterialMap) {
-                materialId = store.onDemandMaterialMap.get(typeId);
-            } else {
-                const related = store.relationships.getRelated(typeId, RelationshipType.AssociatesMaterial, 'inverse');
-                if (related.length > 0) materialId = related[0];
-            }
-            if (materialId !== undefined) break;
-        }
-    }
-
-    if (materialId === undefined) return null;
-    if (!store.source?.length) return null;
-
-    const extractor = new EntityExtractor(store.source);
-    return resolveMaterial(store, extractor, materialId, new Set());
+/** Resolve an entity ref from the primary index, falling back to deferred atoms. */
+function getRef(store: IfcDataStore, id: number) {
+    // @raw-entity-enumeration-ok point lookup for one definition or member id from a parsed material attribute
+    return store.entityIndex.byId.get(id) ?? store.deferredEntityIndex?.get(id);
 }
 
 /**
- * Resolve a material entity by ID, handling all IFC material types.
- * Uses visited set to prevent infinite recursion on cyclic *Usage references.
+ * Resolve the material *definition* directly associated with an element
+ * (IfcMaterial / IfcMaterial*Set / *Usage). Mirrors the lookup at the top of
+ * {@link extractMaterialsOnDemand}: occurrence association first, then the
+ * element's type. Returns the definition express id, or undefined.
  */
-function resolveMaterial(
-    store: IfcDataStore,
-    extractor: EntityExtractor,
-    materialId: number,
-    visited: Set<number> = new Set()
-): MaterialInfo | null {
-    if (visited.has(materialId)) return null;
-    visited.add(materialId);
+export function resolveMaterialDefId(store: IfcDataStore, entityId: number): number | undefined {
+    return resolveAllMaterialDefIds(store, entityId)[0];
+}
 
-    const ref = store.entityIndex.byId.get(materialId);
-    if (!ref) return null;
+const leavesCache = new WeakMap<IfcDataStore, Map<number, MaterialLeaf[]>>();
 
-    const entity = extractor.extractEntity(ref);
-    if (!entity) return null;
+/**
+ * Resolve the base IfcMaterial(s) for a material definition, with a volume
+ * weight per material. Layer sets split by layer thickness, constituent sets by
+ * fraction, profile/list sets equally; a plain IfcMaterial yields a single
+ * leaf with weight 1. Results are memoised per (store, defId) — a type-shared
+ * layer set is resolved once for the whole model.
+ */
+export function collectMaterialLeaves(store: IfcDataStore, defId: number, view?: MaterialReadView | null): MaterialLeaf[] {
+    if (view) return resolveLeaves(materialRecordReader(store, view), defId);
+    let cache = leavesCache.get(store);
+    if (!cache) { cache = new Map(); leavesCache.set(store, cache); }
+    const cached = cache.get(defId);
+    if (cached) return cached;
 
-    const typeUpper = entity.type.toUpperCase();
-    const attrs = entity.attributes || [];
-
-    switch (typeUpper) {
-        case 'IFCMATERIAL': {
-            // IfcMaterial: [Name, Description, Category]
-            return {
-                type: 'Material',
-                name: typeof attrs[0] === 'string' ? attrs[0] : undefined,
-                description: typeof attrs[1] === 'string' ? attrs[1] : undefined,
-            };
-        }
-
-        case 'IFCMATERIALLAYERSET': {
-            // IfcMaterialLayerSet: [MaterialLayers, LayerSetName, Description]
-            const layerIds = Array.isArray(attrs[0]) ? attrs[0].filter((id): id is number => typeof id === 'number') : [];
-            const layers: MaterialLayerInfo[] = [];
-
-            for (const layerId of layerIds) {
-                const layerRef = store.entityIndex.byId.get(layerId);
-                if (!layerRef) continue;
-                const layerEntity = extractor.extractEntity(layerRef);
-                if (!layerEntity) continue;
-
-                const la = layerEntity.attributes || [];
-                // IfcMaterialLayer: [Material, LayerThickness, IsVentilated, Name, Description, Category, Priority]
-                const matId = typeof la[0] === 'number' ? la[0] : undefined;
-                let materialName: string | undefined;
-                if (matId) {
-                    const matRef = store.entityIndex.byId.get(matId);
-                    if (matRef) {
-                        const matEntity = extractor.extractEntity(matRef);
-                        if (matEntity) {
-                            materialName = typeof matEntity.attributes?.[0] === 'string' ? matEntity.attributes[0] : undefined;
-                        }
-                    }
-                }
-
-                layers.push({
-                    materialName,
-                    thickness: typeof la[1] === 'number' ? la[1] : undefined,
-                    isVentilated: la[2] === true || la[2] === '.T.',
-                    name: typeof la[3] === 'string' ? la[3] : undefined,
-                    category: typeof la[5] === 'string' ? la[5] : undefined,
-                });
-            }
-
-            return {
-                type: 'MaterialLayerSet',
-                name: typeof attrs[1] === 'string' ? attrs[1] : undefined,
-                description: typeof attrs[2] === 'string' ? attrs[2] : undefined,
-                layers,
-            };
-        }
-
-        case 'IFCMATERIALPROFILESET': {
-            // IfcMaterialProfileSet: [Name, Description, MaterialProfiles, CompositeProfile]
-            const profileIds = Array.isArray(attrs[2]) ? attrs[2].filter((id): id is number => typeof id === 'number') : [];
-            const profiles: MaterialProfileInfo[] = [];
-
-            for (const profId of profileIds) {
-                const profRef = store.entityIndex.byId.get(profId);
-                if (!profRef) continue;
-                const profEntity = extractor.extractEntity(profRef);
-                if (!profEntity) continue;
-
-                const pa = profEntity.attributes || [];
-                // IfcMaterialProfile: [Name, Description, Material, Profile, Priority, Category]
-                const matId = typeof pa[2] === 'number' ? pa[2] : undefined;
-                let materialName: string | undefined;
-                if (matId) {
-                    const matRef = store.entityIndex.byId.get(matId);
-                    if (matRef) {
-                        const matEntity = extractor.extractEntity(matRef);
-                        if (matEntity) {
-                            materialName = typeof matEntity.attributes?.[0] === 'string' ? matEntity.attributes[0] : undefined;
-                        }
-                    }
-                }
-
-                profiles.push({
-                    materialName,
-                    name: typeof pa[0] === 'string' ? pa[0] : undefined,
-                    category: typeof pa[5] === 'string' ? pa[5] : undefined,
-                });
-            }
-
-            return {
-                type: 'MaterialProfileSet',
-                name: typeof attrs[0] === 'string' ? attrs[0] : undefined,
-                description: typeof attrs[1] === 'string' ? attrs[1] : undefined,
-                profiles,
-            };
-        }
-
-        case 'IFCMATERIALCONSTITUENTSET': {
-            // IfcMaterialConstituentSet: [Name, Description, MaterialConstituents]
-            const constituentIds = Array.isArray(attrs[2]) ? attrs[2].filter((id): id is number => typeof id === 'number') : [];
-            const constituents: MaterialConstituentInfo[] = [];
-
-            for (const constId of constituentIds) {
-                const constRef = store.entityIndex.byId.get(constId);
-                if (!constRef) continue;
-                const constEntity = extractor.extractEntity(constRef);
-                if (!constEntity) continue;
-
-                const ca = constEntity.attributes || [];
-                // IfcMaterialConstituent: [Name, Description, Material, Fraction, Category]
-                const matId = typeof ca[2] === 'number' ? ca[2] : undefined;
-                let materialName: string | undefined;
-                if (matId) {
-                    const matRef = store.entityIndex.byId.get(matId);
-                    if (matRef) {
-                        const matEntity = extractor.extractEntity(matRef);
-                        if (matEntity) {
-                            materialName = typeof matEntity.attributes?.[0] === 'string' ? matEntity.attributes[0] : undefined;
-                        }
-                    }
-                }
-
-                constituents.push({
-                    materialName,
-                    name: typeof ca[0] === 'string' ? ca[0] : undefined,
-                    fraction: typeof ca[3] === 'number' ? ca[3] : undefined,
-                    category: typeof ca[4] === 'string' ? ca[4] : undefined,
-                });
-            }
-
-            return {
-                type: 'MaterialConstituentSet',
-                name: typeof attrs[0] === 'string' ? attrs[0] : undefined,
-                description: typeof attrs[1] === 'string' ? attrs[1] : undefined,
-                constituents,
-            };
-        }
-
-        case 'IFCMATERIALLIST': {
-            // IfcMaterialList: [Materials]
-            const matIds = Array.isArray(attrs[0]) ? attrs[0].filter((id): id is number => typeof id === 'number') : [];
-            const materials: string[] = [];
-
-            for (const matId of matIds) {
-                const matRef = store.entityIndex.byId.get(matId);
-                if (!matRef) continue;
-                const matEntity = extractor.extractEntity(matRef);
-                if (matEntity) {
-                    const name = typeof matEntity.attributes?.[0] === 'string' ? matEntity.attributes[0] : `Material #${matId}`;
-                    materials.push(name);
-                }
-            }
-
-            return {
-                type: 'MaterialList',
-                materials,
-            };
-        }
-
-        case 'IFCMATERIALLAYERSETUSAGE': {
-            // IfcMaterialLayerSetUsage: [ForLayerSet, LayerSetDirection, DirectionSense, OffsetFromReferenceLine, ...]
-            const layerSetId = typeof attrs[0] === 'number' ? attrs[0] : undefined;
-            if (layerSetId) {
-                return resolveMaterial(store, extractor, layerSetId, visited);
-            }
-            return null;
-        }
-
-        case 'IFCMATERIALPROFILESETUSAGE': {
-            // IfcMaterialProfileSetUsage: [ForProfileSet, ...]
-            const profileSetId = typeof attrs[0] === 'number' ? attrs[0] : undefined;
-            if (profileSetId) {
-                return resolveMaterial(store, extractor, profileSetId, visited);
-            }
-            return null;
-        }
-
-        default:
-            return null;
+    let result: MaterialLeaf[];
+    if (store.source?.length) {
+        result = resolveLeaves(materialRecordReader(store), defId);
+    } else {
+        // Source-less store (server-loaded models keep `source` as an EMPTY
+        // Uint8Array): a definition's internal structure (layers/profiles/
+        // constituents -> base materials) lives in attribute references that
+        // the server does not emit as relationship rows, so it cannot be
+        // fanned out here. Surface the definition itself as one opaque leaf
+        // carrying the element's full weight - the usage index then still
+        // groups elements by their material association instead of staying
+        // empty. Dangling definition refs resolve to nothing, mirroring
+        // resolveLeaves.
+        const ref = getRef(store, defId);
+        result = ref
+            ? [{ id: defId, name: store.entities?.getName(defId) || undefined, weight: 1 }]
+            : [];
     }
+    cache.set(defId, result);
+    return result;
+}
+
+/** Accumulate a leaf into the map, summing weights when the material repeats. */
+function mergeLeaves(into: Map<number, MaterialLeaf>, leaf: MaterialLeaf): void {
+    const existing = into.get(leaf.id);
+    if (existing) {
+        existing.weight += leaf.weight;
+        if (!existing.name && leaf.name) existing.name = leaf.name;
+        if (!existing.category && leaf.category) existing.category = leaf.category;
+    } else {
+        into.set(leaf.id, { ...leaf });
+    }
+}
+
+function resolveLeaves(read: MaterialRecordReader, defId: number): MaterialLeaf[] {
+    const merged = new Map<number, MaterialLeaf>();
+    const definition = readMaterialDefinition(read, defId, 'usage');
+    for (const [i, member] of weightMaterialMembers(definition).members.entries()) {
+        const { materialId, materialName, fraction } = member;
+        if (materialId === null) continue;
+        mergeLeaves(merged, { id: materialId, name: materialName, category: definition.members[i].category, weight: fraction });
+    }
+    return [...merged.values()];
+}
+
+const usageIndexCache = new WeakMap<IfcDataStore, Map<number, MaterialUsage>>();
+
+/**
+ * Build (and memoise) the model-wide index of base material → using elements,
+ * with per-element volume weights. Element enumeration comes from the forward
+ * `onDemandMaterialMap` (element → definition list) that the parser already
+ * builds, falling back to the relationship graph's AssociatesMaterial edges
+ * (server-loaded models). Each element's definition list is preferentially
+ * resolved from the graph (rel-express-id order, deduped) so multiple
+ * IfcRelAssociatesMaterial per element all surface deterministically. Keyed
+ * by base IfcMaterial express id.
+ */
+export function buildMaterialUsageIndex(store: IfcDataStore): Map<number, MaterialUsage> {
+    const cached = usageIndexCache.get(store);
+    if (cached) return cached;
+
+    const usage = new Map<number, MaterialUsage>();
+
+    // Element -> material-definition list. Prefer the parser's forward
+    // `onDemandMaterialMap`; when it's absent (server-loaded models) fall back
+    // to the relationship graph's AssociatesMaterial edges - the same fallback
+    // extractMaterialsOnDemand uses - so the model-wide index still populates
+    // instead of silently caching an empty map forever. Candidates are
+    // enumerated via entityIndex.byId (every server entity is indexed there):
+    // the server's facade graph exposes only getRelated/getEdges closures over
+    // private maps and keeps `inverse.offsets` as an EMPTY Map, so iterating
+    // the CSR columns is not an option for the exact store this fallback
+    // serves.
+    let forward = store.onDemandMaterialMap;
+    if (!forward && store.relationships) {
+        const rebuilt = new Map<number, number[]>();
+        // @raw-entity-enumeration-ok the source-less server fallback has no forward material map; this index enumerates its complete immutable server entity domain
+        for (const entityId of store.entityIndex.byId.keys()) {
+            const defs = store.relationships.getRelated(entityId, RelationshipType.AssociatesMaterial, 'inverse');
+            if (defs.length > 0) rebuilt.set(entityId, defs);
+        }
+        forward = rebuilt;
+    }
+
+    // No source requirement: server-loaded stores carry an EMPTY source buffer,
+    // and collectMaterialLeaves has a source-less path (the definition becomes
+    // one opaque full-weight leaf) precisely so this index works for them.
+    if (forward && forward.size > 0) {
+        // One entries-row per (material, element): the totals panel counts
+        // rows, so an element must never appear twice under one material —
+        // duplicate DefinesByType edges (malformed double-typing) and repeated
+        // leaves must not add rows. But when SEVERAL of an element's
+        // associations resolve to the same base material (e.g. a layer set
+        // containing A plus a plain association to A) their weights ACCUMULATE
+        // on that single row instead of the later association being dropped
+        // (which would make the total depend on rel order).
+        const rowPerMaterial = new Map<number, Map<number, { entityId: number; weight: number }>>();
+        // A (malformed) multi-typed occurrence must aggregate only its WINNING
+        // type — the first material-bearing one in DefinesByType order, the
+        // same precedence resolveAllMaterialDefIds applies — or two type keys
+        // would each expand to it and double-count its quantities.
+        const winningTypeCache = new Map<number, number | undefined>();
+        const winningTypeFor = (occId: number): number | undefined => {
+            if (winningTypeCache.has(occId)) return winningTypeCache.get(occId);
+            let winner: number | undefined;
+            const typeIds = store.relationships!.getRelated(occId, RelationshipType.DefinesByType, 'inverse');
+            for (const typeId of typeIds) {
+                if (resolveOwnMaterialDefIds(store, typeId).length > 0) { winner = typeId; break; }
+            }
+            winningTypeCache.set(occId, winner);
+            return winner;
+        };
+        for (const [entityId, mappedDefIds] of forward) {
+            // IfcRelAssociatesMaterial commonly targets the TYPE entity
+            // (IfcDoorType etc.). The tab/totals need occurrences — a type
+            // has no geometry, so a type-keyed entry is invisible in the
+            // By Material tree (geom filter) and mis-attributes quantities
+            // (#1755). Expand type keys to their instances via forward
+            // DefinesByType edges; occurrences with their OWN association
+            // are skipped (IFC precedence: occurrence overrides type — they
+            // get their entry from their own map iteration). The type keeps
+            // no entry of its own: a zero-instance type would only produce
+            // dead rows. Stores without a relationship graph (minimal test
+            // stores) keep the old verbatim behavior.
+            const ref = getRef(store, entityId);
+            let targets: readonly number[];
+            if (ref && store.relationships && isIfcTypeLikeEntity(ref.type.toUpperCase())) {
+                targets = store.relationships
+                    .getRelated(entityId, RelationshipType.DefinesByType, 'forward')
+                    .filter((occId) => !forward!.has(occId) && winningTypeFor(occId) === entityId);
+            } else {
+                targets = [entityId];
+            }
+            if (targets.length === 0) continue;
+            // Duplicate forward edges (malformed double-typing) must not
+            // double a target's contribution within this map key.
+            const uniqueTargets = targets.length > 1 ? [...new Set(targets)] : targets;
+
+            // Every association of this map key — an element carrying e.g. a
+            // layer set AND a fallback IfcMaterial must appear under both.
+            // Prefer the graph (rel-id-ordered, deduped); fall back to the
+            // map's own list when the store has no graph.
+            const graphDefIds = store.relationships ? resolveOwnMaterialDefIds(store, entityId) : [];
+            const defIds = graphDefIds.length > 0 ? graphDefIds : [...new Set(mappedDefIds)];
+            for (const defId of defIds) {
+                const leaves = collectMaterialLeaves(store, defId);
+                for (const leaf of leaves) {
+                    let entry = usage.get(leaf.id);
+                    if (!entry) {
+                        const leafRef = getRef(store, leaf.id);
+                        entry = {
+                            id: leaf.id,
+                            name: leaf.name || `Material #${leaf.id}`,
+                            category: leaf.category,
+                            ifcClass: leafRef?.type || 'IfcMaterial',
+                            entries: [],
+                        };
+                        usage.set(leaf.id, entry);
+                    }
+                    let rows = rowPerMaterial.get(leaf.id);
+                    if (!rows) { rows = new Map(); rowPerMaterial.set(leaf.id, rows); }
+                    for (const target of uniqueTargets) {
+                        const row = rows.get(target);
+                        if (row) {
+                            row.weight += leaf.weight;
+                        } else {
+                            const fresh = { entityId: target, weight: leaf.weight };
+                            rows.set(target, fresh);
+                            entry.entries.push(fresh);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Don't memoise an empty index built from a store that had NO material
+    // inputs at all (no forward map, no relationship graph, no source): such a
+    // store may be populated later (a load that wires onDemandMaterialMap /
+    // relationships after first render), and a cached empty result would mask
+    // it forever. Non-empty results, or empty ones from a store that did have
+    // inputs (a genuinely material-free model), are safe to cache.
+    const hadInputs = (store.onDemandMaterialMap?.size ?? 0) > 0
+        || !!store.relationships
+        || !!store.source?.length;
+    if (usage.size > 0 || hadInputs) {
+        usageIndexCache.set(store, usage);
+    }
+    return usage;
+}
+
+const displayCache = new WeakMap<IfcDataStore, Map<number, { name: string; type: string }>>();
+
+/** Resolve a material entity's display name + IFC class for headers/labels.
+ *  Memoised per (store, materialId) — callers resolve many materials in a loop. */
+export function getMaterialDisplay(store: IfcDataStore, materialId: number, view?: MaterialReadView | null): { name: string; type: string } {
+    if (view) {
+        const record = materialRecordReader(store, view)(materialId);
+        return { name: typeof record?.attributes[0] === 'string' ? record.attributes[0] : `Material #${materialId}`,
+            type: record?.type ?? 'IfcMaterial' };
+    }
+    let cache = displayCache.get(store);
+    if (!cache) { cache = new Map(); displayCache.set(store, cache); }
+    const hit = cache.get(materialId);
+    if (hit) return hit;
+
+    const ref = getRef(store, materialId);
+    const type = ref?.type || 'IfcMaterial';
+    let result: { name: string; type: string };
+    if (!ref || !store.source?.length) {
+        result = { name: `Material #${materialId}`, type };
+    } else {
+        const extractor = new EntityExtractor(store.source);
+        const attrs = extractor.extractEntity(ref)?.attributes ?? [];
+        const name = typeof attrs[0] === 'string' && attrs[0] ? attrs[0] : `Material #${materialId}`;
+        result = { name, type };
+    }
+    cache.set(materialId, result);
+    return result;
 }

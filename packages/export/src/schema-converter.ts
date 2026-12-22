@@ -1,50 +1,41 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-
 /**
  * IFC Schema Version Converter
  *
  * Handles entity type renaming and attribute rewriting when converting
  * between IFC schema versions (IFC2X3, IFC4, IFC4X3, IFC5).
  *
- * Key differences between schemas:
- * - IFC2X3 → IFC4: IfcWallStandardCase → IfcWall (with PredefinedType),
- *   spatial hierarchy changes, removed/renamed entity types
- * - IFC4 → IFC4X3: New facility types (bridge, road, railway, marine),
- *   IfcBuiltElement replaces IfcBuildingElement in some cases
- * - IFC5: Alpha spec — STEP-based with different attribute ordering,
- *   entity names largely aligned with IFC4X3 but schema header is 'IFC5'
- *
- * This module works at the STEP text level: it rewrites entity type names
- * and adjusts attribute counts via regex replacement on raw STEP lines.
+ * Rewrites entity type names and slot layouts in STEP text.
  */
 
+import { upgradeNamedType } from './schema-converter-ifc4x3-upgrade.js';
+import type { RandomSource } from '@ifc-lite/encoding';
+import { Ifc2x3SlotFill } from './schema-converter-ifc2x3-slots.js';
+import type { Ifc4SlotCheck } from './schema-converter-ifc4-slots.js';
+import type { EnumReconciliation } from './schema-converter-enums.js';
+import { MaterialReferents } from './schema-converter-material-referent.js';
+import { SpaceBoundaryElements } from './schema-converter-space-boundary.js';
+import { mepIfc2x3Types } from './schema-converter-mep.js';
+import { carryUserDefinedLabel } from './schema-converter-userdefined-label.js';
+import { indexedCurveRecord } from './schema-converter-indexed-curves.js';
+import { DELETED_SUBTYPES, upgradeCountsSlots, upgradeRename } from './schema-converter-attr-maps.js';
+import { retypeInPlace } from './schema-converter-retyped.js';
+import { attrNameTable, convertRecord, shouldSkipEntity } from './schema-converter-record.js';
+
+export { attrNameTable, shouldSkipEntity };
 export type IfcSchemaVersion = 'IFC2X3' | 'IFC4' | 'IFC4X3' | 'IFC5';
-
-/**
- * Entity type name mappings between schema versions.
- *
- * Maps (sourceSchema, entityType) → targetEntityType.
- * Only entries that actually differ are listed — types that are the same
- * across all schemas are passed through unchanged.
- */
-
 // ─── IFC2X3 → IFC4 type renames ────────────────────────────────────────────
-// IFC2X3 had several *StandardCase subtypes that were folded into parent
-// types in IFC4 (with PredefinedType discriminator instead).
 const IFC2X3_TO_IFC4: Map<string, string> = new Map([
-  // StandardCase types removed in IFC4 (kept for backwards compat but deprecated)
-  // In IFC4 these are valid but deprecated; we keep them as-is.
-  // Only types that were truly removed/renamed:
   ['IFCELECTRICDISTRIBUTIONPOINT', 'IFCELECTRICDISTRIBUTIONBOARD'],
   ['IFCGASTERMINALTYPE', 'IFCBURNERTYPE'],
   ['IFCEQUIPMENTELEMENT', 'IFCBUILDINGELEMENTPROXY'],
+  ['IFCRELCONNECTSSTRUCTURALELEMENT', 'IFCRELASSIGNSTOPRODUCT'],
 ]);
-
+const IFC2X3_UP = new Map([...IFC2X3_TO_IFC4, ...DELETED_SUBTYPES]); // + the subtypes IFC4 deleted, not for IFC5 (#10902)
 // ─── IFC4 → IFC2X3 type renames (reverse) ──────────────────────────────────
 const IFC4_TO_IFC2X3: Map<string, string> = new Map([
-  ['IFCELECTRICDISTRIBUTIONBOARD', 'IFCELECTRICDISTRIBUTIONPOINT'],
   ['IFCBURNERTYPE', 'IFCGASTERMINALTYPE'],
   // Types added in IFC4 that have no IFC2X3 equivalent → proxy
   ['IFCCHIMNEY', 'IFCBUILDINGELEMENTPROXY'],
@@ -56,6 +47,38 @@ const IFC4_TO_IFC2X3: Map<string, string> = new Map([
   ['IFCCOURSE', 'IFCBUILDINGELEMENTPROXY'],
   ['IFCPAVEMENT', 'IFCSLAB'],
   ['IFCKERB', 'IFCBUILDINGELEMENTPROXY'],
+  // IFC4 renamed the IFC2X3 door/window type objects. Left unmapped,
+  // `resolveUnrepresentedEntity` treated them as having NO IFC2X3
+  // representation and replaced every one with an IFCPROXY carrying a
+  // freshly minted GlobalId — losing the source GlobalId, Name and psets —
+  // even though IfcDoorStyle/IfcWindowStyle are real targets. The attribute
+  // lists only partially overlap, so `BY_NAME_ATTR_REMAP_TYPES`
+  // (schema-converter-attr-remap.ts) also reconciles them by name.
+  ['IFCDOORTYPE', 'IFCDOORSTYLE'],
+  ['IFCWINDOWTYPE', 'IFCWINDOWSTYLE'],
+  // Structural analysis domain (#4206): IfcStructuralLoadCase, IfcStructuralCurveAction
+  // and IfcStructuralSurfaceAction are all IfcRoot subtypes with a real IFC2X3
+  // target under a DIFFERENT name. Left unmapped, `resolveUnrepresentedEntity`
+  // silently replaced every one with an IFCPROXY — losing the GlobalId, the
+  // applied load reference and the load/action classification even though
+  // IFC2X3 has a real (if differently shaped) target for each.
+  // IfcStructuralLoadCase(IFC4) has no IFC2X3 counterpart of its own name;
+  // IFC2X3 folds load cases into `IfcStructuralLoadGroup` with
+  // `PredefinedType=.LOAD_CASE.` and no `SelfWeightCoefficients` slot — a
+  // strict attribute-name prefix, so the trim path below reconciles it
+  // without help from `BY_NAME_ATTR_REMAP_TYPES`. Coefficients: schema-converter-structural-carriers.ts.
+  ['IFCSTRUCTURALLOADCASE', 'IFCSTRUCTURALLOADGROUP'],
+  // IfcStructuralCurveAction/SurfaceAction(IFC4) rename to
+  // IfcStructuralLinearAction/PlanarAction(IFC2X3): both carry the same
+  // attributes through `GlobalOrLocal`/`DestabilizingLoad`, but IFC2X3 then
+  // inserts an optional `CausedBy` before `ProjectedOrTrue` where IFC4
+  // appends `PredefinedType` instead, so neither list is a positional prefix
+  // of the other — `BY_NAME_ATTR_REMAP_TYPES` reconciles both by name.
+  ['IFCSTRUCTURALCURVEACTION', 'IFCSTRUCTURALLINEARACTION'],
+  ['IFCSTRUCTURALSURFACEACTION', 'IFCSTRUCTURALPLANARACTION'],
+  // #10763: IFC4 deleted these subtypes for their now-concrete supertypes (see the reviewed attribute maps).
+  ['IFCMATERIALPROPERTIES', 'IFCEXTENDEDMATERIALPROPERTIES'],
+  ['IFCPROFILEPROPERTIES', 'IFCGENERALPROFILEPROPERTIES'],
   // IFC4X3 spatial structure → IFC2X3 equivalents
   ['IFCFACILITY', 'IFCBUILDING'],
   ['IFCFACILITYPART', 'IFCBUILDINGSTOREY'],
@@ -77,6 +100,7 @@ const IFC4_TO_IFC4X3: Map<string, string> = new Map([
   // IfcBuildingElement → IfcBuiltElement (IFC4X3 rename)
   // Note: both exist in IFC4X3 for backwards compat, but IfcBuiltElement is canonical
 ]);
+let ifc2x3ToIfc4x3: Map<string, string> | undefined, ifc2x3ToIfc5: Map<string, string> | undefined;
 
 // ─── IFC4X3 → IFC4 type renames ────────────────────────────────────────────
 const IFC4X3_TO_IFC4: Map<string, string> = new Map([
@@ -107,73 +131,12 @@ const IFC4X3_TO_IFC4: Map<string, string> = new Map([
   ['IFCTRACKELEMENT', 'IFCBUILDINGELEMENTPROXY'],
   ['IFCKERB', 'IFCBUILDINGELEMENTPROXY'],
   ['IFCCOURSE', 'IFCBUILDINGELEMENTPROXY'],
-  ['IFCLINEARPOSITIONINGELEMENT', 'IFCPROXY'],
-  ['IFCPOSITIONINGELEMENT', 'IFCPROXY'],
-  ['IFCREFERENT', 'IFCPROXY'],
-  ['IFCALIGNMENT', 'IFCPROXY'],
-  ['IFCLINEARELEMENT', 'IFCPROXY'],
   ['IFCCONVEYORSEGMENT', 'IFCFLOWSEGMENT'],
   ['IFCLIQUIDTERMINAL', 'IFCFLOWTERMINAL'],
   ['IFCMOBILETELECOMMUNICATIONSAPPLIANCE', 'IFCCOMMUNICATIONSAPPLIANCE'],
   ['IFCDISTRIBUTIONBOARD', 'IFCELECTRICDISTRIBUTIONBOARD'],
   ['IFCELECTRICFLOWTREATMENTDEVICE', 'IFCFLOWTREATMENTDEVICE'],
 ]);
-
-/**
- * IFC2X3 entities that have fewer attributes than IFC4.
- * When converting IFC4 → IFC2X3, trailing attributes must be trimmed.
- *
- * Key: entity type (UPPERCASE)
- * Value: max number of positional attributes allowed in IFC2X3
- *
- * Common differences:
- * - IfcRoot subtypes: IFC4 adds no extra root attrs, but several element
- *   subtypes gained PredefinedType in IFC4 that doesn't exist in IFC2X3.
- * - IfcProject: IFC2X3 has 9 attrs, IFC4 has 9 (same)
- * - IfcSite: IFC2X3 has 14, IFC4 has 14 (same)
- * - IfcBuilding: IFC2X3 has 12, IFC4 has 12 (same)
- * - IfcBuildingStorey: IFC2X3 has 10, IFC4 has 10 (same)
- * - IfcSpace: IFC2X3 has 11 (no LongName), IFC4 has 11 (same count, different attrs)
- * - IfcWall: IFC2X3 has 8, IFC4 has 9 (added PredefinedType)
- * - IfcSlab: IFC2X3 has 9, IFC4 has 9 (same)
- * - IfcDoor: IFC2X3 has 10, IFC4 has 13 (added PredefinedType, OperationType, UserDefinedOperationType)
- * - IfcWindow: IFC2X3 has 10, IFC4 has 13 (added PredefinedType, PartitioningType, UserDefinedPartitioningType)
- * - IfcBeam/Column: IFC2X3 has 8, IFC4 has 9 (added PredefinedType)
- * - IfcOpeningElement: IFC2X3 has 8, IFC4 has 9 (added PredefinedType)
- */
-const IFC2X3_ATTR_COUNTS: Map<string, number> = new Map([
-  ['IFCWALL', 8],
-  ['IFCBEAM', 8],
-  ['IFCCOLUMN', 8],
-  ['IFCROOF', 9],
-  ['IFCSTAIR', 9],
-  ['IFCRAMP', 9],
-  ['IFCRAILING', 9],
-  ['IFCMEMBER', 8],
-  ['IFCPLATE', 8],
-  ['IFCFOOTING', 9],
-  ['IFCPILE', 11],
-  ['IFCCOVERING', 9],
-  ['IFCOPENINGELEMENT', 8],
-  ['IFCDOOR', 10],
-  ['IFCWINDOW', 10],
-  ['IFCFURNISHINGELEMENT', 8],
-  ['IFCBUILDINGELEMENTPROXY', 9],
-  ['IFCCURTAINWALL', 8],
-  ['IFCFLOWSEGMENT', 8],
-  ['IFCFLOWTERMINAL', 8],
-  ['IFCFLOWCONTROLLER', 8],
-  ['IFCFLOWFITTING', 8],
-  ['IFCFLOWMOVINGDEVICE', 8],
-  ['IFCFLOWSTORAGEDEVICE', 8],
-  ['IFCFLOWTREATMENTDEVICE', 8],
-  ['IFCENERGYCONVERSIONDEVICE', 8],
-  ['IFCDISTRIBUTIONELEMENT', 8],
-  ['IFCDISTRIBUTIONFLOWELEMENT', 8],
-  ['IFCDISTRIBUTIONCONTROLELEMENT', 8],
-  ['IFCDISTRIBUTIONCHAMBERELEMENT', 8],
-]);
-
 /**
  * Convert an entity type name from one IFC schema version to another.
  *
@@ -190,8 +153,11 @@ export function convertEntityType(
   if (fromSchema === toSchema) return entityType;
 
   const upper = entityType.toUpperCase();
+  const upgraded = upgradeNamedType(upper, fromSchema, toSchema);
+  if (upgraded) return upgraded;
+  const target = (toSchema === 'IFC2X3' ? mepIfc2x3Types().get(upper) : undefined) ?? upgradeRename(upper, fromSchema, toSchema);
+  if (target) return target;
 
-  // Get the conversion map for this direction
   const map = getConversionMap(fromSchema, toSchema);
   return map?.get(upper) ?? upper;
 }
@@ -204,8 +170,7 @@ function getConversionMap(
   from: IfcSchemaVersion,
   to: IfcSchemaVersion,
 ): Map<string, string> | null {
-  // Direct conversions
-  if (from === 'IFC2X3' && to === 'IFC4') return IFC2X3_TO_IFC4;
+  if (from === 'IFC2X3' && to === 'IFC4') return IFC2X3_UP;
   if (from === 'IFC4' && to === 'IFC2X3') return IFC4_TO_IFC2X3;
   if (from === 'IFC4' && to === 'IFC4X3') return IFC4_TO_IFC4X3;
   if (from === 'IFC4X3' && to === 'IFC4') return IFC4X3_TO_IFC4;
@@ -217,9 +182,8 @@ function getConversionMap(
   if (from === 'IFC4' && to === 'IFC5') return IFC4_TO_IFC4X3;
 
   // Multi-step: IFC2X3 → IFC4X3 = IFC2X3 → IFC4 → IFC4X3
-  if (from === 'IFC2X3' && (to === 'IFC4X3' || to === 'IFC5')) {
-    return chainMaps(IFC2X3_TO_IFC4, IFC4_TO_IFC4X3);
-  }
+  if (from === 'IFC2X3' && to === 'IFC4X3') return ifc2x3ToIfc4x3 ??= chainMaps(IFC2X3_UP, IFC4_TO_IFC4X3);
+  if (from === 'IFC2X3' && to === 'IFC5') return ifc2x3ToIfc5 ??= chainMaps(IFC2X3_TO_IFC4, IFC4_TO_IFC4X3);
 
   // Multi-step: IFC4X3 → IFC2X3 = IFC4X3 → IFC4 → IFC2X3
   if ((from === 'IFC4X3' || from === 'IFC5') && to === 'IFC2X3') {
@@ -229,9 +193,7 @@ function getConversionMap(
   return null;
 }
 
-/**
- * Chain two conversion maps: apply map1 first, then map2 on the result.
- */
+/** Chain two conversion maps: apply map1 first, then map2 on the result. */
 function chainMaps(
   map1: Map<string, string>,
   map2: Map<string, string>,
@@ -256,188 +218,61 @@ function chainMaps(
 /**
  * Convert a raw STEP entity line from one schema version to another.
  *
- * Handles:
- * 1. Entity type name conversion
- * 2. Attribute count adjustment (trimming trailing attrs for older schemas)
- * 3. Skipping entities that have no valid representation in the target schema
+ * Handles: 1. entity type names; 2. attribute counts (trim for older schemas,
+ * pad trailing `$` for attributes a newer schema APPENDED, e.g. IFC4's
+ * PredefinedType on IfcWall); 3. entities with no target representation;
+ * 4. enum members the target lacks (`enums`, #5365).
  *
  * @param line - Raw STEP entity line (e.g., "#1=IFCWALL('guid',...);")
  * @param fromSchema - Source schema version
  * @param toSchema - Target schema version
- * @returns Converted line (entities without valid target representation become IFCPROXY placeholders)
+ * @param random - Optional seeded `RandomSource` for the GlobalId of any IFCPROXY
+ *   placeholder minted here; pass one when output must be byte-reproducible.
+ * @param slots - Reuses OwnerHistory (#4686) and counts unsettled slots.
+ *   Without a collector, required-slot filling uses the generated defaults.
+ * @param ifc4Slots - Counts required slots left `$` against the target (IFC4X3/IFC5 → IFC4, #5202; mapped or structural IFC2X3 → IFC4, #10763, or → IFC4X3, #11135).
+ * @param enums - Resolves enum members the target lacks and reports losses (#5365).
+ * @param withheldRefIds - Express ids this export is OMITTING outright
+ *   ({@link computeWithheldRefIds}, #4206) — a record whose attributes name
+ *   one is redirected to the same "no representation" resolution as its own
+ *   unmapped type would get, so it cannot ship a now-dangling `#N`.
+ * @param maxReferenceId - Bound for remapped STEP ids; source conversion uses the parser's u32 bound.
+ * @returns A converted STEP line (possibly an IFCPROXY), or null for an omitted record, including unbound
+ * space boundaries on upgrade and IfcMaterialProperties without a single material (#10763).
  */
 export function convertStepLine(
   line: string,
   fromSchema: IfcSchemaVersion,
   toSchema: IfcSchemaVersion,
-): string {
+  random?: RandomSource,
+  slots?: Ifc2x3SlotFill,
+  withheldRefIds?: ReadonlySet<number>,
+  ifc4Slots?: Ifc4SlotCheck,
+  enums?: EnumReconciliation,
+  maxReferenceId?: number,
+): string | null {
   if (fromSchema === toSchema) return line;
-
-  // Parse: #ID=TYPE(attrs);
-  const match = line.match(/^(#\d+=)(\w+)\((.*)?\);?\s*$/);
-  if (!match) return line; // not a STEP entity line, pass through
-
-  const prefix = match[1];  // "#123="
-  const entityType = match[2].toUpperCase();
-  const attrsRaw = match[3] ?? '';
-
-  // Convert entity type
-  const newType = convertEntityType(entityType, fromSchema, toSchema);
-
-  // Replace entities that have no valid representation in the target schema
-  // with IFCPROXY placeholders to preserve EXPRESS IDs and prevent dangling references
-  if (shouldSkipEntity(newType, toSchema)) {
-    return `${prefix}IFCPROXY('${generatePlaceholderId()}',$,'${entityType}',$,$,$,$,.NOTDEFINED.,$);`;
-  }
-
-  // Adjust attribute count if downgrading to IFC2X3
-  let finalAttrs = attrsRaw;
-  if (toSchema === 'IFC2X3') {
-    const maxAttrs = IFC2X3_ATTR_COUNTS.get(newType);
-    if (maxAttrs !== undefined) {
-      finalAttrs = trimAttributes(attrsRaw, maxAttrs);
-    }
-  }
-
-  return `${prefix}${newType}(${finalAttrs});`;
+  if (enums?.georef.omits(line) || (enums?.boundaries ?? new SpaceBoundaryElements()).apply(line, fromSchema, toSchema) === null) return null; // a georeference record written as property sets instead (#12564); an IfcRelSpaceBoundary IFC4 cannot take without its element
+  const tess = enums?.tessellation.record(line); if (tess?.done) return tess.line === null ? null : (slots ?? new Ifc2x3SlotFill()).apply(tess.line, maxReferenceId); line = tess?.line ?? line; // #12565: a face set, a resource it consumed, or the representation naming it
+  const kept = (enums?.materials ?? new MaterialReferents()).apply(line, fromSchema, toSchema); // #10763: null when Material names no one IfcMaterial
+  const polyline = enums?.curves.armed ? indexedCurveRecord(enums.curves, line) : undefined; // #12611: an indexed poly curve written as a polyline, or its point list omitted
+  if (polyline !== undefined) return polyline === null ? null : (slots ?? new Ifc2x3SlotFill()).apply(polyline, maxReferenceId);
+  let converted = kept === null ? null : retypeInPlace(convertRecord(kept, fromSchema, toSchema, convertEntityType, random, withheldRefIds, fromSchema === 'IFC2X3' && toSchema === 'IFC4' ? enums?.structural.axes.axis(kept) : undefined, enums, maxReferenceId), fromSchema, toSchema);
+  converted = carryUserDefinedLabel(line, converted, fromSchema, toSchema, maxReferenceId); // #10824
+  if (converted === null) return null;
+  if (enums && toSchema !== 'IFC5') converted = enums.structural.after(enums.documents.apply(enums.apply(enums.forms.apply(converted, fromSchema, toSchema, maxReferenceId), toSchema, maxReferenceId, line, fromSchema), maxReferenceId), withheldRefIds);
+  if (toSchema === 'IFC2X3') return (slots ?? new Ifc2x3SlotFill()).apply(converted, maxReferenceId);
+  if (enums?.typedProperties.capture(line, converted, fromSchema, toSchema, maxReferenceId)) return converted;
+  // Every record to IFC4; an IFC2X3 upgrade's mapped records to IFC4 or IFC4X3, each against its own target (#11135).
+  const target = toSchema === 'IFC4' || toSchema === 'IFC4X3' ? toSchema : undefined;
+  if (ifc4Slots && target && (fromSchema === 'IFC2X3' ? upgradeCountsSlots(converted, target) : target === 'IFC4')) ifc4Slots.apply(converted, target);
+  return converted;
 }
 
-/**
- * Check if an entity type should be skipped for the target schema.
- * Some IFC4X3 types (alignment, positioning) have no valid STEP representation
- * in older schemas even as proxies.
- *
- * Alignment entities are valid in IFC4X3 and IFC5, so they are only skipped
- * when targeting older schemas (IFC2X3, IFC4).
- */
-function shouldSkipEntity(entityType: string, toSchema: IfcSchemaVersion): boolean {
-  // Alignment entities are native to IFC4X3 and IFC5 — preserve them
-  if (toSchema === 'IFC4X3' || toSchema === 'IFC5') {
-    return false;
-  }
-
-  // For older schemas, these alignment types have no meaningful representation
-  const skipTypes = new Set([
-    'IFCALIGNMENTCANT',
-    'IFCALIGNMENTHORIZONTAL',
-    'IFCALIGNMENTVERTICAL',
-    'IFCALIGNMENTSEGMENT',
-  ]);
-
-  return skipTypes.has(entityType);
-}
-
-/**
- * Trim a STEP attribute list to a maximum number of attributes.
- *
- * Parses the attribute string respecting STEP nesting (parentheses, strings)
- * and returns only the first `maxCount` attributes.
- */
-function trimAttributes(attrsRaw: string, maxCount: number): string {
-  if (!attrsRaw.trim()) return attrsRaw;
-
-  const attrs: string[] = [];
-  let depth = 0;
-  let inString = false;
-  let current = '';
-
-  for (let i = 0; i < attrsRaw.length; i++) {
-    const ch = attrsRaw[i];
-
-    if (ch === "'" && !inString) {
-      inString = true;
-      current += ch;
-    } else if (ch === "'" && inString) {
-      // Check for escaped quote ''
-      if (i + 1 < attrsRaw.length && attrsRaw[i + 1] === "'") {
-        current += "''";
-        i++;
-        continue;
-      }
-      inString = false;
-      current += ch;
-    } else if (inString) {
-      current += ch;
-    } else if (ch === '(') {
-      depth++;
-      current += ch;
-    } else if (ch === ')') {
-      depth--;
-      current += ch;
-    } else if (ch === ',' && depth === 0) {
-      attrs.push(current);
-      current = '';
-      if (attrs.length >= maxCount) {
-        return attrs.join(',');
-      }
-    } else {
-      current += ch;
-    }
-  }
-
-  // Last attribute
-  attrs.push(current);
-
-  // Trim to maxCount
-  if (attrs.length > maxCount) {
-    return attrs.slice(0, maxCount).join(',');
-  }
-
-  return attrs.join(',');
-}
-
-/**
- * Check if a conversion between two schema versions requires entity type changes.
- */
+/** Check if a conversion between two schema versions requires entity type changes. */
 export function needsConversion(
   fromSchema: IfcSchemaVersion,
   toSchema: IfcSchemaVersion,
 ): boolean {
   return fromSchema !== toSchema;
-}
-
-/**
- * Get human-readable description of what a conversion entails.
- */
-export function describeConversion(
-  fromSchema: IfcSchemaVersion,
-  toSchema: IfcSchemaVersion,
-): string {
-  if (fromSchema === toSchema) return 'No conversion needed';
-
-  const warnings: string[] = [];
-
-  if (toSchema === 'IFC2X3') {
-    warnings.push('Entities not in IFC2X3 will be mapped to IfcBuildingElementProxy');
-    warnings.push('Extra attributes (e.g., PredefinedType) will be trimmed');
-  }
-
-  if (toSchema === 'IFC5') {
-    warnings.push('IFC5 is alpha/incomplete — exported files may not validate against final spec');
-  }
-
-  if (fromSchema === 'IFC4X3' && (toSchema === 'IFC4' || toSchema === 'IFC2X3')) {
-    warnings.push('IFC4X3 facility types (Bridge, Road, Railway) will be mapped to Building/Storey');
-  }
-
-  return warnings.length > 0
-    ? `Converting ${fromSchema} → ${toSchema}: ${warnings.join('; ')}`
-    : `Converting ${fromSchema} → ${toSchema}`;
-}
-
-/**
- * Generate a compact placeholder GlobalId for IFCPROXY entities.
- * Not a true IFC GlobalId (base64 of GUID) but unique enough for placeholder use.
- */
-let _placeholderCounter = 0;
-function generatePlaceholderId(): string {
-  const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$';
-  const counter = _placeholderCounter++;
-  let result = 'PROXY_';
-  let n = counter;
-  for (let i = 0; i < 16; i++) {
-    result += chars[n % 64];
-    n = Math.floor(n / 64) + i;
-  }
-  return result;
 }

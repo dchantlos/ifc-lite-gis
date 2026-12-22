@@ -8,7 +8,8 @@
 
 import type { IDSAttributeFacet, IFCDataAccessor } from '../types.js';
 import type { FacetCheckResult } from './index.js';
-import { matchConstraint, formatConstraint, type MatchOptions } from '../constraints/index.js';
+import { matchConstraint, formatConstraint, constraintName, type MatchOptions } from '../constraints/index.js';
+import { literalCastsUnderAnyType } from '../constraints/xsd-cast.js';
 
 /** Attribute name matching is case-insensitive (IFC schema-defined names) */
 const ATTR_NAME_OPTS: MatchOptions = { caseInsensitive: true };
@@ -39,8 +40,13 @@ export function checkAttributeFacet(
   if (attrNameConstraint.type === 'simpleValue') {
     attrNamesToCheck = [attrNameConstraint.value];
   } else {
-    // For patterns/enumerations, check ALL matching standard attributes (not just the first)
-    attrNamesToCheck = STANDARD_ATTRIBUTES.filter((a) =>
+    // For patterns/enumerations, prefer the entity's own schema-defined
+    // attribute list (so e.g. `IfcMaterialLayerSet.LayerSetName` shows
+    // up for a `.*Name.*` pattern). Fall back to the small standard
+    // list when the accessor doesn't surface one.
+    const allNames = accessor.getAttributeNames?.(expressId);
+    const candidates = allNames && allNames.length > 0 ? allNames : STANDARD_ATTRIBUTES;
+    attrNamesToCheck = candidates.filter((a) =>
       matchConstraint(attrNameConstraint, a, ATTR_NAME_OPTS)
     );
 
@@ -52,7 +58,7 @@ export function checkAttributeFacet(
           : `attribute matching ${formatConstraint(attrNameConstraint)} to exist`,
         failure: {
           type: 'ATTRIBUTE_MISSING',
-          field: formatConstraint(attrNameConstraint),
+          field: constraintName(attrNameConstraint),
           expected: formatConstraint(attrNameConstraint),
         },
       };
@@ -92,8 +98,11 @@ function checkSingleAttribute(
 ): FacetCheckResult {
   const attrValue = getAttributeValue(attrName, expressId, accessor);
 
-  // Check if attribute exists
-  if (attrValue === undefined || attrValue === null || attrValue === '') {
+  // Distinguish "slot truly absent" (undefined/null — IFC `$`) from
+  // "slot explicitly empty" (`''`). Per IDS spec the latter is a
+  // value mismatch, not a missing attribute, so optional facets won't
+  // give it a free pass.
+  if (attrValue === undefined || attrValue === null) {
     return {
       passed: false,
       actualValue: undefined,
@@ -107,6 +116,21 @@ function checkSingleAttribute(
       },
     };
   }
+  if (attrValue === '') {
+    return {
+      passed: false,
+      actualValue: '(empty)',
+      expectedValue: facet.value
+        ? formatConstraint(facet.value)
+        : `attribute "${attrName}" must have a non-empty value`,
+      failure: {
+        type: 'ATTRIBUTE_VALUE_MISMATCH',
+        field: attrName,
+        actual: '(empty)',
+        expected: facet.value ? formatConstraint(facet.value) : 'a non-empty value',
+      },
+    };
+  }
 
   // If no value constraint, just check existence
   if (!facet.value) {
@@ -117,11 +141,38 @@ function checkSingleAttribute(
     };
   }
 
-  // Check value constraint
-  if (!matchConstraint(facet.value, attrValue)) {
+  // Strict XSD-cast check: the IDS literal MUST cast successfully under
+  // at least one of the attribute's schema-declared XSD types. This
+  // rejects `42.0` against an `xs:integer`-only slot like
+  // `IfcStairFlight.NumberOfRisers`, even though the numbers compare
+  // equal. The accessor returns `undefined` when type info is missing,
+  // in which case we skip the gate and fall back to permissive
+  // comparison (back-compat for accessors that don't surface schema).
+  if (facet.value.type === 'simpleValue') {
+    const xsdTypes = accessor.getAttributeXsdTypes?.(expressId, attrName);
+    if (xsdTypes && !literalCastsUnderAnyType(facet.value.value, xsdTypes)) {
+      return {
+        passed: false,
+        actualValue: String(attrValue),
+        expectedValue: formatConstraint(facet.value),
+        failure: {
+          type: 'ATTRIBUTE_VALUE_MISMATCH',
+          field: attrName,
+          actual: String(attrValue),
+          expected: formatConstraint(facet.value),
+        },
+      };
+    }
+  }
+
+  // A reference can satisfy an existence check, but its STEP id is just
+  // an address in the file and cannot satisfy an IDS value restriction.
+  const isReference = accessor.isEntityReferenceAttribute?.(expressId, attrName);
+  if (isReference || !matchConstraint(facet.value, attrValue)) {
+    const actual = isReference && typeof attrValue === 'number' ? `#${attrValue}` : String(attrValue);
     return {
       passed: false,
-      actualValue: String(attrValue),
+      actualValue: actual,
       expectedValue: formatConstraint(facet.value),
       failure: {
         type:
@@ -129,7 +180,7 @@ function checkSingleAttribute(
             ? 'ATTRIBUTE_PATTERN_MISMATCH'
             : 'ATTRIBUTE_VALUE_MISMATCH',
         field: attrName,
-        actual: String(attrValue),
+        actual,
         expected: formatConstraint(facet.value),
       },
     };
@@ -149,7 +200,7 @@ function getAttributeValue(
   attrName: string,
   expressId: number,
   accessor: IFCDataAccessor
-): string | undefined {
+): string | number | boolean | undefined {
   const normalizedName = attrName.toLowerCase();
 
   switch (normalizedName) {
@@ -157,12 +208,21 @@ function getAttributeValue(
       return accessor.getEntityName(expressId);
     case 'description':
       return accessor.getDescription(expressId);
-    case 'objecttype':
-      return accessor.getObjectType(expressId);
     case 'globalid':
       return accessor.getGlobalId(expressId);
+    // Deliberately NOT `case 'objecttype'`: `accessor.getObjectType` is the
+    // PredefinedType USERDEFINED-fallback helper (its own doc: "entity
+    // object type (predefined type)"), not the literal IFC `ObjectType`
+    // attribute. For an entity whose raw PredefinedType is a concrete,
+    // non-USERDEFINED, non-NOTDEFINED enum token (e.g. `STANDARD`), that
+    // helper returns the enum token — never the entity's actual ObjectType
+    // text — so an `<attribute><name>ObjectType</name></attribute>`
+    // requirement was silently checked against the wrong IFC attribute.
+    // Route it through the generic accessor instead, same as any other
+    // named attribute.
     default:
       // Try generic attribute access
       return accessor.getAttribute(expressId, attrName);
   }
 }
+

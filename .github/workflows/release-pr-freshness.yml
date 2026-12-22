@@ -1,0 +1,167 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+name: Version Packages PR freshness
+
+# ISSUE #5951: the #5647 late-changeset gate in test.yml only BLOCKS on
+# `merge_group`, and merges on this repo do not go through the queue (the
+# `main` ruleset gives the maintainer `bypass_mode: always`; zero merge_group
+# runs since 2026-09-23). The Version Packages PR's own `pull_request` verdict
+# was computed against an older merge ref and is not re-run when `main` moves,
+# so a stale Version Packages PR looks green and, squashed onto the new `main`,
+# lands a release commit that still carries a changeset and publishes nothing.
+#
+# This workflow re-asks the #5647 question whenever either side of that merge
+# moves, independent of the queue: squash the open `changeset-release/main`
+# PR onto the CURRENT `main` tip, and run the same
+# scripts/check-release-late-changesets.mjs against it.
+#
+# THE SIGNAL IS DRAFT STATE, because it is the one merge block an admin
+# bypass does not skip: GitHub refuses to merge a draft PR at all, while a
+# failing status or check is exactly what `bypass_mode: always` and
+# `gh pr merge --admin` walk past. A stale PR is converted to draft; the
+# refresh (Version Packages workflow for the new `main`, a PAT push to
+# changeset-release/main) triggers this workflow again, which checks the fence and freshness
+# and marks it ready only outside recovery. A `Version Packages freshness v2` commit status on the PR
+# head carries the reason. The queue also requires success at admission and before landing.
+#
+# NO LABEL. This workflow used to mark its drafts with a `version-pr-stale`
+# label, added and removed on every push to main. On release PR #13017 that
+# was 281 label events in a week, and the merge queue could no longer read who
+# applied `queue`: queue-bot trusts its GraphQL label history only when it
+# holds every label event (at most 100), and GitHub's REST issue-events list
+# stops after about 300 events, so the newest label events were unreadable
+# and the label was never verified (apps/queue-bot/src/github/label-provenance.ts).
+# The release PR is bot-owned, so a draft of it is always this workflow's to
+# undo. To hold a release use `/queue hold`: a draft is undone here, and a
+# removed `queue` is re-added by release-pr-cadence.yml at the next window.
+#
+# WHAT THIS NARROWS AND WHAT IT DOES NOT. Between a push to `main` and this
+# job acting (a minute or two) the stale PR is still mergeable, and a person
+# can un-draft it by hand. The Release-run backstop in release.yml still
+# turns such a run red. Marking ready with GITHUB_TOKEN also emits no
+# `ready_for_review` to other workflows; the required ones (test.yml, PR
+# review signal) run on drafts, so nothing required is lost.
+#
+# RACES. Every move of `main` or of the PR branch starts a run, and the
+# concurrency group below keeps only the newest. Each run also re-reads both
+# tips just before acting and does nothing if either moved since it evaluated:
+# the run for that newer move acts instead. So the last word always belongs to
+# an evaluation of the current pair.
+on:
+  push:
+    # `changeset-release/main` is pushed by the Version Packages workflow with RELEASE_PAT,
+    # which (unlike GITHUB_TOKEN) does trigger workflows: that push is the
+    # refresh this workflow must see to un-draft the PR.
+    branches: [main, changeset-release/main]
+  workflow_dispatch:
+
+permissions:
+  # `write`, not `read`: the draft <-> ready GraphQL mutations
+  # (convertPullRequestToDraft / markPullRequestReadyForReview) are refused
+  # to a GITHUB_TOKEN without contents write (cli/cli discussion 6924). The
+  # job itself never pushes; checkout keeps no credentials.
+  contents: write
+  # Draft <-> ready.
+  pull-requests: write
+  # The explanatory commit status on the PR head.
+  statuses: write
+
+concurrency:
+  # One group for BOTH branches: the verdict is about the pair, and only an
+  # evaluation of the newest pair may act.
+  group: version-packages-pr-freshness
+  cancel-in-progress: true
+
+jobs:
+  freshness:
+    name: Version Packages PR freshness
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The CURRENT main tip, not the event's commit: on a push to
+          # changeset-release/main the event commit is the PR head.
+          ref: main
+          lfs: false
+          persist-credentials: false
+          # The squash below needs the merge base of main and the PR branch.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - id: fence
+        run: node scripts/lib/release-recovery-fence.mjs
+
+      - name: Squash the Version Packages PR onto main and judge it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          FENCED: ${{ steps.fence.outputs.fenced }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          # The reads are REST (`gh pr list` would be GraphQL). Draft <-> ready
+          # below has no REST endpoint, so those two calls are GraphQL
+          # mutations, on this workflow's own GITHUB_TOKEN quota.
+          PR_JSON=$(gh api "repos/${REPO}/pulls?state=open&head=${OWNER}:changeset-release/main" \
+            --jq '.[0] // empty | {number, draft, head: {sha: .head.sha}}')
+          if [ -z "${PR_JSON}" ]; then
+            echo "No open Version Packages PR; nothing to judge."
+            exit 0
+          fi
+          PR=$(jq -r .number <<<"${PR_JSON}")
+          HEAD_SHA=$(jq -r .head.sha <<<"${PR_JSON}")
+          DRAFT=$(jq -r .draft <<<"${PR_JSON}")
+          MAIN_SHA=$(git rev-parse HEAD)
+          echo "Version Packages PR #${PR}: head ${HEAD_SHA} (draft=${DRAFT}), main ${MAIN_SHA}"
+
+          # A draft blocks even a pre-existing queue label during recovery.
+          if [ "${FENCED}" != false ]; then
+            STATUS=4
+          elif node scripts/check-version-pr-refresh-needed.mjs --judge "$HEAD_SHA"; then
+            STATUS=0
+          else
+            STATUS=$?
+          fi
+          echo "verdict status=${STATUS}"
+
+          # Act only if neither tip moved while this ran; a newer run owns
+          # the newer pair (see RACES above).
+          NOW_MAIN=$(gh api "repos/${REPO}/commits/main" --jq .sha)
+          NOW_HEAD=$(gh api "repos/${REPO}/pulls/${PR}" --jq .head.sha)
+          if [ "${NOW_MAIN}" != "${MAIN_SHA}" ] || [ "${NOW_HEAD}" != "${HEAD_SHA}" ]; then
+            echo "::notice title=Superseded::main is at ${NOW_MAIN} and #${PR} at ${NOW_HEAD}; the run for that move judges it."
+            exit 0
+          fi
+
+          if [ "${STATUS}" = 0 ]; then
+            if [ "${DRAFT}" = true ]; then
+              gh pr ready "${PR}" --repo "${REPO}"
+              echo "#${PR} is fresh against main ${MAIN_SHA}: marked ready for review."
+            fi
+            gh api "repos/${REPO}/statuses/${HEAD_SHA}" -f state=success \
+              -f context="Version Packages freshness v2" \
+              -f description="Base ${MAIN_SHA}" >/dev/null
+            echo "#${PR} is fresh against main ${MAIN_SHA}."
+          else
+            case "${STATUS}" in
+              1) WHY="Stale version inputs, conflict or unverified squash against ${MAIN_SHA:0:9}" ;;
+              4) WHY="Protected recovery holds the Version Packages PR in draft" ;;
+              *) WHY="Late-changeset check could not judge it against main ${MAIN_SHA:0:9}" ;;
+            esac
+            # Set draft first to block even a direct merge. A
+            # failure in the status call after it must not leave the PR
+            # mergeable.
+            if [ "${DRAFT}" != true ]; then
+              gh pr ready "${PR}" --repo "${REPO}" --undo
+            fi
+            gh api "repos/${REPO}/statuses/${HEAD_SHA}" -f state=failure \
+              -f context="Version Packages freshness v2" \
+              -f description="${WHY} (#5951)" >/dev/null
+            echo "::warning title=Version Packages PR is not mergeable as-is (#5951)::#${PR}: ${WHY}. It stays in draft until recovery is retired and freshness passes."
+          fi

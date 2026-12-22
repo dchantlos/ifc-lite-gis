@@ -6,42 +6,20 @@
  * Types for IFC mutation tracking
  */
 
-import type { PropertyValueType } from '@ifc-lite/data';
+import type { MutationType } from './mutation-type.js';
+import type { Property, PropertyValueType, PropertySet, QuantitySet, IfcAttributeValue as CanonicalIfcAttributeValue } from '@ifc-lite/data';
 
-/**
- * IFC STEP attribute value, as produced by `EntityExtractor.extractEntity()`.
- *
- * Mirrors the parser's `IfcAttributeValue` to keep `@ifc-lite/mutations` free
- * of a `@ifc-lite/parser` dependency (parser → ifcx → mutations would cycle).
- */
-export type IfcAttributeValue =
-  | string
-  | number
-  | boolean
-  | null
-  | IfcAttributeValue[];
+/** Canonical STEP values live in data, avoiding the parser -> mutations cycle.
+ * Sharing the alias also keeps write-only literal/REAL/SELECT markers in sync. */
+export type IfcAttributeValue = CanonicalIfcAttributeValue;
 
-/**
- * Property value types supported by mutations
- */
+/** Property value types supported by mutations */
 export type PropertyValue = string | number | boolean | null | PropertyValue[];
 
-/**
- * Types of mutations that can be applied to IFC data
- */
-export type MutationType =
-  | 'CREATE_PROPERTY'
-  | 'UPDATE_PROPERTY'
-  | 'DELETE_PROPERTY'
-  | 'CREATE_PROPERTY_SET'
-  | 'DELETE_PROPERTY_SET'
-  | 'CREATE_QUANTITY'
-  | 'UPDATE_QUANTITY'
-  | 'DELETE_QUANTITY'
-  | 'UPDATE_ATTRIBUTE'
-  | 'UPDATE_POSITIONAL_ATTRIBUTE'
-  | 'CREATE_ENTITY'
-  | 'DELETE_ENTITY';
+/** Omit propName to address a whole IfcPropertySet. */
+export interface PropertyPath { psetName: string; propName?: string }
+
+export type { MutationType } from './mutation-type.js';
 
 /**
  * A single mutation operation
@@ -58,7 +36,18 @@ export interface Mutation {
   /** Entity EXPRESS ID */
   entityId: number;
 
+  /** Domain label for a SESSION_EDIT, e.g. a retained native Room layout. */
+  sessionKind?: string;
+
   // Property/Quantity specific fields
+  /** Hint for exporters to consult the live overlay for renamed sets and members. */
+  propertyRename?: boolean;
+  /** Retain the source set's visibility when replaying a standalone removal. */
+  renameRemoval?: PropertyMutation['renameRemoval'];
+  /** On both records of a rename, the source removal and the destination
+   * write: the paths it moved between, so a replay repeats the rename and
+   * keeps the source record's provenance. */
+  renamedPath?: { from: PropertyPath; to: PropertyPath; operation: string };
   /** Property set or quantity set name */
   psetName?: string;
   /** Property or quantity name */
@@ -69,13 +58,71 @@ export interface Mutation {
   newValue?: PropertyValue;
   /** Value type */
   valueType?: PropertyValueType;
+  /** Explicit IFC value/measure dataType (e.g. `"IfcText"`, `"IFCLENGTHMEASURE"`) declared on a property edit or preserved on DELETE_PROPERTY for undo */
+  dataType?: string;
+  /** The edited property's own explicit dataType before an UPDATE_PROPERTY, for undo; absent when it had none. */
+  oldDataType?: string;
+  /** Quantity type (Length, Area, Volume, etc.) — for CREATE/UPDATE_QUANTITY */
+  quantityType?: number;
+  /** Previous quantity class; absent only in older history entries. */
+  oldQuantityType?: number;
+  /** Previous unit; null records an explicitly absent unit. */
+  oldUnit?: string | null;
   /** Unit (for quantities) */
   unit?: string;
+  /** Explicitly removed unit in a quantity edit; absent in older histories. */
+  unitRemoved?: boolean;
 
   // Attribute specific fields
   /** Attribute name (IFC entity attributes like Name, Description, ObjectType, Tag, etc.) */
   attributeName?: string;
+
+  // Entity-type (retype) specific fields
+  /** New IFC class keyword for UPDATE_ENTITY_TYPE (canonical PascalCase, e.g. "IfcColumn"). */
+  entityType?: string;
+  /**
+   * Optional PredefinedType to set on the retyped entity. Validated against the
+   * target class's enum domain at export; an unknown value falls back to
+   * USERDEFINED + ObjectType (mirrors IfcOpenShell's reassign_class).
+   */
+  predefinedType?: string | null;
+
+  /**
+   * The touched set's overlay state right before and right after a whole-set
+   * edit (`CREATE_PROPERTY_SET`, `DELETE_PROPERTY_SET`, whole-set
+   * `CREATE_QUANTITY`, `DELETE_QUANTITY_SET`, `DELETE_QUANTITY`). These edits
+   * rewrite several overlay rows at once and carry no per-row old value, so
+   * undo restores `before` and redo restores `after` via
+   * `MutablePropertyView.restoreSetOverlay` (#5965).
+   */
+  setOverlay?: { before: SetOverlaySnapshot; after: SetOverlaySnapshot };
 }
+
+/**
+ * Every overlay row one property or quantity set owns on one entity, captured
+ * verbatim. Base (file) data is immutable and not part of it.
+ */
+export type SetOverlaySnapshot = {
+  entityId: number;
+  setName: string;
+  /** Whether a base set of this name is masked by a whole-set deletion. */
+  masked: boolean;
+} & (
+  | {
+    kind: 'property';
+    /** Per-property overlay rows under this set, keyed by `propertyKey`. */
+    entries: Array<[key: string, mutation: PropertyMutation]>;
+    /** The in-session set of this name, if one exists. */
+    created: PropertySet | null;
+  }
+  | {
+    kind: 'quantity';
+    /** Per-quantity overlay rows under this set, keyed by `quantityKey`. */
+    entries: Array<[key: string, mutation: QuantityMutation]>;
+    /** The in-session set of this name, if one exists. */
+    created: QuantitySet | null;
+  }
+);
 
 /**
  * A collection of related mutations
@@ -97,6 +144,18 @@ export interface ChangeSet {
  * Property mutation for overlay tracking
  */
 export interface PropertyMutation {
+  /** A move masks only its member, even when it vacated the visible set. */
+  renameRemoval?: 'member' | 'vacated';
+  /** Native member hidden by this removal, independent of subsequent Name edits. */
+  removedId?: number;
+  /** Native member ids hidden when multiple distinct members are rename-removed at one key. */
+  removedIds?: number[];
+  /** Plain delete at a key, carried onto subsequent SET rows (including a move into a plainly deleted slot): hides every base member at the key; any removed ids are preserved. */
+  deleteAll?: true;
+  /** Marks a rename/move destination independently of native provenance, protecting its key from colon collisions. */
+  renameDestination?: true;
+  /** Original path and effective row. Edited values reuse source metadata, never the old value. */
+  renamedFrom?: { psetName: string; sourceId?: number; property: Property; edited?: boolean; unitChanged?: boolean };
   /** Operation type */
   operation: 'SET' | 'DELETE';
   /** New value (for SET operations) */
@@ -105,6 +164,17 @@ export interface PropertyMutation {
   valueType?: PropertyValueType;
   /** Unit (optional) */
   unit?: string;
+  /**
+   * IFC measure dataType (e.g. `"IFCLENGTHMEASURE"`) this value was
+   * scaled against at write time, when the caller knows one (e.g. the
+   * IDS correction dialog, which resolves it from the existing property
+   * or the IDS facet, #3929/#3943). A read-side overlay that needs to
+   * convert this value into a different unit frame — see
+   * `@ifc-lite/ids/bridge`'s `PropertyOverride.dataType` — has nowhere
+   * else to read it from, since this is the frame boundary between the
+   * two packages.
+   */
+  dataType?: string;
 }
 
 /**
@@ -117,8 +187,10 @@ export interface QuantityMutation {
   value?: number;
   /** Quantity type (Length, Area, Volume, etc.) */
   quantityType?: number;
-  /** Unit (optional) */
+  /** Unit (optional). */
   unit?: string;
+  /** Explicitly clear an inherited source unit rather than retaining it. */
+  unitRemoved?: boolean;
 }
 
 /**
@@ -134,6 +206,24 @@ export interface AttributeMutation {
 }
 
 /**
+ * Entity-type (retype) mutation for overlay tracking.
+ *
+ * Records an intent to change an entity's IFC class in place, materialized by
+ * the STEP exporter. The entity keeps its expressId, so geometry / placement /
+ * representation and every `IfcRel*` reference (all keyed by `#id`) carry over
+ * unchanged. Attribute values are re-laid-out by NAME against the target
+ * class's declared attribute list at export.
+ */
+export interface EntityTypeMutation {
+  /** Target IFC class (canonical PascalCase, e.g. "IfcColumn"). */
+  newType: string;
+  /** Source IFC class at the time of the edit (for undo / display). */
+  oldType?: string;
+  /** Optional PredefinedType to apply to the target class. */
+  predefinedType?: string | null;
+}
+
+/**
  * In-memory record for an entity created via the overlay.
  *
  * `attributes` is the positional STEP argument list for the entity, in the
@@ -146,6 +236,70 @@ export interface NewEntity {
   expressId: number;
   type: string;
   attributes: IfcAttributeValue[];
+  /** Native creation provenance, not an IFC attribute. Preserve when cloning
+   * an original authored record; absent on legacy/tokenless recovered bodies. */
+  creationId?: string;
+}
+
+/**
+ * Kind of an {@link EffectiveChange} — mirrors the overlay sources
+ * `MutablePropertyView.getEffectiveChanges()` reads.
+ */
+export type EffectiveChangeKind =
+  | 'attribute'
+  | 'property'
+  | 'quantity'
+  | 'pset-added'
+  | 'pset-deleted'
+  | 'qset-added'
+  | 'qset-deleted'
+  | 'type'
+  | 'entity-added'
+  | 'entity-deleted';
+
+/**
+ * One change as the overlay CURRENTLY stands, for `getEffectiveChanges()`.
+ *
+ * Unlike a {@link Mutation} from `mutationHistory` (append-only — undo does
+ * not pop it, see `MutablePropertyView.getMutations()`), this is derived
+ * fresh from the live overlay maps every call, so it always agrees with
+ * `hasPendingChanges()` / `getModifiedEntityCount()` — including after an
+ * undo→redo cycle.
+ */
+export interface EffectiveChange {
+  /** Entity EXPRESS ID the change applies to. */
+  entityId: number;
+  /** What kind of overlay entry this is. */
+  kind: EffectiveChangeKind;
+  /** Pset/Qset name, for 'property' | 'quantity' | 'pset-added' | 'pset-deleted' | 'qset-added' | 'qset-deleted'. */
+  setName?: string;
+  /** Attribute / property / quantity name, where applicable. */
+  name?: string;
+  /**
+   * Previous value, stringified. Derived from the base data (property table /
+   * on-demand extractor / attribute extractor) — NEVER from `mutationHistory`
+   * — so it stays correct across undo→redo. Absent when the base value can't
+   * be resolved (e.g. no extractor registered, or the property/attribute did
+   * not exist before this session).
+   */
+  previousValue?: string;
+  /**
+   * New value, stringified. Absent both for a DELETE-operation
+   * property/quantity AND for a SET whose stored value is `null` (`null` is
+   * a legitimate, present-but-empty value — e.g. an unset Boolean added from
+   * bSDD, issue #1107 — not an absence). `deleted` below is the only
+   * reliable signal for telling those two apart; do not infer "deleted" from
+   * `newValue === undefined` alone.
+   */
+  newValue?: string;
+  /**
+   * `true` only for a `kind: 'property' | 'quantity'` row backed by a DELETE
+   * mutation (the property/quantity is actually removed on export).
+   * Undefined/`false` for every other row, including a SET whose value
+   * happens to stringify to `undefined` (a `null` value) — that row still
+   * carries a value, just an empty one, and must not render as deleted.
+   */
+  deleted?: boolean;
 }
 
 /**
@@ -176,9 +330,30 @@ export interface MutationEntityByIdIndex {
  * Minimal `IfcDataStore` shape consumed by `StoreEditor`.
  */
 export interface MutationStoreShape {
+  /** Bounded reads from a resident or paged source; never requires materialization. */
+  source?: { readonly byteLength: number; slice(start: number, end: number): Uint8Array } | null;
+  /** IFC schema identifier of the loaded model, when the source provides it. */
+  schemaVersion?: string;
   entityIndex: {
     byId: MutationEntityByIdIndex;
   };
+  /**
+   * Secondary index of property atoms the parser deferred out of `byId` on
+   * huge files (`deferPropertyAtomIndex`). These still occupy express ids in
+   * the source, so the overlay id allocator must clear them too — otherwise a
+   * deferred atom sitting above `max(byId)` gets its id reused for a new
+   * overlay entity, producing a duplicate `#ID=` definition once the exporter
+   * emits both. See @ifc-lite/export `getCompleteEntityIndex`.
+   */
+  deferredEntityIndex?: MutationEntityByIdIndex;
+  /**
+   * The columnar entity table. IFCX-origin and reconstructed collab-room
+   * stores leave `entityIndex.byId` empty and carry their membership only
+   * here, so the overlay id allocator must clear these ids too — otherwise
+   * the first overlay entity is handed express id 1, which the base store
+   * already owns (#5008).
+   */
+  entities?: { expressId: ArrayLike<number> };
 }
 
 /**

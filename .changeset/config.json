@@ -1,14 +1,19 @@
 {
-  "$schema": "https://unpkg.com/@changesets/config@3.1.2/schema.json",
+  "$schema": "https://unpkg.com/@changesets/config@4.0.0/schema.json",
   "changelog": [
-    "@changesets/changelog-github",
-    { "repo": "louistrue/ifc-lite" }
+    "./changelog-resilient.cjs",
+    {
+      "repo": "LTplus-AG/ifc-lite"
+    }
   ],
   "commit": false,
   "fixed": [],
   "linked": [],
   "access": "public",
   "baseBranch": "main",
+  "privatePackages": { "version": true, "tag": false },
   "updateInternalDependencies": "patch",
-  "ignore": []
+  "ignore": [],
+  "bumpVersionsWithWorkspaceProtocolOnly": true,
+  "snapshot": { "useCalculatedVersion": true, "prereleaseTemplate": "{tag}-{datetime}.g{commit-short}" }
 }

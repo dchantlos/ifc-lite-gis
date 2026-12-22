@@ -17,6 +17,7 @@
  * that picks between these three lives in `from-ifcx-attributes.ts`.
  */
 
+import type { IfcxPointSource } from '../point-source.js';
 import type { DecodedPointChunk, PointCloudBBox } from '../types.js';
 
 export interface PointsArrayAttribute {
@@ -30,6 +31,15 @@ export interface PointsBase64Attribute {
 }
 
 export function decodePointsArray(attr: PointsArrayAttribute): DecodedPointChunk {
+  const source = decodePointsArraySource(attr);
+  const positions = new Float32Array(source.positions);
+  return {
+    positions, colors: source.colors ? new Float32Array(source.colors) : undefined,
+    normalState: 'absent', pointCount: source.pointCount, bbox: computeBBox(positions),
+  };
+}
+
+export function decodePointsArraySource(attr: PointsArrayAttribute): IfcxPointSource {
   if (!Array.isArray(attr.positions)) {
     throw new Error('points::array: positions must be an array of [x,y,z] triples');
   }
@@ -40,7 +50,7 @@ export function decodePointsArray(attr: PointsArrayAttribute): DecodedPointChunk
     // instead of returning a sentinel "empty cloud".
     throw new Error('points::array: positions must contain at least one point');
   }
-  const positions = new Float32Array(count * 3);
+  const positions = new Float64Array(count * 3);
   for (let i = 0; i < count; i++) {
     const p = attr.positions[i];
     if (!Array.isArray(p) || p.length < 3) {
@@ -50,7 +60,7 @@ export function decodePointsArray(attr: PointsArrayAttribute): DecodedPointChunk
     positions[i * 3 + 1] = p[1];
     positions[i * 3 + 2] = p[2];
   }
-  let colors: Float32Array | undefined;
+  let colors: Float64Array | undefined;
   if (attr.colors) {
     if (!Array.isArray(attr.colors)) {
       throw new Error('points::array: colors must be an array of [r,g,b] triples');
@@ -59,7 +69,7 @@ export function decodePointsArray(attr: PointsArrayAttribute): DecodedPointChunk
       throw new Error(`points::array: colors length (${attr.colors.length}) ` +
         `does not match positions length (${count})`);
     }
-    colors = new Float32Array(count * 3);
+    colors = new Float64Array(count * 3);
     for (let i = 0; i < count; i++) {
       const c = attr.colors[i];
       if (!Array.isArray(c) || c.length < 3) {
@@ -73,12 +83,26 @@ export function decodePointsArray(attr: PointsArrayAttribute): DecodedPointChunk
   return {
     positions,
     colors,
+    sourcePrecision: 'f64', sourceEncoding: 'points-array',
     pointCount: count,
-    bbox: computeBBox(positions),
   };
 }
 
 export function decodePointsBase64(attr: PointsBase64Attribute): DecodedPointChunk {
+  const channels = decodeBase64Channels(attr);
+  return { ...channels, normalState: 'absent', bbox: computeBBox(channels.positions) };
+}
+
+export function decodePointsBase64Source(attr: PointsBase64Attribute): IfcxPointSource {
+  const channels = decodeBase64Channels(attr);
+  return {
+    positions: new Float64Array(channels.positions),
+    colors: channels.colors ? new Float64Array(channels.colors) : undefined,
+    pointCount: channels.pointCount, sourcePrecision: 'f32', sourceEncoding: 'points-base64',
+  };
+}
+
+function decodeBase64Channels(attr: PointsBase64Attribute): Pick<DecodedPointChunk, 'positions' | 'colors' | 'pointCount'> {
   if (typeof attr.positions !== 'string' || attr.positions.length === 0) {
     throw new Error('points::base64: positions must be a non-empty base64 string');
   }
@@ -109,7 +133,6 @@ export function decodePointsBase64(attr: PointsBase64Attribute): DecodedPointChu
     positions,
     colors,
     pointCount: count,
-    bbox: computeBBox(positions),
   };
 }
 
@@ -127,7 +150,12 @@ function base64ToFloat32(b64: string): Float32Array {
   return new Float32Array(aligned);
 }
 
-function base64ToBytes(b64: string): Uint8Array {
+function isBufferCtor(value: unknown): value is { from: (s: string, e: string) => Uint8Array } {
+  return (typeof value === 'function' || (typeof value === 'object' && value !== null))
+    && typeof Reflect.get(value, 'from') === 'function';
+}
+
+export function base64ToBytes(b64: string): Uint8Array {
   // Works in both browser (atob) and Node 18+ (Buffer fallback).
   if (typeof atob === 'function') {
     const binary = atob(b64);
@@ -135,22 +163,31 @@ function base64ToBytes(b64: string): Uint8Array {
     for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
     return out;
   }
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const buf: any = (globalThis as unknown as { Buffer?: { from: (s: string, e: string) => Uint8Array } }).Buffer;
-  if (buf && typeof buf.from === 'function') {
+  const buf = Reflect.get(globalThis, 'Buffer');
+  if (isBufferCtor(buf)) {
     return new Uint8Array(buf.from(b64, 'base64'));
   }
   throw new Error('No base64 decoder available in this environment');
 }
 
 function computeBBox(positions: Float32Array): PointCloudBBox {
+  // Mirrors the e57.ts guards: empty / non-finite input must produce
+  // finite zero-bbox rather than ±Infinity, which would poison camera
+  // fit-to-view and section-plane math.
+  if (positions.length < 3) {
+    return { min: [0, 0, 0], max: [0, 0, 0] };
+  }
   let minX = Infinity, minY = Infinity, minZ = Infinity;
   let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-  for (let i = 0; i < positions.length; i += 3) {
+  let any = false;
+  for (let i = 0; i + 2 < positions.length; i += 3) {
     const x = positions[i], y = positions[i + 1], z = positions[i + 2];
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    any = true;
     if (x < minX) minX = x; if (x > maxX) maxX = x;
     if (y < minY) minY = y; if (y > maxY) maxY = y;
     if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
   }
+  if (!any) return { min: [0, 0, 0], max: [0, 0, 0] };
   return { min: [minX, minY, minZ], max: [maxX, maxY, maxZ] };
 }

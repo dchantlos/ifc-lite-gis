@@ -8,8 +8,9 @@
 
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
+import ts from 'typescript';
 import { join } from 'node:path';
-import { parseExpressSchema } from '../src/express-parser.js';
+import { parseExpressSchema } from '../src/index.js';
 import { generateTypeScript } from '../src/typescript-generator.js';
 
 describe('Integration Tests', () => {
@@ -156,21 +157,22 @@ describe('Integration Tests', () => {
       console.log('\n✓ Generated TypeScript is well-formed');
     });
 
-    it('should generate complete schema registry', () => {
+    it('should generate complete schema registry', async () => {
       const schemaPath = join(process.cwd(), 'schemas', 'IFC4_ADD2_TC1.exp');
       const content = readFileSync(schemaPath, 'utf-8');
       const schema = parseExpressSchema(content);
       const code = generateTypeScript(schema);
 
-      expect(code.schemaRegistry).toContain('export const SCHEMA_REGISTRY');
-      expect(code.schemaRegistry).toContain('entities: {');
-      expect(code.schemaRegistry).toContain('types: {');
-      expect(code.schemaRegistry).toContain('enums: {');
-      expect(code.schemaRegistry).toContain('selects: {');
-
-      // Check for helper functions
-      expect(code.schemaRegistry).toContain('export function getEntityMetadata');
-      expect(code.schemaRegistry).toContain('export function isKnownEntity');
+      // The registry is a compact string decoded at run time: run the module.
+      const js = ts.transpileModule(code.schemaRegistry, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
+      const mod = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+      const registry = mod.SCHEMA_REGISTRY;
+      expect(Object.keys(registry.entities)).toHaveLength(schema.entities.length);
+      expect(Object.keys(registry.types)).toHaveLength(schema.types.length);
+      expect(Object.keys(registry.enums)).toHaveLength(schema.enums.length);
+      expect(Object.keys(registry.selects)).toHaveLength(schema.selects.length);
+      expect(mod.getEntityMetadata('IFCWALL')?.inheritanceChain?.at(-1)).toBe('IfcWall');
+      expect(mod.isKnownEntity('IfcWall')).toBe(true);
 
       console.log('✓ Schema registry includes all sections');
     });
@@ -186,24 +188,6 @@ describe('Integration Tests', () => {
       }).not.toThrow();
     });
 
-    it('should find infrastructure entities in IFC4X3', () => {
-      const schemaPath = join(process.cwd(), 'schemas', 'IFC4X3.exp');
-      const content = readFileSync(schemaPath, 'utf-8');
-      const schema = parseExpressSchema(content);
-
-      const entityNames = schema.entities.map(e => e.name);
-
-      // Check for infrastructure entities (new in IFC4X3)
-      const hasRoad = entityNames.some(n => n.includes('Road'));
-      const hasBridge = entityNames.some(n => n.includes('Bridge'));
-      const hasRailway = entityNames.some(n => n.includes('Railway'));
-
-      console.log(`\n✓ Parsed ${schema.entities.length} entities from IFC4X3`);
-      console.log(`  - Road entities: ${hasRoad}`);
-      console.log(`  - Bridge entities: ${hasBridge}`);
-      console.log(`  - Railway entities: ${hasRailway}`);
-    });
-
     it('should generate valid TypeScript from IFC4X3', () => {
       const schemaPath = join(process.cwd(), 'schemas', 'IFC4X3.exp');
       const content = readFileSync(schemaPath, 'utf-8');
@@ -214,33 +198,6 @@ describe('Integration Tests', () => {
       }).not.toThrow();
 
       console.log('✓ Successfully generated TypeScript from IFC4X3');
-    });
-  });
-
-  describe('Generated code statistics', () => {
-    it('should report schema coverage statistics', () => {
-      const schemaPath = join(process.cwd(), 'schemas', 'IFC4_ADD2_TC1.exp');
-      const content = readFileSync(schemaPath, 'utf-8');
-      const schema = parseExpressSchema(content);
-
-      console.log('\n📊 IFC4 ADD2 TC1 Schema Statistics:');
-      console.log(`   - Entities: ${schema.entities.length}`);
-      console.log(`   - Types: ${schema.types.length}`);
-      console.log(`   - Enums: ${schema.enums.length}`);
-      console.log(`   - Selects: ${schema.selects.length}`);
-      console.log(`   - Total: ${schema.entities.length + schema.types.length + schema.enums.length + schema.selects.length}`);
-
-      // Abstract entities
-      const abstractCount = schema.entities.filter(e => e.isAbstract).length;
-      console.log(`   - Abstract entities: ${abstractCount}`);
-
-      // Top-level entities (no parent)
-      const topLevel = schema.entities.filter(e => !e.supertype).length;
-      console.log(`   - Top-level entities: ${topLevel}`);
-
-      // Entities with the most attributes
-      const sorted = [...schema.entities].sort((a, b) => b.attributes.length - a.attributes.length);
-      console.log(`   - Entity with most attributes: ${sorted[0].name} (${sorted[0].attributes.length})`);
     });
   });
 });

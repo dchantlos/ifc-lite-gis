@@ -10,7 +10,9 @@
  * entities to include, and delegates to the appropriate exporter.
  */
 
-import type { BimBackend, EntityRef, EntityData, PropertySetData, QuantitySetData } from '../types.js';
+import { escapeCsvCell } from '@ifc-lite/export';
+import { findPropertyInSets, findQuantityInSets } from '@ifc-lite/query';
+import type { BimBackend, EntityRef, EntityData, EntityAttributeData, PropertySetData, QuantitySetData } from '../types.js';
 
 export interface ExportCsvOptions {
   columns: string[];
@@ -18,15 +20,25 @@ export interface ExportCsvOptions {
   separator?: string;
 }
 
-export interface ExportGltfOptions {
-  filename?: string;
-}
-
 export interface ExportStepOptions {
   schema?: 'IFC2X3' | 'IFC4' | 'IFC4X3';
   filename?: string;
   includeMutations?: boolean;
   visibleOnly?: boolean;
+}
+
+export interface ExportHbjsonOptions {
+  /** Honeybee model identifier / display name (defaults to the model name). */
+  name?: string;
+  /** When set, also trigger a download with this filename. */
+  filename?: string;
+}
+
+export interface ExportDfjsonOptions {
+  /** Dragonfly model identifier / display name (defaults to the model name). */
+  name?: string;
+  /** When set, also trigger a download with this filename. */
+  filename?: string;
 }
 
 /** bim.export — Data export in multiple formats */
@@ -55,6 +67,7 @@ export class ExportNamespace {
       // Fetch properties/quantities once per entity (not per column)
       let psets: PropertySetData[] | null = null;
       let qsets: QuantitySetData[] | null = null;
+      let attrs: EntityAttributeData[] | null = null;
       if (hasDotColumns) {
         psets = this.backend.query.properties(ref);
         qsets = this.backend.query.quantities(ref);
@@ -77,23 +90,17 @@ export class ExportNamespace {
 
           // Try property sets first
           if (psets) {
-            const pset = psets.find(p => p.name === setName);
-            if (pset) {
-              const prop = pset.properties.find(p => p.name === valueName);
-              if (prop?.value != null) { row.push(String(prop.value)); continue; }
-            }
+            const prop = findPropertyInSets(psets, setName, valueName);
+            if (prop?.value != null) { row.push(String(prop.value)); continue; }
           }
 
           // Fall back to quantity sets
           if (qsets) {
-            const qset = qsets.find(q => q.name === setName);
-            if (qset) {
-              const qty = qset.quantities.find(q => q.name === valueName);
-              if (qty?.value != null) { row.push(String(qty.value)); continue; }
-            }
+            const qty = findQuantityInSets(qsets, setName, valueName);
+            if (qty?.value != null) { row.push(String(qty.value)); continue; }
           }
 
-          row.push('');
+          row.push(String(this.openingDimension(data, col, () => attrs ??= this.backend.query.attributes(ref)) ?? ''));
         } else {
           row.push('');
         }
@@ -127,6 +134,7 @@ export class ExportNamespace {
       // Fetch properties/quantities once per entity (not per column)
       let psets: PropertySetData[] | null = null;
       let qsets: QuantitySetData[] | null = null;
+      let attrs: EntityAttributeData[] | null = null;
       if (hasDotColumns) {
         psets = this.backend.query.properties(ref);
         qsets = this.backend.query.quantities(ref);
@@ -149,23 +157,17 @@ export class ExportNamespace {
 
           // Try property sets first
           if (psets) {
-            const pset = psets.find(p => p.name === setName);
-            if (pset) {
-              const prop = pset.properties.find(p => p.name === valueName);
-              if (prop?.value != null) { row[col] = prop.value; resolved = true; }
-            }
+            const prop = findPropertyInSets(psets, setName, valueName);
+            if (prop?.value != null) { row[col] = prop.value; resolved = true; }
           }
 
           // Fall back to quantity sets
           if (!resolved && qsets) {
-            const qset = qsets.find(q => q.name === setName);
-            if (qset) {
-              const qty = qset.quantities.find(q => q.name === valueName);
-              if (qty?.value != null) { row[col] = qty.value; resolved = true; }
-            }
+            const qty = findQuantityInSets(qsets, setName, valueName);
+            if (qty?.value != null) { row[col] = qty.value; resolved = true; }
           }
 
-          if (!resolved) row[col] = null;
+          if (!resolved) row[col] = this.openingDimension(data, col, () => attrs ??= this.backend.query.attributes(ref));
         }
       }
       result.push(row);
@@ -177,11 +179,75 @@ export class ExportNamespace {
   /**
    * Export entities to IFC STEP format.
    * Supports IFC2X3, IFC4, and IFC4X3 (IFC 4.3) schemas.
+   *
+   * `refs` carries the same null-vs-empty distinction the wasm exporters got
+   * in #4364/#4386/#4659: OMIT it (or pass `undefined`/`null`) for "no
+   * isolation filter", i.e. the whole model, and pass an array for an ACTIVE
+   * filter. An active filter that matched nothing is REFUSED here rather than
+   * widened back into a whole-model export — the collapse that let a
+   * zero-match filter silently hand the caller the entire model (#4738).
+   *
+   * This is the one home for that rule: every surface (CLI, MCP, the browser
+   * playground, sandboxed scripts, the viewer) reaches a STEP export through
+   * this method, so no caller has to carry a zero-match guard for the export
+   * to fail closed (several keep one anyway, for a better message).
+   *
+   * The absence travels with the call rather than stopping here: a backend
+   * receives `undefined` for "no filter" and never an empty array, which is
+   * what `ExportBackendMethods.ifc`'s signature says and what lets a backend
+   * that cannot guess a model (`export-adapter.ts` in the viewer) answer the
+   * whole model instead of refusing.
    */
-  ifc(refs: EntityRef[], options: ExportStepOptions = {}): string | Uint8Array {
-    const content = this.backend.export.ifc(refs, options);
+  ifc(refs?: EntityRef[] | null, options: ExportStepOptions = {}): string | Uint8Array {
+    if (refs?.length === 0) {
+      throw new Error(
+        'export.ifc: the entity list is empty, so an isolation filter matched nothing. '
+        + 'Refusing to export the whole model instead. Omit the argument to export the whole model.',
+      );
+    }
+    const content = this.backend.export.ifc(refs ?? undefined, options);
     if (options.filename) {
       this.backend.export.download(content, options.filename, 'application/x-step;charset=utf-8;');
+    }
+    return content;
+  }
+
+  /**
+   * Export the model as a Honeybee HBJSON energy/daylight model — `IfcSpace` volumes become
+   * watertight rooms, windows/doors become apertures/doors, railings become shades, material
+   * layer sets become opaque constructions, and shared interior walls are paired as `Surface`
+   * adjacencies. Loads directly in Honeybee / Ladybug Tools / Pollination.
+   *
+   * Requires a geometry-capable backend (the CLI and browser carry the wasm engine); the
+   * data-only SDK never meshes, so this throws on a backend that does not provide it.
+   */
+  async hbjson(options: ExportHbjsonOptions = {}): Promise<string> {
+    if (!this.backend.export.hbjson) {
+      throw new Error('HBJSON export requires a geometry-capable backend; the active backend does not provide it.');
+    }
+    const content = await this.backend.export.hbjson(options.name);
+    if (options.filename) {
+      this.backend.export.download(content, options.filename, 'application/json');
+    }
+    return content;
+  }
+
+  /**
+   * Export the model as a Dragonfly DFJSON energy model — each `IfcSpace` becomes an
+   * extruded `Room2D` (floor polygon + floor-to-ceiling height) grouped into stories. This
+   * is the simpler Ladybug Tools target for mostly-vertical-wall models. Loads via
+   * `dragonfly.model.Model.from_dfjson`.
+   *
+   * Requires a geometry-capable backend (the CLI and browser carry the wasm engine); the
+   * data-only SDK never meshes, so this throws on a backend that does not provide it.
+   */
+  async dfjson(options: ExportDfjsonOptions = {}): Promise<string> {
+    if (!this.backend.export.dfjson) {
+      throw new Error('DFJSON export requires a geometry-capable backend; the active backend does not provide it.');
+    }
+    const content = await this.backend.export.dfjson(options.name);
+    if (options.filename) {
+      this.backend.export.download(content, options.filename, 'application/json');
     }
     return content;
   }
@@ -193,10 +259,24 @@ export class ExportNamespace {
     this.backend.export.download(content, filename, mimeType ?? 'text/plain');
   }
 
+  /** Match CLI resolveColumnValue: supplied quantities win over native opening dimensions. */
+  private openingDimension(data: EntityData, column: string, attributes: () => EntityAttributeData[]): unknown {
+    const opening = /^Qto_(Door|Window)BaseQuantities\.(Width|Height)$/.exec(column);
+    if (!opening || ![`Ifc${opening[1]}`, `Ifc${opening[1]}StandardCase`].includes(data.type)) return null;
+    return attributes().find(attr => attr.name === `Overall${opening[2]}`)?.value ?? null;
+  }
+
+  /**
+   * RFC 4180 quoting + the CWE-1236 formula-injection guard, delegated to
+   * `@ifc-lite/export`'s single escaper.
+   *
+   * This method used to carry the repo's reference copy of the guard (#1944).
+   * It was the best of nine, but still its own: its invisible class was
+   * `\p{Zs}`, which leaves U+2028 LINE SEPARATOR and U+2029 PARAGRAPH
+   * SEPARATOR usable as hiding places for a trigger. The shared escaper uses
+   * `\p{Z}`, covering `Zl`/`Zp` too.
+   */
   private escapeCsv(value: string, sep: string): string {
-    if (value.includes(sep) || value.includes('"') || value.includes('\n')) {
-      return `"${value.replace(/"/g, '""')}"`;
-    }
-    return value;
+    return escapeCsvCell(value, { delimiter: sep });
   }
 }

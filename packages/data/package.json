@@ -1,36 +1,59 @@
 {
   "name": "@ifc-lite/data",
-  "version": "1.15.2",
+  "version": "7.3.1",
   "description": "Columnar data structures for IFC-Lite",
   "type": "module",
+  "sideEffects": false,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
+      "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
-      "types": "./dist/index.d.ts"
+      "default": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js",
+      "default": "./dist/node.js"
+    },
+    "./yield": {
+      "types": "./dist/yield.d.ts",
+      "import": "./dist/yield.js",
+      "default": "./dist/yield.js"
     }
   },
   "scripts": {
     "build": "pnpm exec tsc",
+    "typecheck": "node ../../scripts/typecheck-tests.mjs",
     "dev": "pnpm exec tsc --watch",
     "test": "vitest run",
     "generate:epsg-index": "tsx ../../scripts/generate-epsg-index.ts",
-    "augment:epsg-proj4": "tsx ../../scripts/augment-epsg-proj4.ts"
+    "generate:epsg-extents": "tsx ../../scripts/generate-epsg-extents.ts",
+    "augment:epsg-proj4": "tsx ../../scripts/augment-epsg-proj4.ts",
+    "verify:epsg": "tsx scripts/verify-epsg-roundtrip.ts",
+    "generate:ifc-schema": "tsx scripts/generate-ifc-schema.ts && tsx scripts/emit-entity-names.ts"
+  },
+  "dependencies": {
+    "@ifc-lite/encoding": "workspace:^"
   },
   "devDependencies": {
-    "typescript": "^5.3.0",
-    "vitest": "^1.6.0"
+    "@mergifyio/vitest": "^2026.11.8",
+    "@types/node": "^26.6.6",
+    "esbuild": "^0.28.1",
+    "proj4": "^2.23.0",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.0"
   },
   "license": "MPL-2.0",
   "author": "Louis True",
   "repository": {
     "type": "git",
-    "url": "https://github.com/louistrue/ifc-lite.git",
+    "url": "https://github.com/LTplus-AG/ifc-lite.git",
     "directory": "packages/data"
   },
-  "homepage": "https://louistrue.github.io/ifc-lite/",
-  "bugs": "https://github.com/louistrue/ifc-lite/issues",
+  "homepage": "https://ifclite.dev/docs/",
+  "bugs": "https://github.com/LTplus-AG/ifc-lite/issues",
   "keywords": [
     "ifc",
     "bim",

@@ -1,0 +1,170 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+import type { EffectiveEntityOverlay, IfcAttributeValue } from '@ifc-lite/data';
+import type { IfcDataStore } from './columnar-parser.js';
+import { resolveEffectiveEntityRecord, type EffectiveEntityRecord } from './effective-entity-record.js';
+import { getEntityRefFromStore } from './columnar-parser-root-attributes.js';
+import { normalizeIfcTypeName } from './ifc-schema.js';
+import { createSchemaEntityNameSnapshot, type SchemaEntityNameSnapshot } from './schema-entity-name.js';
+import { getSchemaRegistryForVersion } from './generated/schema-registry-by-version.js';
+import { namedMetadataValue, positionalMetadataValue } from './metadata-edit-value.js';
+
+export interface MetadataReadView extends EffectiveEntityOverlay {
+  getNewEntities(): ReadonlyArray<{ readonly expressId: number; readonly type: string; readonly attributes: IfcAttributeValue[] }>;
+  getNewEntity(expressId: number): { readonly type: string; readonly attributes: IfcAttributeValue[] } | null;
+  /** Read-only borrow; preferred so a metadata read never exposes a mutable row. */
+  readNewEntity?(expressId: number): { readonly type: string; readonly attributes: readonly IfcAttributeValue[] } | null;
+  getPositionalMutationsForEntity(expressId: number): ReadonlyMap<number, IfcAttributeValue> | null;
+  getAttributeMutationsForEntity(expressId: number): ReadonlyArray<{ name: string; value: string }>;
+  getMutationRevision(): number;
+  getAttributeOverrideEntityIds?(): number[];
+  getEffectiveChanges?(): ReadonlyArray<{ entityId: number; kind: string }>;
+  resolveBaseEntityId?(expressId: number): number;
+  getEntityTypeMutation?(expressId: number): { readonly newType: string } | null | undefined;
+}
+
+const EMPTY_TOMBSTONES: ReadonlySet<number> = new Set();
+
+export const SOURCE_ONLY_VIEW: MetadataReadView = {
+  isDeleted: () => false,
+  getNewEntities: () => [],
+  getNewEntity: () => null,
+  getPositionalMutationsForEntity: () => null,
+  getAttributeMutationsForEntity: () => [],
+  getMutationRevision: () => 0,
+  getAttributeOverrideEntityIds: () => [],
+  getTombstones: () => EMPTY_TOMBSTONES,
+};
+
+/** SOURCE_ONLY_VIEW stays at revision 0 for the store's lifetime, so long-lived per-view caches must skip it. */
+export function cacheableReadView<V>(view: V | null | undefined): V | undefined {
+  return view && (view as unknown) !== SOURCE_ONLY_VIEW ? view : undefined;
+}
+
+export interface SourceIndexScope {
+  source: IfcDataStore['source'];
+  entityIndex: IfcDataStore['entityIndex'];
+  deferredEntityIndex: IfcDataStore['deferredEntityIndex'];
+}
+
+export function sourceIndexScope(store: IfcDataStore): SourceIndexScope {
+  return {
+    source: store.source,
+    entityIndex: store.entityIndex,
+    deferredEntityIndex: store.deferredEntityIndex,
+  };
+}
+
+export function matchesSourceIndexScope(scope: SourceIndexScope | undefined, store: IfcDataStore): boolean {
+  return scope !== undefined
+    && scope.source === store.source
+    && scope.entityIndex === store.entityIndex
+    && scope.deferredEntityIndex === store.deferredEntityIndex;
+}
+
+interface EffectiveMetadataMemo extends SourceIndexScope {
+  revision: number;
+  rows: Map<number, EffectiveEntityRecord | null>;
+  names: SchemaEntityNameSnapshot;
+}
+
+const records = new WeakMap<IfcDataStore, WeakMap<MetadataReadView, EffectiveMetadataMemo>>();
+
+/** One schema-name snapshot per memo: the memo already pins its answers to one
+ * overlay revision, so a registry key change is seen by the next revision. */
+function schemaNames(schemaVersion: string | undefined): SchemaEntityNameSnapshot {
+  return createSchemaEntityNameSnapshot(getSchemaRegistryForVersion(schemaVersion === 'IFC2X3' ? 'IFC2X3' : schemaVersion === 'IFC4X3' || schemaVersion === 'IFC5' ? 'IFC4X3' : 'IFC4'));
+}
+
+/** Retained native indexes provide resource types absent from the entity table.
+ * Only the type is read: source-free attributes must still come from current edits. */
+function sourceFreeMetadataType(store: IfcDataStore, expressId: number): string {
+  const tableType = store.entities.getTypeName(expressId);
+  return tableType && tableType !== 'Unknown' ? tableType
+    : getEntityRefFromStore(store, expressId)?.type ?? tableType;
+}
+
+export function entityTypeMutation(
+  view: MetadataReadView,
+  expressId: number,
+  retypes?: ReadonlyMap<number, { readonly newType: string }>,
+): string | undefined {
+  return view.getEntityTypeMutation
+    ? view.getEntityTypeMutation(expressId)?.newType
+    : (retypes ?? view.getTypeMutations?.())?.get(expressId)?.newType;
+}
+
+/** Read-only borrow of an entity created in the view, if any. */
+export function viewNewEntity(view: MetadataReadView, expressId: number) {
+  return view.readNewEntity ? view.readNewEntity(expressId) : view.getNewEntity(expressId);
+}
+
+/** True when `slot` / `attrName` on `expressId` comes from a view edit or created row rather than source bytes. */
+export function hasViewAttributeValue(
+  view: MetadataReadView,
+  expressId: number,
+  slot: number,
+  attrName: string,
+): boolean {
+  if (viewNewEntity(view, expressId)) return true;
+  if (view.getPositionalMutationsForEntity(expressId)?.has(slot)) return true;
+  return view.getAttributeMutationsForEntity(expressId).some(edit => edit.name === attrName);
+}
+
+/** True when an edit replaces the `RelatingPropertyDefinition` of a defines-by-properties relationship. */
+export function hasDefinitionTargetEdit(
+  store: IfcDataStore,
+  relId: number,
+  view: MetadataReadView,
+  retypes?: ReadonlyMap<number, { readonly newType: string }>,
+): boolean {
+  if (viewNewEntity(view, relId) || !getEntityRefFromStore(store, relId)) return true;
+  if (entityTypeMutation(view, relId, retypes) !== undefined) return true;
+  if (view.getPositionalMutationsForEntity(relId)?.has(5)) return true;
+  return view.getAttributeMutationsForEntity(relId).some(edit => edit.name === 'RelatingPropertyDefinition');
+}
+
+/** Current IFC type of a source entity: a pending retype wins over the indexed type. */
+export function retypedSourceType(store: IfcDataStore, expressId: number, view: MetadataReadView): string | undefined {
+  const ref = getEntityRefFromStore(store, expressId);
+  if (!ref) return undefined;
+  return entityTypeMutation(view, expressId) ?? ref.type;
+}
+
+/** sourceRecord is the immutable source snapshot already decoded during
+ * coverage accounting; applying the view must not fetch those bytes twice. */
+export function effectiveMetadataRecord(store: IfcDataStore, expressId: number, view?: MetadataReadView, sourceRecord?: EffectiveEntityRecord): EffectiveEntityRecord | null {
+  if (view?.isDeleted(expressId)) return null;
+  const cacheableView = cacheableReadView(view);
+  let memo: EffectiveMetadataMemo | undefined;
+  if (cacheableView) {
+    let modelRecords = records.get(store);
+    if (!modelRecords) { modelRecords = new WeakMap(); records.set(store, modelRecords); }
+    const revision = cacheableView.getMutationRevision();
+    memo = modelRecords.get(cacheableView);
+    if (!memo || memo.revision !== revision || !matchesSourceIndexScope(memo, store)) {
+      memo = { revision, ...sourceIndexScope(store), rows: new Map(), names: schemaNames(store.schemaVersion) };
+      modelRecords.set(cacheableView, memo);
+    }
+    if (memo.rows.has(expressId)) return memo.rows.get(expressId) ?? null;
+  }
+  const created = view && viewNewEntity(view, expressId);
+  // Source-empty stores cannot reveal source attributes through a stale accessor closure.
+  // Named/positional edits may still supply a known field on an otherwise unreadable row.
+  const base = created ? { ...created, attributes: created.attributes.map(positionalMetadataValue) } : (sourceRecord ?? (store.source?.length ? store.getEntity(expressId) : {
+    type: sourceFreeMetadataType(store, expressId), attributes: [],
+  }));
+  if (!base) return null;
+  const retype = view ? entityTypeMutation(view, expressId) : undefined;
+  const result = resolveEffectiveEntityRecord(base, {
+    retype,
+    named: view?.getAttributeMutationsForEntity(expressId).map(row => [row.name, namedMetadataValue(row.value, retype ?? base.type, row.name, store.schemaVersion)] as const) ?? [],
+    positional: [...(view?.getPositionalMutationsForEntity(expressId) ?? [])].map(([index, value]) => [index, positionalMetadataValue(value)] as const),
+  }, store.schemaVersion, memo?.names);
+  const normalized = { ...result, type: normalizeIfcTypeName(result.type) };
+  memo?.rows.set(expressId, normalized);
+  return normalized;
+}
+

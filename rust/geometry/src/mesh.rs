@@ -6,47 +6,71 @@
 
 use nalgebra::{Point3, Vector3};
 
-/// Coordinate shift for RTC (Relative-to-Center) rendering
-/// Stores the offset subtracted from coordinates to improve Float32 precision
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CoordinateShift {
-    /// X offset (subtracted from all X coordinates)
-    pub x: f64,
-    /// Y offset (subtracted from all Y coordinates)
-    pub y: f64,
-    /// Z offset (subtracted from all Z coordinates)
-    pub z: f64,
+#[path = "mesh_rebuild.rs"]
+mod rebuild;
+
+mod cleanup;
+mod clipping;
+mod subdivision;
+mod submesh;
+
+pub use submesh::{SubMesh, SubMeshCollection};
+
+/// Side-channel instancing metadata, attached only when GPU instancing is
+/// enabled (the `IFC_LITE_INSTANCING` flag). NEVER read by geometry processing
+/// and excluded from `compute_mesh_hash` / `meshes_equal`, so content-dedup and
+/// the default flat path are unaffected. The native helper collates occurrences
+/// into unique geometry + per-instance transforms. Reconstruction contract:
+/// `world = (transform . local_transform) * canonical_local_vertex - rtc_offset`.
+#[derive(Debug, Clone)]
+pub struct InstanceMeta {
+    /// Full world placement (parent . local, scaled), pre-RTC, row-major homogeneous.
+    pub transform: [f64; 16],
+    /// IfcMappedItem mapping_transform (scaled), composed after `transform`.
+    pub local_transform: Option<[f64; 16]>,
+    /// Rigid-congruence canonical→local transform `C_k` (row-major), set by the
+    /// rotation-normalized tier (`IFC_LITE_RIGID_INSTANCING`) when this mesh was
+    /// grouped to a congruent-but-not-identical template. `None` ⇒ identity (the
+    /// exact-bit tier). Composed innermost: world = transform · local · canonical.
+    pub canonical_transform: Option<[f64; 16]>,
+    /// Representation-identity key: RepresentationMap id (mapped) or geometry hash (direct).
+    pub rep_identity: u128,
+    /// Whether this mesh is provably shareable (not void-cut / not site-rotated).
+    pub instanceable: bool,
 }
 
-impl CoordinateShift {
-    /// Create a new coordinate shift
-    #[inline]
-    pub fn new(x: f64, y: f64, z: f64) -> Self {
-        Self { x, y, z }
-    }
-
-    /// Create shift from a Point3
-    #[inline]
-    pub fn from_point(point: Point3<f64>) -> Self {
+impl InstanceMeta {
+    /// Metadata of a provably shareable mesh before placement: identity world
+    /// transform, no rigid-congruence tier, `local_transform` the occurrence's
+    /// (scaled) mapping transform if any. Shared by direct solids, mapped
+    /// occurrences (cache hit or miss), and don't-bake placeholders.
+    pub(crate) fn instanceable(rep_identity: u128, local_transform: Option<[f64; 16]>) -> Self {
         Self {
-            x: point.x,
-            y: point.y,
-            z: point.z,
+            transform: crate::math::mat4::IDENTITY,
+            local_transform,
+            canonical_transform: None,
+            rep_identity,
+            instanceable: true,
         }
     }
+}
 
-    /// Check if shift is significant (>10km from origin)
-    #[inline]
-    pub fn is_significant(&self) -> bool {
-        const THRESHOLD: f64 = 10000.0; // 10km
-        self.x.abs() > THRESHOLD || self.y.abs() > THRESHOLD || self.z.abs() > THRESHOLD
-    }
-
-    /// Check if shift is zero (no shifting needed)
-    #[inline]
-    pub fn is_zero(&self) -> bool {
-        self.x == 0.0 && self.y == 0.0 && self.z == 0.0
-    }
+/// The kernel's f64 supporting plane for one output triangle, carried forward
+/// from `kernel::mesh_bridge::tris_to_mesh` (issue #3914). `consolidate_coplanar`
+/// buckets triangles into coplanar groups by re-deriving a plane from each
+/// triangle's f32-ROUNDED vertices; on a rotated/tilted face this can straddle
+/// the bucket's quantization boundary and split one physical plane into two
+/// adjacent buckets that its cross-bucket seam-conform pass (tangential-only)
+/// cannot stitch back together, tearing the mesh. The kernel already computes
+/// each output triangle's plane in f64, BEFORE that f32 cast — carrying it
+/// forward gives `consolidate_coplanar` the same plane identity for both
+/// triangles without inventing a new tolerance or clustering pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlaneTag {
+    /// Unit plane normal (f64), oriented to match the triangle's winding.
+    pub n: [f64; 3],
+    /// Plane offset: `n . v` for any vertex `v` of the triangle.
+    pub d: f64,
 }
 
 /// Triangle mesh
@@ -59,73 +83,49 @@ pub struct Mesh {
     /// Triangle indices (i0, i1, i2)
     pub indices: Vec<u32>,
     /// Whether RTC offset has already been subtracted from positions.
-    /// Set by `FacetedBrepProcessor::process_with_rtc` to prevent
-    /// `transform_mesh` from double-subtracting RTC.
+    /// Set by a processor's `GeometryProcessor::process_in_rtc_frame` hook
+    /// (which rebases in f64 before narrowing) so the final world transform
+    /// does not subtract RTC a second time.
     pub rtc_applied: bool,
-}
-
-/// A sub-mesh with its source geometry item ID.
-/// Used to track which geometry items contribute to an element's mesh,
-/// allowing per-item color/style lookup.
-#[derive(Debug, Clone)]
-pub struct SubMesh {
-    /// The geometry item ID (e.g., IfcFacetedBrep ID) for style lookup
-    pub geometry_id: u32,
-    /// The triangulated mesh data
-    pub mesh: Mesh,
-}
-
-impl SubMesh {
-    /// Create a new sub-mesh
-    pub fn new(geometry_id: u32, mesh: Mesh) -> Self {
-        Self { geometry_id, mesh }
-    }
-}
-
-/// Collection of sub-meshes from an element, preserving per-item identity
-#[derive(Debug, Clone, Default)]
-pub struct SubMeshCollection {
-    pub sub_meshes: Vec<SubMesh>,
-}
-
-impl SubMeshCollection {
-    /// Create a new empty collection
-    pub fn new() -> Self {
-        Self {
-            sub_meshes: Vec::new(),
-        }
-    }
-
-    /// Add a sub-mesh
-    pub fn add(&mut self, geometry_id: u32, mesh: Mesh) {
-        if !mesh.is_empty() {
-            self.sub_meshes.push(SubMesh::new(geometry_id, mesh));
-        }
-    }
-
-    /// Check if collection is empty
-    pub fn is_empty(&self) -> bool {
-        self.sub_meshes.is_empty()
-    }
-
-    /// Get number of sub-meshes
-    pub fn len(&self) -> usize {
-        self.sub_meshes.len()
-    }
-
-    /// Merge all sub-meshes into a single mesh (loses per-item identity)
-    pub fn into_combined_mesh(self) -> Mesh {
-        let mut combined = Mesh::new();
-        for sub in self.sub_meshes {
-            combined.merge(&sub.mesh);
-        }
-        combined
-    }
-
-    /// Iterate over sub-meshes
-    pub fn iter(&self) -> impl Iterator<Item = &SubMesh> {
-        self.sub_meshes.iter()
-    }
+    /// Per-mesh local origin (f64), in the RTC/world frame. When non-zero,
+    /// `positions` are stored RELATIVE to this origin (so they stay small and
+    /// f32-precise regardless of the element's world placement), and the world
+    /// position of a vertex is `origin + position`. Set by `transform_mesh_world`
+    /// to the element's centroid so building-scale coordinates (~hundreds of
+    /// metres) never collapse adjacent vertices to bit-identical f32. Default
+    /// `[0, 0, 0]` means positions are already absolute (legacy/local meshes).
+    pub origin: [f64; 3],
+    /// Instancing side-channel (see [`InstanceMeta`]); `None` on the flat path.
+    pub instance_meta: Option<InstanceMeta>,
+    /// Local (pre-placement, object-space) AABB — `positions` bounds as they
+    /// were BEFORE `apply_placement`'s transform was baked in. `None` for an
+    /// empty mesh or one that never went through `transform_mesh_world_framed`
+    /// (e.g. synthetic/test meshes). Unrelated to `origin`, which is a
+    /// *world*-space translation captured AFTER the transform, purely for f32
+    /// precision — see issue #1474.
+    pub local_bounds: Option<[f32; 6]>, // minX,minY,minZ,maxX,maxY,maxZ
+    /// The resolved `IfcLocalPlacement` chain applied to this mesh by
+    /// `apply_placement` (row-major, same convention as
+    /// [`InstanceMeta::transform`]). `None` when no placement was applied
+    /// (synthetic/test meshes) — see issue #1474.
+    pub local_to_world: Option<[f64; 16]>,
+    /// Welded in the OBJECT FRAME by `mesh_weld::weld_mesh`/`weld_sub_mesh`
+    /// (`resource::mesh` copies it; `rebuilt_like`, `reframed_like`, `merge`
+    /// and `clear` clear it). `build_mesh_data` reads it, with `instance_meta`.
+    pub welded_in_object_frame: bool,
+    /// Per-triangle kernel-f64 supporting planes (issue #3914), 1:1 with
+    /// `indices.chunks_exact(3)` when `Some`. Carried by direct kernel union
+    /// output so `consolidate_coplanar` can repair a plane bucket split caused
+    /// by the f64-to-f32 cast. Difference and intersection outputs deliberately
+    /// leave this `None`: they can become operands of later booleans, where
+    /// merging their intermediate plane buckets changes subsequent cuts
+    /// (#5012). Every constructor/weld/merge/transform that changes triangle
+    /// count, order, or position MUST also leave this `None` (mirrors
+    /// `instance_meta`'s "no longer canonical" contract): a stale tag pointing
+    /// at the wrong post-edit triangle would silently mis-bucket
+    /// `consolidate_coplanar`. `None` is always safe; callers fall back to the
+    /// geometric re-derivation.
+    pub plane_tags: Option<Vec<PlaneTag>>,
 }
 
 impl Mesh {
@@ -136,6 +136,12 @@ impl Mesh {
             normals: Vec::new(),
             indices: Vec::new(),
             rtc_applied: false,
+            origin: [0.0; 3],
+            instance_meta: None,
+            local_bounds: None,
+            local_to_world: None,
+            welded_in_object_frame: false,
+            plane_tags: None,
         }
     }
 
@@ -146,6 +152,12 @@ impl Mesh {
             normals: Vec::with_capacity(vertex_count * 3),
             indices: Vec::with_capacity(index_count),
             rtc_applied: false,
+            origin: [0.0; 3],
+            instance_meta: None,
+            local_bounds: None,
+            local_to_world: None,
+            welded_in_object_frame: false,
+            plane_tags: None,
         }
     }
 
@@ -195,56 +207,6 @@ impl Mesh {
         self.normals.push(normal.z as f32);
     }
 
-    /// Add a vertex with normal, applying coordinate shift in f64 BEFORE f32 conversion
-    /// This preserves precision for large coordinates (georeferenced models)
-    ///
-    /// # Arguments
-    /// * `position` - Vertex position in world coordinates (f64)
-    /// * `normal` - Vertex normal
-    /// * `shift` - Coordinate shift to subtract (in f64) before converting to f32
-    ///
-    /// # Precision
-    /// For coordinates like 5,000,000m (Swiss UTM), direct f32 conversion loses ~1m precision.
-    /// By subtracting the centroid first (in f64), we convert small values (0-100m range)
-    /// which preserves sub-millimeter precision.
-    #[inline]
-    pub fn add_vertex_with_shift(
-        &mut self,
-        position: Point3<f64>,
-        normal: Vector3<f64>,
-        shift: &CoordinateShift,
-    ) {
-        // Subtract shift in f64 precision BEFORE converting to f32
-        // This is the key to preserving precision for large coordinates
-        let shifted_x = position.x - shift.x;
-        let shifted_y = position.y - shift.y;
-        let shifted_z = position.z - shift.z;
-
-        self.positions.push(shifted_x as f32);
-        self.positions.push(shifted_y as f32);
-        self.positions.push(shifted_z as f32);
-
-        self.normals.push(normal.x as f32);
-        self.normals.push(normal.y as f32);
-        self.normals.push(normal.z as f32);
-    }
-
-    /// Apply coordinate shift to existing positions in-place
-    /// Uses f64 intermediate for precision when subtracting large offsets
-    #[inline]
-    pub fn apply_shift(&mut self, shift: &CoordinateShift) {
-        if shift.is_zero() {
-            return;
-        }
-        for chunk in self.positions.chunks_exact_mut(3) {
-            // Convert to f64, subtract, convert back to f32
-            chunk[0] = (chunk[0] as f64 - shift.x) as f32;
-            chunk[1] = (chunk[1] as f64 - shift.y) as f32;
-            chunk[2] = (chunk[2] as f64 - shift.z) as f32;
-        }
-        self.rtc_applied = true;
-    }
-
     /// Add a triangle
     #[inline]
     pub fn add_triangle(&mut self, i0: u32, i1: u32, i2: u32) {
@@ -253,12 +215,28 @@ impl Mesh {
         self.indices.push(i2);
     }
 
-    /// Merge another mesh into this one
+    /// Merge another mesh into this one.
+    ///
+    /// Positions are stored relative to `origin`. The common case is merging
+    /// local/origin-zero meshes (sub-meshes combined BEFORE the world transform),
+    /// where origins match and concatenation is exact. If the two meshes carry
+    /// different non-zero origins, `other` is rebased into self's frame so the
+    /// merged positions stay consistent (correct, though large-coordinate if the
+    /// origins are far apart — which the pre-transform merge order avoids).
     #[inline]
     pub fn merge(&mut self, other: &Mesh) {
         if other.is_empty() {
             return;
         }
+        if self.positions.is_empty() {
+            self.origin = other.origin;
+        }
+        self.welded_in_object_frame = false; // no longer one weld's buffers
+        let d = [
+            other.origin[0] - self.origin[0],
+            other.origin[1] - self.origin[1],
+            other.origin[2] - self.origin[2],
+        ];
 
         let vertex_offset = (self.positions.len() / 3) as u32;
 
@@ -267,7 +245,15 @@ impl Mesh {
         self.normals.reserve(other.normals.len());
         self.indices.reserve(other.indices.len());
 
-        self.positions.extend_from_slice(&other.positions);
+        if d == [0.0, 0.0, 0.0] {
+            self.positions.extend_from_slice(&other.positions);
+        } else {
+            for chunk in other.positions.chunks_exact(3) {
+                self.positions.push((chunk[0] as f64 + d[0]) as f32);
+                self.positions.push((chunk[1] as f64 + d[1]) as f32);
+                self.positions.push((chunk[2] as f64 + d[2]) as f32);
+            }
+        }
         self.normals.extend_from_slice(&other.normals);
 
         // Vectorized index offset - more cache-friendly than loop
@@ -292,20 +278,11 @@ impl Mesh {
         self.normals.reserve(total_positions);
         self.indices.reserve(total_indices);
 
-        // Merge all meshes
+        // Delegate to `merge` for origin reconciliation (positions are stored
+        // relative to `origin`; a naive concat would be wrong across differing
+        // origins).
         for mesh in meshes {
-            if !mesh.is_empty() {
-                let vertex_offset = (self.positions.len() / 3) as u32;
-                self.positions.extend_from_slice(&mesh.positions);
-                self.normals.extend_from_slice(&mesh.normals);
-                self.indices
-                    .extend(mesh.indices.iter().map(|&i| i + vertex_offset));
-
-                // Preserve RTC state: if any mesh has RTC applied, the merged result does too
-                if mesh.rtc_applied {
-                    self.rtc_applied = true;
-                }
-            }
+            self.merge(mesh);
         }
     }
 
@@ -319,28 +296,6 @@ impl Mesh {
     #[inline]
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
-    }
-
-    /// Remove triangle indices that reference vertices beyond the positions array.
-    /// This prevents panics from malformed IFC data (e.g. Revit exports with invalid indices).
-    #[inline]
-    pub fn validate_indices(&mut self) {
-        let vertex_count = self.positions.len() / 3;
-        if vertex_count == 0 {
-            self.indices.clear();
-            return;
-        }
-        let mut valid = Vec::with_capacity(self.indices.len());
-        for chunk in self.indices.chunks(3) {
-            if chunk.len() == 3
-                && (chunk[0] as usize) < vertex_count
-                && (chunk[1] as usize) < vertex_count
-                && (chunk[2] as usize) < vertex_count
-            {
-                valid.extend_from_slice(chunk);
-            }
-        }
-        self.indices = valid;
     }
 
     /// Check if mesh is empty
@@ -404,82 +359,13 @@ impl Mesh {
         self.normals.clear();
         self.indices.clear();
         self.rtc_applied = false;
-    }
-
-    /// Filter out triangles with edges exceeding the threshold
-    /// This removes "stretched" triangles that span unreasonably large distances,
-    /// which can occur when disconnected geometry is incorrectly merged.
-    ///
-    /// Uses a conservative threshold (500m) to only catch clearly broken geometry,
-    /// not legitimate large elements like long beams or walls.
-    ///
-    /// # Arguments
-    /// * `max_edge_length` - Maximum allowed edge length in meters (default: 500m)
-    ///
-    /// # Returns
-    /// Number of triangles removed
-    pub fn filter_stretched_triangles(&mut self, max_edge_length: f32) -> usize {
-        if self.is_empty() {
-            return 0;
-        }
-
-        let max_edge_sq = max_edge_length * max_edge_length;
-        let mut valid_indices = Vec::new();
-        let mut removed_count = 0;
-
-        // Check each triangle
-        for i in (0..self.indices.len()).step_by(3) {
-            if i + 2 >= self.indices.len() {
-                break;
-            }
-            let i0 = self.indices[i] as usize;
-            let i1 = self.indices[i + 1] as usize;
-            let i2 = self.indices[i + 2] as usize;
-
-            if i0 * 3 + 2 >= self.positions.len()
-                || i1 * 3 + 2 >= self.positions.len()
-                || i2 * 3 + 2 >= self.positions.len()
-            {
-                // Invalid indices - skip
-                removed_count += 1;
-                continue;
-            }
-
-            let p0 = (
-                self.positions[i0 * 3],
-                self.positions[i0 * 3 + 1],
-                self.positions[i0 * 3 + 2],
-            );
-            let p1 = (
-                self.positions[i1 * 3],
-                self.positions[i1 * 3 + 1],
-                self.positions[i1 * 3 + 2],
-            );
-            let p2 = (
-                self.positions[i2 * 3],
-                self.positions[i2 * 3 + 1],
-                self.positions[i2 * 3 + 2],
-            );
-
-            // Calculate squared edge lengths
-            let edge01_sq = (p1.0 - p0.0).powi(2) + (p1.1 - p0.1).powi(2) + (p1.2 - p0.2).powi(2);
-            let edge12_sq = (p2.0 - p1.0).powi(2) + (p2.1 - p1.1).powi(2) + (p2.2 - p1.2).powi(2);
-            let edge20_sq = (p0.0 - p2.0).powi(2) + (p0.1 - p2.1).powi(2) + (p0.2 - p2.2).powi(2);
-
-            // Check if any edge exceeds threshold
-            if edge01_sq <= max_edge_sq && edge12_sq <= max_edge_sq && edge20_sq <= max_edge_sq {
-                // Triangle is valid - keep it
-                valid_indices.push(self.indices[i]);
-                valid_indices.push(self.indices[i + 1]);
-                valid_indices.push(self.indices[i + 2]);
-            } else {
-                // Triangle has stretched edge - remove it
-                removed_count += 1;
-            }
-        }
-
-        self.indices = valid_indices;
-        removed_count
+        // Reset instancing metadata so a cleared+reused mesh can't carry stale
+        // rep-identity / transform into unrelated geometry. (#1238 review)
+        self.instance_meta = None;
+        // Same concern for the local-bounds/placement capture (issue #1474).
+        self.local_bounds = None;
+        self.local_to_world = None;
+        self.welded_in_object_frame = false;
     }
 }
 
@@ -489,217 +375,12 @@ impl Default for Mesh {
     }
 }
 
+#[path = "mesh_position_weld.rs"]
+mod mesh_position_weld;
+
+#[path = "mesh_tjunction.rs"]
+mod tjunction;
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_mesh_creation() {
-        let mesh = Mesh::new();
-        assert!(mesh.is_empty());
-        assert_eq!(mesh.vertex_count(), 0);
-        assert_eq!(mesh.triangle_count(), 0);
-    }
-
-    #[test]
-    fn test_add_vertex() {
-        let mut mesh = Mesh::new();
-        mesh.add_vertex(Point3::new(1.0, 2.0, 3.0), Vector3::new(0.0, 0.0, 1.0));
-        assert_eq!(mesh.vertex_count(), 1);
-        assert_eq!(mesh.positions, vec![1.0, 2.0, 3.0]);
-        assert_eq!(mesh.normals, vec![0.0, 0.0, 1.0]);
-    }
-
-    #[test]
-    fn test_merge() {
-        let mut mesh1 = Mesh::new();
-        mesh1.add_vertex(Point3::new(0.0, 0.0, 0.0), Vector3::z());
-        mesh1.add_triangle(0, 1, 2);
-
-        let mut mesh2 = Mesh::new();
-        mesh2.add_vertex(Point3::new(1.0, 1.0, 1.0), Vector3::y());
-        mesh2.add_triangle(0, 1, 2);
-
-        mesh1.merge(&mesh2);
-        assert_eq!(mesh1.vertex_count(), 2);
-        assert_eq!(mesh1.triangle_count(), 2);
-    }
-
-    #[test]
-    fn test_coordinate_shift_creation() {
-        let shift = CoordinateShift::new(500000.0, 5000000.0, 100.0);
-        assert!(shift.is_significant());
-        assert!(!shift.is_zero());
-
-        let zero_shift = CoordinateShift::default();
-        assert!(!zero_shift.is_significant());
-        assert!(zero_shift.is_zero());
-    }
-
-    #[test]
-    fn test_add_vertex_with_shift_preserves_precision() {
-        // Test case: Swiss UTM coordinates (typical large coordinate scenario)
-        // Without shifting: 5000000.123 as f32 = 5000000.0 (loses 0.123m precision!)
-        // With shifting: (5000000.123 - 5000000.0) as f32 = 0.123 (full precision preserved)
-
-        let mut mesh = Mesh::new();
-
-        // Large coordinates typical of Swiss UTM (EPSG:2056)
-        let p1 = Point3::new(2679012.123456, 1247892.654321, 432.111);
-        let p2 = Point3::new(2679012.223456, 1247892.754321, 432.211);
-
-        // Create shift from approximate centroid
-        let shift = CoordinateShift::new(2679012.0, 1247892.0, 432.0);
-
-        mesh.add_vertex_with_shift(p1, Vector3::z(), &shift);
-        mesh.add_vertex_with_shift(p2, Vector3::z(), &shift);
-
-        // Verify shifted positions have sub-millimeter precision
-        // p1 shifted: (0.123456, 0.654321, 0.111)
-        // p2 shifted: (0.223456, 0.754321, 0.211)
-        assert!((mesh.positions[0] - 0.123456).abs() < 0.0001); // X1
-        assert!((mesh.positions[1] - 0.654321).abs() < 0.0001); // Y1
-        assert!((mesh.positions[2] - 0.111).abs() < 0.0001); // Z1
-        assert!((mesh.positions[3] - 0.223456).abs() < 0.0001); // X2
-        assert!((mesh.positions[4] - 0.754321).abs() < 0.0001); // Y2
-        assert!((mesh.positions[5] - 0.211).abs() < 0.0001); // Z2
-
-        // Verify relative distances are preserved with high precision
-        let dx = mesh.positions[3] - mesh.positions[0];
-        let dy = mesh.positions[4] - mesh.positions[1];
-        let dz = mesh.positions[5] - mesh.positions[2];
-
-        // Expected: dx=0.1, dy=0.1, dz=0.1
-        assert!((dx - 0.1).abs() < 0.0001);
-        assert!((dy - 0.1).abs() < 0.0001);
-        assert!((dz - 0.1).abs() < 0.0001);
-    }
-
-    #[test]
-    fn test_apply_shift_to_existing_mesh() {
-        let mut mesh = Mesh::new();
-
-        // Add vertices with large coordinates (already converted to f32 - some precision lost)
-        mesh.positions = vec![500000.0, 5000000.0, 0.0, 500010.0, 5000010.0, 10.0];
-        mesh.normals = vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
-
-        // Apply shift
-        let shift = CoordinateShift::new(500000.0, 5000000.0, 0.0);
-        mesh.apply_shift(&shift);
-
-        // Verify positions are shifted
-        assert!((mesh.positions[0] - 0.0).abs() < 0.001);
-        assert!((mesh.positions[1] - 0.0).abs() < 0.001);
-        assert!((mesh.positions[3] - 10.0).abs() < 0.001);
-        assert!((mesh.positions[4] - 10.0).abs() < 0.001);
-    }
-
-    #[test]
-    fn test_centroid_f64() {
-        let mut mesh = Mesh::new();
-        mesh.positions = vec![0.0, 0.0, 0.0, 10.0, 10.0, 10.0, 20.0, 20.0, 20.0];
-        mesh.normals = vec![0.0; 9];
-
-        let centroid = mesh.centroid_f64();
-        assert!((centroid.x - 10.0).abs() < 0.001);
-        assert!((centroid.y - 10.0).abs() < 0.001);
-        assert!((centroid.z - 10.0).abs() < 0.001);
-    }
-
-    #[test]
-    fn test_precision_comparison_shifted_vs_unshifted() {
-        // This test quantifies the precision improvement from shifting
-        // Using Swiss UTM coordinates as example
-
-        // Two points that are exactly 0.001m (1mm) apart
-        let base_x = 2679012.0;
-        let base_y = 1247892.0;
-        let offset = 0.001; // 1mm
-
-        let p1 = Point3::new(base_x, base_y, 0.0);
-        let p2 = Point3::new(base_x + offset, base_y, 0.0);
-
-        // Without shift - convert directly to f32
-        let p1_f32_direct = (p1.x as f32, p1.y as f32);
-        let p2_f32_direct = (p2.x as f32, p2.y as f32);
-        let diff_direct = p2_f32_direct.0 - p1_f32_direct.0;
-
-        // With shift - subtract centroid first, then convert
-        let shift = CoordinateShift::new(base_x, base_y, 0.0);
-        let p1_shifted = ((p1.x - shift.x) as f32, (p1.y - shift.y) as f32);
-        let p2_shifted = ((p2.x - shift.x) as f32, (p2.y - shift.y) as f32);
-        let diff_shifted = p2_shifted.0 - p1_shifted.0;
-
-        println!("Direct f32 difference (should be ~0.001): {}", diff_direct);
-        println!(
-            "Shifted f32 difference (should be ~0.001): {}",
-            diff_shifted
-        );
-
-        // The shifted version should be much closer to the true 1mm difference
-        let error_direct = (diff_direct - offset as f32).abs();
-        let error_shifted = (diff_shifted - offset as f32).abs();
-
-        println!("Error without shift: {}m", error_direct);
-        println!("Error with shift: {}m", error_shifted);
-
-        // The shifted version should have significantly less error
-        // (At least 100x better precision for typical Swiss coordinates)
-        assert!(
-            error_shifted < error_direct || error_shifted < 0.0001,
-            "Shifted precision should be better than direct conversion"
-        );
-    }
-
-    #[test]
-    fn test_validate_indices_strips_out_of_bounds() {
-        let mut mesh = Mesh {
-            positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], // 3 vertices
-            normals: vec![],
-            indices: vec![
-                0, 1, 2, // valid
-                0, 1, 5, // invalid: vertex 5 out of bounds
-                3, 4, 5, // invalid: all out of bounds
-            ],
-            rtc_applied: false,
-        };
-        mesh.validate_indices();
-        assert_eq!(mesh.indices, vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn test_validate_indices_empty_positions() {
-        let mut mesh = Mesh {
-            positions: vec![],
-            normals: vec![],
-            indices: vec![0, 1, 2],
-            rtc_applied: false,
-        };
-        mesh.validate_indices();
-        assert!(mesh.indices.is_empty());
-    }
-
-    #[test]
-    fn test_validate_indices_incomplete_triangle() {
-        let mut mesh = Mesh {
-            positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            normals: vec![],
-            indices: vec![0, 1, 2, 0, 1], // trailing incomplete triangle
-            rtc_applied: false,
-        };
-        mesh.validate_indices();
-        assert_eq!(mesh.indices, vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn test_validate_indices_all_valid() {
-        let mut mesh = Mesh {
-            positions: vec![0.0; 12], // 4 vertices
-            normals: vec![],
-            indices: vec![0, 1, 2, 1, 2, 3],
-            rtc_applied: false,
-        };
-        mesh.validate_indices();
-        assert_eq!(mesh.indices, vec![0, 1, 2, 1, 2, 3]);
-    }
-}
+#[path = "mesh_tests.rs"]
+mod tests;

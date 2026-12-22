@@ -6,7 +6,7 @@
  * Bridge schema — bim.schedule namespace methods.
  *
  * Reads IFC 4D / construction-sequence data (IfcTask, IfcRelSequence, IfcTaskTime,
- * IfcWorkSchedule, IfcWorkPlan) from the active model. Reuses the `query`
+ * IfcWorkSchedule, IfcWorkPlan, IfcWorkCalendar) from the active model. Reuses the `query`
  * permission since it's read-only metadata access — same trust level as
  * `bim.query.*`.
  *
@@ -82,7 +82,10 @@ const TASK_FIELDS: FieldSpec[] = [
   mk('ChildTaskGlobalIds',          'childGlobalIds',               'string[]', false),
   mk('AssignedProductExpressIds',   'productExpressIds',            'number[]', false),
   mk('AssignedProductGlobalIds',    'productGlobalIds',             'string[]', false),
+  mk('OutputProductExpressIds',     'outputProductExpressIds',      'number[]'),
+  mk('OutputProductGlobalIds',      'outputProductGlobalIds',       'string[]'),
   mk('ControllingScheduleGlobalIds','controllingScheduleGlobalIds', 'string[]', false),
+  mk('CalendarGlobalIds',           'calendarGlobalIds',            'string[]'),
   // TaskTime is a nested struct — handled by the schema-to-type helper below.
 ];
 
@@ -100,6 +103,38 @@ const WORK_SCHEDULE_FIELDS: FieldSpec[] = [
   mk('PredefinedType',  'predefinedType',  'string'),
   mk('Kind',            'kind',            "'WorkSchedule' | 'WorkPlan'", false),
   mk('TaskGlobalIds',   'taskGlobalIds',   'string[]', false),
+  mk('CalendarGlobalIds', 'calendarGlobalIds', 'string[]'),
+];
+
+const RECURRENCE_PATTERN_FIELDS: FieldSpec[] = [
+  mk('RecurrenceType',   'recurrenceType',   'string'),
+  mk('DayComponent',     'dayComponent',     'number[]', false),
+  mk('WeekdayComponent', 'weekdayComponent', 'number[]', false),
+  mk('MonthComponent',   'monthComponent',   'number[]', false),
+  mk('Position',         'position',         'number'),
+  mk('Interval',         'interval',         'number'),
+  mk('Occurrences',      'occurrences',      'number'),
+  mk('TimePeriods',      'timePeriods',      '{ Start: string; End: string }[]', false),
+];
+
+const WORK_TIME_FIELDS: FieldSpec[] = [
+  mk('Name',                  'name',                  'string'),
+  mk('DataOrigin',            'dataOrigin',            'string'),
+  mk('UserDefinedDataOrigin', 'userDefinedDataOrigin', 'string'),
+  mk('Start',                 'start',                 'string'),
+  mk('Finish',                'finish',                'string'),
+  // RecurrencePattern is a nested struct — handled by the builder below.
+];
+
+const WORK_CALENDAR_FIELDS: FieldSpec[] = [
+  mk('GlobalId',       'globalId',       'string', false),
+  mk('ExpressId',      'expressId',      'number', false),
+  mk('Name',           'name',           'string', false),
+  mk('Description',    'description',    'string'),
+  mk('ObjectType',     'objectType',     'string'),
+  mk('Identification', 'identification', 'string'),
+  mk('PredefinedType', 'predefinedType', 'string'),
+  // WorkingTimes / ExceptionTimes are nested struct arrays — see below.
 ];
 
 const SEQUENCE_FIELDS: FieldSpec[] = [
@@ -124,12 +159,22 @@ const TASK_TIME_RETURN = buildReturnType(TASK_TIME_FIELDS);
 const TASK_RETURN      = buildReturnType(TASK_FIELDS, `TaskTime?: ${TASK_TIME_RETURN}`);
 const WORK_SCHEDULE_RETURN = buildReturnType(WORK_SCHEDULE_FIELDS);
 const SEQUENCE_RETURN  = buildReturnType(SEQUENCE_FIELDS);
+const RECURRENCE_PATTERN_RETURN = buildReturnType(RECURRENCE_PATTERN_FIELDS);
+const WORK_TIME_RETURN = buildReturnType(
+  WORK_TIME_FIELDS,
+  `RecurrencePattern?: ${RECURRENCE_PATTERN_RETURN}`,
+);
+const WORK_CALENDAR_RETURN = buildReturnType(
+  WORK_CALENDAR_FIELDS,
+  `WorkingTimes: Array<${WORK_TIME_RETURN}>; ExceptionTimes: Array<${WORK_TIME_RETURN}>`,
+);
 
 const DATA_RETURN =
   `{ HasSchedule: boolean;`
   + ` WorkSchedules: Array<${WORK_SCHEDULE_RETURN}>;`
   + ` Tasks: Array<${TASK_RETURN}>;`
-  + ` Sequences: Array<${SEQUENCE_RETURN}> }`;
+  + ` Sequences: Array<${SEQUENCE_RETURN}>;`
+  + ` WorkCalendars: Array<${WORK_CALENDAR_RETURN}> }`;
 
 // ─── Schema → runtime translator ──────────────────────────────────────
 
@@ -139,71 +184,88 @@ const DATA_RETURN =
  * `undefined` is kept as `undefined` (not omitted) so shape checks
  * remain stable across optional-field presence.
  */
-function translateByFields(source: Record<string, unknown>, fields: FieldSpec[]): Record<string, unknown> {
+interface TaskInput { taskTime?: object | null }
+interface RecurrenceInput { timePeriods?: ReadonlyArray<{ start?: unknown; end?: unknown }> }
+interface WorkTimeInput { recurrencePattern?: RecurrenceInput | null }
+interface WorkCalendarInput {
+  workingTimes?: readonly WorkTimeInput[];
+  exceptionTimes?: readonly WorkTimeInput[];
+}
+interface ScheduleDataInput {
+  hasSchedule?: unknown;
+  workSchedules?: readonly object[];
+  tasks?: readonly TaskInput[];
+  sequences?: readonly object[];
+  workCalendars?: readonly WorkCalendarInput[];
+}
+
+function translateByFields(source: object, fields: FieldSpec[]): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const f of fields) out[f.pascalKey] = source[f.camelKey];
+  for (const f of fields) out[f.pascalKey] = Reflect.get(source, f.camelKey);
   return out;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function translateTaskTime(tt: any): Record<string, unknown> | undefined {
+function translateTaskTime(tt: object | null | undefined): Record<string, unknown> | undefined {
   if (!tt) return undefined;
   return translateByFields(tt, TASK_TIME_FIELDS);
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function translateTask(t: any): Record<string, unknown> {
+function translateTask(t: TaskInput): Record<string, unknown> {
   return { ...translateByFields(t, TASK_FIELDS), TaskTime: translateTaskTime(t.taskTime) };
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function translateWorkSchedule(w: any): Record<string, unknown> {
+function translateWorkSchedule(w: object): Record<string, unknown> {
   return translateByFields(w, WORK_SCHEDULE_FIELDS);
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function translateSequence(s: any): Record<string, unknown> {
+function translateSequence(s: object): Record<string, unknown> {
   return translateByFields(s, SEQUENCE_FIELDS);
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function translateData(d: any): Record<string, unknown> {
+function translateRecurrencePattern(p: RecurrenceInput | null | undefined): Record<string, unknown> | undefined {
+  if (!p) return undefined;
+  return {
+    ...translateByFields(p, RECURRENCE_PATTERN_FIELDS),
+    // TimePeriods is the one nested field whose ELEMENTS need re-keying too
+    // (start/end -> Start/End), so it can't ride on `translateByFields`.
+    TimePeriods: (p.timePeriods ?? []).map(tp => ({ Start: tp.start, End: tp.end })),
+  };
+}
+
+function translateWorkTime(wt: WorkTimeInput): Record<string, unknown> {
+  return {
+    ...translateByFields(wt, WORK_TIME_FIELDS),
+    RecurrencePattern: translateRecurrencePattern(wt.recurrencePattern),
+  };
+}
+
+function translateWorkCalendar(c: WorkCalendarInput): Record<string, unknown> {
+  return {
+    ...translateByFields(c, WORK_CALENDAR_FIELDS),
+    WorkingTimes: (c.workingTimes ?? []).map(translateWorkTime),
+    ExceptionTimes: (c.exceptionTimes ?? []).map(translateWorkTime),
+  };
+}
+
+function translateData(d: ScheduleDataInput): Record<string, unknown> {
   return {
     HasSchedule: d.hasSchedule,
     WorkSchedules: (d.workSchedules ?? []).map(translateWorkSchedule),
     Tasks: (d.tasks ?? []).map(translateTask),
     Sequences: (d.sequences ?? []).map(translateSequence),
+    WorkCalendars: (d.workCalendars ?? []).map(translateWorkCalendar),
   };
 }
-
-// Exposed for tests — lets us assert TS return shape stays byte-identical
-// when we refactor the schema-to-type builder.
-export const __schedule_schema_testing = {
-  TASK_TIME_FIELDS,
-  TASK_FIELDS,
-  WORK_SCHEDULE_FIELDS,
-  SEQUENCE_FIELDS,
-  TASK_TIME_RETURN,
-  TASK_RETURN,
-  WORK_SCHEDULE_RETURN,
-  SEQUENCE_RETURN,
-  DATA_RETURN,
-  translateTask,
-  translateTaskTime,
-  translateWorkSchedule,
-  translateSequence,
-  translateData,
-};
 
 export function buildScheduleNamespace(): NamespaceSchema {
   return {
     name: 'schedule',
-    doc: '4D / IFC construction schedule reader (IfcTask, IfcWorkSchedule, IfcRelSequence)',
+    doc: '4D / IFC construction schedule reader (IfcTask, IfcWorkSchedule, IfcRelSequence, IfcWorkCalendar)',
     permission: 'query',
     methods: [
       {
         name: 'data',
-        doc: 'Full schedule extraction — tasks, dependencies, and work schedules.',
+        doc: 'Full schedule extraction — tasks, dependencies, work schedules, and work calendars.',
         args: ['string'],
         paramNames: ['modelId'],
         tsParamTypes: ['string | undefined'],

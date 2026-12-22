@@ -8,11 +8,11 @@
  * making raw HTTP calls.
  */
 
-import { EntityNode } from '@ifc-lite/query';
 import type { Tool } from './types.js';
-import { okResult, resolveModel } from './util.js';
+import { findByGlobalId, okResult, resolveModel } from './util.js';
 import { ToolErrorCode, ToolExecutionError } from '../errors.js';
 import { BsddHttpError, type BsddSearchResult, type BsddClassInfo, type BsddClassProperty } from '@ifc-lite/sdk';
+import { READ_ONLY_NETWORK } from './annotations.js';
 
 /**
  * Translate a thrown bSDD client error into a typed ToolExecutionError so the
@@ -128,7 +128,7 @@ function summarizeMatchCandidates(ifcType: string, candidates: BsddSearchResult[
 }
 
 const bsddSearch: Tool = {
-  name: 'bsdd_search',
+  name: 'bsdd_search', title: 'Search bSDD', annotations: READ_ONLY_NETWORK,
   description: 'Search the buildingSMART Data Dictionary for classes by keyword.',
   scope: 'read',
   inputSchema: {
@@ -161,7 +161,7 @@ const bsddSearch: Tool = {
 };
 
 const bsddClass: Tool = {
-  name: 'bsdd_class',
+  name: 'bsdd_class', title: 'bSDD class', annotations: READ_ONLY_NETWORK,
   description: 'Full class details for an IFC entity name (e.g. "IfcWall") from bSDD.',
   scope: 'read',
   inputSchema: {
@@ -185,12 +185,12 @@ const bsddClass: Tool = {
         message: `bSDD has no class for '${input.ifc_type}'.`,
       });
     }
-    return okResult(summarizeClassInfo(info), info as unknown as Record<string, unknown>);
+    return okResult(summarizeClassInfo(info), { ...info });
   },
 };
 
 const bsddPropertySets: Tool = {
-  name: 'bsdd_property_sets',
+  name: 'bsdd_property_sets', title: 'bSDD property sets', annotations: READ_ONLY_NETWORK,
   description: 'Get all property sets defined for an IFC entity in bSDD (e.g. Pset_WallCommon for IfcWall).',
   scope: 'read',
   inputSchema: {
@@ -217,7 +217,7 @@ const bsddPropertySets: Tool = {
 };
 
 const bsddMatch: Tool = {
-  name: 'bsdd_match',
+  name: 'bsdd_match', title: 'Match bSDD classes', annotations: READ_ONLY_NETWORK,
   description: 'Suggest matching bSDD classes for an entity in the loaded model. Useful for classifying unclassified elements.',
   scope: 'read',
   inputSchema: {
@@ -238,16 +238,11 @@ const bsddMatch: Tool = {
       // fraction tagged with GlobalId, so this stays cheap. The previous
       // implementation iterated entityIndex.byType and assigned the first
       // entity it found, completely ignoring the requested GlobalId.
+      // One resolution rule for the whole server (#2014): queued entities in,
+      // tombstoned ones out. Resolving differently here would let `bsdd_match`
+      // disagree with `get_entity` about which entity a GlobalId names.
       const target = input.global_id;
-      outer: for (const [, list] of m.store.entityIndex.byType) {
-        for (const id of list) {
-          const node = new EntityNode(m.store, id);
-          if (node.globalId === target) {
-            expressId = id;
-            break outer;
-          }
-        }
-      }
+      expressId = findByGlobalId(m, target);
       if (expressId == null) {
         throw new ToolExecutionError({
           code: ToolErrorCode.ENTITY_NOT_FOUND,

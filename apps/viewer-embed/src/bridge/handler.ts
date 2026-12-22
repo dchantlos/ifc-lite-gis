@@ -3,10 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 /**
- * Inbound postMessage command handler.
- *
- * Receives commands from the parent SDK and dispatches them to the store
- * and renderer. Also handles the READY → INIT → INIT_ACK handshake.
+ * Inbound postMessage command handler: receives commands from the parent SDK,
+ * dispatches them to the store and renderer, and handles the
+ * READY → INIT → INIT_ACK handshake.
  */
 
 import {
@@ -17,32 +16,77 @@ import {
   PROTOCOL_VERSION,
   type EmbedMessageEnvelope,
   type InboundCommandType,
-  type InboundPayloads,
-  type ModelInfo,
-  type ViewPreset,
-  type SectionAxis,
 } from '@ifc-lite/embed-protocol';
-import type { ViewerState } from '@/store/index.js';
-import { toGlobalIdFromModels } from '@/store/index.js';
+import { handleBridgeCommand, type BridgeContext } from './commands.js';
 
-/** Reference to the store's getState / setState for imperative access */
-interface BridgeContext {
-  getState: () => ViewerState;
-  /** Callback to load a model from URL (async) */
-  loadModelFromUrl: (url: string) => Promise<{ entities: number; triangles: number; vertices: number }>;
-  /** Callback to load a model from ArrayBuffer */
-  loadModelFromBuffer: (buffer: ArrayBuffer, name?: string) => Promise<{ entities: number; triangles: number; vertices: number }>;
+/** Optional security knobs for the bridge (all opt-in; defaults preserve the public-widget behaviour). */
+interface BridgeOptions {
+  /**
+   * Optional inbound origin allowlist. When non-empty, postMessage commands
+   * whose event.origin is not on the list are dropped. When empty/undefined
+   * the bridge accepts any sender (public read-only embed default).
+   */
+  allowedOrigins?: string[];
+  /**
+   * Optional expected parent origin (e.g. from ?parentOrigin= or
+   * document.referrer). Used as the outbound targetOrigin for content-bearing
+   * events before the first inbound message arrives, so they are not broadcast
+   * to '*'. The READY handshake still uses '*' regardless.
+   */
+  expectedParentOrigin?: string;
+  /**
+   * Optional INIT token. When set, the INIT command's payload.token must match
+   * or the INIT is rejected.
+   */
+  initToken?: string;
 }
 
 let ctx: BridgeContext | null = null;
+let allowedOrigins: string[] = [];
+let initToken: string | undefined;
+/**
+ * Outbound targetOrigin. '*' until a concrete parent origin is known. The
+ * READY handshake is always allowed to post to '*'; content-bearing events are
+ * withheld while this is '*' (see emitToParent).
+ */
 let parentOrigin: string = '*';
+/** True once a concrete (non-'*') parentOrigin has been captured. */
+let parentOriginResolved = false;
+
+/** Is `origin` permitted given the configured allowlist? Empty allowlist permits all. */
+function isOriginAllowed(origin: string): boolean {
+  if (allowedOrigins.length === 0) return true;
+  return allowedOrigins.includes(origin);
+}
+
+/** Adopt a concrete outbound targetOrigin once, ignoring '*'/'null'. */
+function captureParentOrigin(origin: string | undefined) {
+  if (parentOriginResolved) return;
+  if (!origin || origin === 'null' || origin === '*') return;
+  parentOrigin = origin;
+  parentOriginResolved = true;
+}
 
 /** Initialize the bridge with store and callback references */
-export function initBridge(context: BridgeContext) {
+export function initBridge(context: BridgeContext, options: BridgeOptions = {}) {
   ctx = context;
+  allowedOrigins = options.allowedOrigins ?? [];
+  initToken = options.initToken;
+  // Seed the outbound targetOrigin from an expected parent origin so
+  // content-bearing auto-load events are not broadcast to '*' before any
+  // inbound command is received. Crucially this seed stays *overridable*: a
+  // stale/misconfigured ?parentOrigin= or referrer must not permanently lock
+  // the target, or replies/events would be addressed to the wrong origin and
+  // silently dropped. The first valid inbound message confirms the real origin
+  // (via captureParentOrigin in onMessage) and supersedes this seed.
+  const seed = options.expectedParentOrigin;
+  if (seed && seed !== 'null' && seed !== '*') {
+    parentOrigin = seed;
+    parentOriginResolved = false;
+  }
   window.addEventListener('message', onMessage);
 
-  // Send READY event to parent
+  // Send READY event to parent (handshake bootstrap — allowed to use '*').
   emitToParent(createEvent('READY', { version: PROTOCOL_VERSION }));
 }
 
@@ -50,11 +94,19 @@ export function initBridge(context: BridgeContext) {
 export function destroyBridge() {
   window.removeEventListener('message', onMessage);
   ctx = null;
+  allowedOrigins = [];
+  initToken = undefined;
+  parentOrigin = '*';
+  parentOriginResolved = false;
 }
 
 /** Emit an event to the parent window */
 export function emitToParent(msg: EmbedMessageEnvelope, transfer?: Transferable[]) {
   if (window.parent === window) return; // Not in an iframe
+  // Only the READY handshake (carries no model data) may broadcast to '*'.
+  // Withhold every other message until a concrete parentOrigin is known so we
+  // don't leak content/responses to unknown ancestor origins.
+  if (parentOrigin === '*' && msg.type !== 'READY') return;
   window.parent.postMessage(msg, parentOrigin, transfer ?? []);
 }
 
@@ -74,18 +126,39 @@ function onMessage(event: MessageEvent) {
   if (!isEmbedMessage(event.data)) return;
   if (!ctx) return;
 
+  // When an allowlist is configured, drop inbound commands from any other
+  // origin. With no allowlist (the public-widget default) every sender is
+  // accepted, preserving generic embedding.
+  if (!isOriginAllowed(event.origin)) return;
+
+  // Mirror the SDK side's event.source check (packages/embed-sdk/src/index.ts
+  // onMessage: `event.source !== this.iframe.contentWindow`). Unlike the SDK,
+  // the embed side does not know its host's window at construction time --
+  // but `emitToParent` already has a fixed reference: it only ever posts to
+  // `window.parent` (and treats `window.parent === window` as "not in an
+  // iframe", see below). So `window.parent` is the exact mirror of the SDK's
+  // `this.iframe.contentWindow`: the one window this side could ever reply
+  // to. An event.source that isn't window.parent is rejected from message
+  // zero -- fail-closed, no first-message gap, no latch to reset.
+  //
+  // A grandparent (or other ancestor) frame is rejected here too. That is
+  // consistent, not a new limitation: emitToParent never targets anything
+  // but window.parent, so an ancestor further up the chain could never have
+  // received a reply anyway.
+  if (event.source !== window.parent) return;
+
   const msg = event.data as EmbedMessageEnvelope;
 
-  // Track parent origin for responses (but accept * initially for handshake)
-  if (event.origin && event.origin !== 'null') {
-    parentOrigin = event.origin;
-  }
+  // Capture the first valid inbound origin as the outbound targetOrigin so all
+  // subsequent replies/events go only to that origin instead of '*'.
+  captureParentOrigin(event.origin);
 
   const { type, requestId, data } = msg;
+  const deps = { ctx, initToken, emitToParent, emitEvent };
 
   // Handle commands with request/response pattern
   if (requestId) {
-    handleCommand(type as InboundCommandType, data, requestId).catch((err) => {
+    handleBridgeCommand(deps, type as InboundCommandType, data, requestId).catch((err) => {
       emitToParent(createResponse(requestId, undefined, {
         code: 'COMMAND_FAILED',
         message: err instanceof Error ? err.message : String(err),
@@ -95,267 +168,7 @@ function onMessage(event: MessageEvent) {
   }
 
   // Handle fire-and-forget commands (no requestId)
-  handleCommand(type as InboundCommandType, data).catch(() => {
-    // Silently ignore errors on fire-and-forget commands
+  handleBridgeCommand(deps, type as InboundCommandType, data).catch(() => {
+    // swallow-ok: fire-and-forget postMessage commands have no requestId to reply to
   });
-}
-
-async function handleCommand(type: InboundCommandType, data: unknown, requestId?: string) {
-  if (!ctx) throw new Error('Bridge not initialized');
-  const state = ctx.getState();
-
-  switch (type) {
-    case 'INIT': {
-      const payload = data as InboundPayloads['INIT'];
-      // Apply initial config if provided
-      if (payload?.config?.theme) state.setTheme(payload.config.theme);
-      // ACK the init
-      if (requestId) {
-        emitToParent(createResponse(requestId));
-      }
-      emitEvent('INIT_ACK');
-      return;
-    }
-
-    case 'LOAD_MODEL': {
-      const payload = data as InboundPayloads['LOAD_MODEL'];
-      const stats = await ctx.loadModelFromUrl(payload.url);
-      if (requestId) emitToParent(createResponse(requestId, stats));
-      return;
-    }
-
-    case 'LOAD_MODEL_BUFFER': {
-      const buffer = data as ArrayBuffer;
-      const MAX_BUFFER_SIZE = 500 * 1024 * 1024; // 500 MB
-      if (buffer.byteLength > MAX_BUFFER_SIZE) {
-        throw new Error(`Model too large (${(buffer.byteLength / 1024 / 1024).toFixed(0)} MB). Max: 500 MB`);
-      }
-      const stats = await ctx.loadModelFromBuffer(buffer);
-      if (requestId) emitToParent(createResponse(requestId, stats));
-      return;
-    }
-
-    case 'ADD_MODEL': {
-      const payload = data as InboundPayloads['ADD_MODEL'];
-      const stats = await ctx.loadModelFromUrl(payload.url);
-      if (requestId) emitToParent(createResponse(requestId, { modelId: 'latest', ...stats }));
-      return;
-    }
-
-    case 'REMOVE_MODEL': {
-      const payload = data as InboundPayloads['REMOVE_MODEL'];
-      state.removeModel(payload.modelId);
-      if (requestId) emitToParent(createResponse(requestId));
-      return;
-    }
-
-    case 'SELECT': {
-      const payload = data as InboundPayloads['SELECT'];
-      if (payload.ids.length === 0) {
-        state.clearEntitySelection();
-      } else {
-        state.setSelectedEntityId(payload.ids[0]);
-        state.setSelectedEntityIds(payload.ids);
-      }
-      if (requestId) emitToParent(createResponse(requestId));
-      return;
-    }
-
-    case 'SELECT_BY_GUID': {
-      const payload = data as InboundPayloads['SELECT_BY_GUID'];
-      const resolved: number[] = [];
-      for (const [, model] of state.models) {
-        const ds = model.ifcDataStore;
-        if (!ds?.entities) continue;
-        for (const guid of payload.guids) {
-          const expressId = ds.entities.getExpressIdByGlobalId(guid);
-          if (expressId >= 0) {
-            resolved.push(toGlobalIdFromModels(state.models, model.id, expressId));
-          }
-        }
-      }
-      if (resolved.length > 0) {
-        state.setSelectedEntityId(resolved[0]);
-        state.setSelectedEntityIds(resolved);
-      }
-      if (requestId) emitToParent(createResponse(requestId, { resolved }));
-      return;
-    }
-
-    case 'CLEAR_SELECTION': {
-      state.clearEntitySelection();
-      if (requestId) emitToParent(createResponse(requestId));
-      return;
-    }
-
-    case 'ISOLATE': {
-      const payload = data as InboundPayloads['ISOLATE'];
-      state.isolateEntities(payload.ids);
-      if (requestId) emitToParent(createResponse(requestId));
-      return;
-    }
-
-    case 'HIDE': {
-      const payload = data as InboundPayloads['HIDE'];
-      state.hideEntities(payload.ids);
-      if (requestId) emitToParent(createResponse(requestId));
-      return;
-    }
-
-    case 'SHOW': {
-      const payload = data as InboundPayloads['SHOW'];
-      state.showEntities(payload.ids);
-      if (requestId) emitToParent(createResponse(requestId));
-      return;
-    }
-
-    case 'SHOW_ALL': {
-      state.showAllInAllModels();
-      if (requestId) emitToParent(createResponse(requestId));
-      return;
-    }
-
-    case 'SET_COLORS': {
-      const payload = data as InboundPayloads['SET_COLORS'];
-      const updates = new Map<number, [number, number, number, number]>();
-      for (const [key, color] of Object.entries(payload.colorMap)) {
-        updates.set(Number(key), color);
-      }
-      state.updateMeshColors(updates);
-      if (requestId) emitToParent(createResponse(requestId));
-      return;
-    }
-
-    case 'RESET_COLORS': {
-      state.clearPendingColorUpdates();
-      if (requestId) emitToParent(createResponse(requestId));
-      return;
-    }
-
-    case 'FIT_TO_VIEW': {
-      const payload = data as InboundPayloads['FIT_TO_VIEW'];
-      if (payload?.ids && payload.ids.length > 0) {
-        state.setSelectedEntityIds(payload.ids);
-        state.cameraCallbacks.frameSelection?.();
-      } else {
-        state.cameraCallbacks.fitAll?.();
-      }
-      if (requestId) emitToParent(createResponse(requestId));
-      return;
-    }
-
-    case 'SET_CAMERA': {
-      const payload = data as InboundPayloads['SET_CAMERA'];
-      state.setCameraRotation({ azimuth: payload.azimuth, elevation: payload.elevation });
-      if (requestId) emitToParent(createResponse(requestId));
-      return;
-    }
-
-    case 'SET_VIEW': {
-      const payload = data as InboundPayloads['SET_VIEW'];
-      state.cameraCallbacks.setPresetView?.(payload.preset as ViewPreset);
-      if (requestId) emitToParent(createResponse(requestId));
-      return;
-    }
-
-    case 'SET_SECTION': {
-      const payload = data as InboundPayloads['SET_SECTION'];
-      if (payload.axis !== undefined) state.setSectionPlaneAxis(payload.axis as SectionAxis);
-      if (payload.position !== undefined) state.setSectionPlanePosition(payload.position);
-      if (payload.enabled !== undefined) {
-        const current = state.sectionPlane.enabled;
-        if (current !== payload.enabled) state.toggleSectionPlane();
-      }
-      if (payload.flipped !== undefined) {
-        const current = state.sectionPlane.flipped;
-        if (current !== payload.flipped) state.flipSectionPlane();
-      }
-      if (requestId) emitToParent(createResponse(requestId));
-      return;
-    }
-
-    case 'SET_THEME': {
-      const payload = data as InboundPayloads['SET_THEME'];
-      state.setTheme(payload.theme);
-      if (requestId) emitToParent(createResponse(requestId));
-      return;
-    }
-
-    case 'SET_TYPE_VISIBILITY': {
-      const payload = data as InboundPayloads['SET_TYPE_VISIBILITY'];
-      const tv = state.typeVisibility;
-      if (payload.spaces !== undefined && tv.spaces !== payload.spaces) state.toggleTypeVisibility('spaces');
-      if (payload.openings !== undefined && tv.openings !== payload.openings) state.toggleTypeVisibility('openings');
-      if (payload.site !== undefined && tv.site !== payload.site) state.toggleTypeVisibility('site');
-      if (requestId) emitToParent(createResponse(requestId));
-      return;
-    }
-
-    case 'GET_PROPERTIES': {
-      const payload = data as InboundPayloads['GET_PROPERTIES'];
-      // Find entity across all models
-      const lookup = state.resolveGlobalIdFromModels(payload.id);
-      if (!lookup) {
-        if (requestId) emitToParent(createResponse(requestId, undefined, { code: 'NOT_FOUND', message: `Entity ${payload.id} not found` }));
-        return;
-      }
-      const model = state.models.get(lookup.modelId);
-      const ds = model?.ifcDataStore;
-      const entities = ds?.entities;
-      if (requestId) {
-        emitToParent(createResponse(requestId, {
-          expressId: lookup.expressId,
-          ifcType: entities?.getTypeName(lookup.expressId),
-          name: entities?.getName(lookup.expressId),
-          globalId: entities?.getGlobalId(lookup.expressId),
-          attributes: {
-            GlobalId: entities?.getGlobalId(lookup.expressId) ?? '',
-            Name: entities?.getName(lookup.expressId) ?? '',
-            Description: entities?.getDescription(lookup.expressId) ?? '',
-            ObjectType: entities?.getObjectType(lookup.expressId) ?? '',
-            Type: entities?.getTypeName(lookup.expressId) ?? '',
-          },
-          propertySets: [],
-          quantitySets: [],
-        }));
-      }
-      return;
-    }
-
-    case 'GET_SCREENSHOT': {
-      // Screenshot requires canvas access - return placeholder for now
-      if (requestId) {
-        emitToParent(createResponse(requestId, undefined, {
-          code: 'NOT_IMPLEMENTED',
-          message: 'GET_SCREENSHOT not yet implemented',
-        }));
-      }
-      return;
-    }
-
-    case 'GET_MODEL_INFO': {
-      const models = Array.from(state.models.values());
-      const info: ModelInfo = {
-        models: models.map(m => ({
-          modelId: m.id,
-          name: m.name,
-          entityCount: m.ifcDataStore?.entities?.count ?? 0,
-          triangleCount: m.geometryResult?.totalTriangles ?? 0,
-          visible: m.visible,
-        })),
-        totalEntities: models.reduce((sum, m) => sum + (m.ifcDataStore?.entities?.count ?? 0), 0),
-        totalTriangles: models.reduce((sum, m) => sum + (m.geometryResult?.totalTriangles ?? 0), 0),
-      };
-      if (requestId) emitToParent(createResponse(requestId, info));
-      return;
-    }
-
-    default:
-      if (requestId) {
-        emitToParent(createResponse(requestId, undefined, {
-          code: 'UNKNOWN_COMMAND',
-          message: `Unknown command: ${type}`,
-        }));
-      }
-  }
 }

@@ -14,169 +14,29 @@
  * @see https://app.swaggerhub.com/apis/buildingSMART/Dictionaries/v1
  */
 
-// ============================================================================
-// Types
-// ============================================================================
+import {
+  BsddHttpError,
+  IFC_DICTIONARY_URI,
+  fetchJson,
+  getCached,
+  mapClassResponse,
+  mapProperty,
+  mapSearchResult,
+  setCache,
+  type BsddCacheEntry,
+  type BsddClassInfo,
+  type BsddClassProperty,
+  type BsddOptions,
+  type BsddSearchResult,
+} from './bsdd-client.js';
 
-/** A property definition from the bSDD for a given IFC class */
-export interface BsddClassProperty {
-  /** Property name, e.g. "IsExternal" */
-  name: string;
-  /** URI of the property definition */
-  uri: string;
-  /** Human-readable description */
-  description: string | null;
-  /** bSDD data type, e.g. "Boolean", "Real", "String" */
-  dataType: string | null;
-  /** Name of the property set this property belongs to (null = entity attribute) */
-  propertySet: string | null;
-  /** Allowed values (enum constraints) */
-  allowedValues: Array<{ uri?: string; value: string; description?: string }> | null;
-  /** Units (e.g. ["m"], ["m²"]) */
-  units: string[] | null;
-  /** Whether this property is from the IFC standard dictionary */
-  isIfcStandard: boolean;
-}
-
-/** Full class information from the bSDD */
-export interface BsddClassInfo {
-  /** Class URI */
-  uri: string;
-  /** IFC entity code, e.g. "IfcWall" */
-  code: string;
-  /** Human-readable name */
-  name: string;
-  /** Class description / definition */
-  definition: string | null;
-  /** Parent class URI */
-  parentClassUri: string | null;
-  /** Properties defined for this class */
-  classProperties: BsddClassProperty[];
-  /** Related IFC entity names */
-  relatedIfcEntityNames: string[] | null;
-}
-
-/** Lightweight search result from bSDD */
-export interface BsddSearchResult {
-  uri: string;
-  code: string;
-  name: string;
-  definition: string | null;
-  dictionaryUri: string;
-}
-
-export interface BsddOptions {
-  /**
-   * Base URL for the bSDD API.
-   * Default: 'https://api.bsdd.buildingsmart.org'
-   *
-   * Override this if you use a proxy (e.g. '/api/bsdd' for same-origin proxy).
-   */
-  apiBase?: string;
-  /** Cache TTL in milliseconds. Default: 600000 (10 minutes) */
-  cacheTtlMs?: number;
-}
-
-// ============================================================================
-// Internal cache & helpers
-// ============================================================================
-
-const IFC_DICTIONARY_URI =
-  'https://identifier.buildingsmart.org/uri/buildingsmart/ifc/4.3';
-
-// Cache helpers — operate on instance-scoped cache passed as argument
-
-function getCached(cache: Map<string, { data: BsddClassInfo; ts: number }>, key: string, ttl: number): BsddClassInfo | null {
-  const entry = cache.get(key);
-  if (entry && Date.now() - entry.ts < ttl) return entry.data;
-  if (entry) cache.delete(key);
-  return null;
-}
-
-function setCache(cache: Map<string, { data: BsddClassInfo; ts: number }>, key: string, data: BsddClassInfo): void {
-  cache.set(key, { data, ts: Date.now() });
-}
-
-/**
- * HTTP error thrown by the bSDD client. Carries the status code so callers
- * can distinguish "missing class" (404) from "rate-limited" (429) from
- * unexpected upstream failures.
- */
-export class BsddHttpError extends Error {
-  readonly status: number;
-  readonly statusText: string;
-  readonly url: string;
-  readonly retryAfterSeconds?: number;
-  constructor(status: number, statusText: string, url: string, retryAfterSeconds?: number) {
-    super(`bSDD API ${status}: ${statusText}`);
-    this.name = 'BsddHttpError';
-    this.status = status;
-    this.statusText = statusText;
-    this.url = url;
-    this.retryAfterSeconds = retryAfterSeconds;
-  }
-}
-
-function parseRetryAfter(headerValue: string | null): number | undefined {
-  if (!headerValue) return undefined;
-  const seconds = Number(headerValue);
-  // Clamp to a non-negative whole-second value. Malformed headers can
-  // serve fractional or negative numbers; passing those upstream poisons
-  // any retry-scheduling logic that expects a sane delay.
-  if (Number.isFinite(seconds)) return Math.max(0, Math.ceil(seconds));
-  const dateMs = Date.parse(headerValue);
-  if (Number.isFinite(dateMs)) return Math.max(0, Math.round((dateMs - Date.now()) / 1000));
-  return undefined;
-}
-
-async function fetchJson<T>(url: string): Promise<T> {
-  const res = await fetch(url, {
-    headers: { Accept: 'application/json' },
-  });
-  if (!res.ok) {
-    throw new BsddHttpError(
-      res.status,
-      res.statusText,
-      url,
-      parseRetryAfter(res.headers.get('retry-after')),
-    );
-  }
-  return res.json() as Promise<T>;
-}
-
-function mapProperty(p: Record<string, unknown>, isIfcStandard: boolean): BsddClassProperty {
-  return {
-    name: String(p.name ?? p.propertyCode ?? ''),
-    uri: String(p.propertyUri ?? p.uri ?? ''),
-    description: p.description ? String(p.description) : null,
-    dataType: p.dataType ? String(p.dataType) : null,
-    propertySet: p.propertySet ? String(p.propertySet) : null,
-    allowedValues: Array.isArray(p.allowedValues)
-      ? p.allowedValues.map((v: Record<string, unknown>) => ({
-          uri: v.uri ? String(v.uri) : undefined,
-          value: String(v.value ?? ''),
-          description: v.description ? String(v.description) : undefined,
-        }))
-      : null,
-    units: Array.isArray(p.units) ? (p.units as string[]) : null,
-    isIfcStandard,
-  };
-}
-
-function mapClassResponse(raw: Record<string, unknown>, isIfcStandard: boolean): BsddClassInfo {
-  const props = raw.classProperties as Array<Record<string, unknown>> | undefined;
-  return {
-    uri: String(raw.uri ?? ''),
-    code: String(raw.code ?? raw.name ?? ''),
-    name: String(raw.name ?? ''),
-    definition: raw.definition ? String(raw.definition) : null,
-    parentClassUri: raw.parentClassReference
-      ? String((raw.parentClassReference as Record<string, unknown>).uri ?? '')
-      : null,
-    relatedIfcEntityNames: raw.relatedIfcEntityNames as string[] | null,
-    classProperties: (props ?? []).map((p) => mapProperty(p, isIfcStandard)),
-  };
-}
+export { BsddHttpError };
+export type {
+  BsddClassProperty,
+  BsddClassInfo,
+  BsddSearchResult,
+  BsddOptions,
+};
 
 // ============================================================================
 // BsddNamespace
@@ -197,12 +57,17 @@ function mapClassResponse(raw: Record<string, unknown>, isIfcStandard: boolean):
  */
 export class BsddNamespace {
   private apiBase: string;
-  private cache = new Map<string, { data: BsddClassInfo; ts: number }>();
+  private cache = new Map<string, BsddCacheEntry>();
   private cacheTtl: number;
+  private maxCacheEntries: number;
 
   constructor(options?: BsddOptions) {
     this.apiBase = options?.apiBase ?? 'https://api.bsdd.buildingsmart.org';
     this.cacheTtl = options?.cacheTtlMs ?? 10 * 60 * 1000;
+    // Clamp to a positive integer: 0/negative/NaN would break the bounded
+    // eviction loop in setCache (and silently disable the LRU cap).
+    const rawMax = options?.maxCacheEntries ?? 500;
+    this.maxCacheEntries = Number.isFinite(rawMax) ? Math.max(1, Math.floor(rawMax)) : 500;
   }
 
   // --------------------------------------------------------------------------
@@ -234,7 +99,9 @@ export class BsddNamespace {
    */
   async fetchClassInfo(ifcType: string): Promise<BsddClassInfo | null> {
     const uri = this.ifcClassUri(ifcType);
-    const cached = getCached(this.cache, uri, this.cacheTtl);
+    // Namespaced: shares `this.cache` with fetchClassByUri, which marks classes non-standard.
+    const cacheKey = `std:${uri}`;
+    const cached = getCached(this.cache, cacheKey, this.cacheTtl);
     if (cached) return cached;
 
     let raw: Record<string, unknown>;
@@ -249,8 +116,7 @@ export class BsddNamespace {
 
     let info = mapClassResponse(raw, true);
 
-    // Fallback: if inline classProperties came back empty, try paginated endpoint.
-    // Network failures on the fallback are non-fatal — keep the partial result.
+    // Fallback: empty inline classProperties tries the paginated endpoint (non-fatal on failure).
     if (info.classProperties.length === 0) {
       try {
         const propsRaw = await fetchJson<Record<string, unknown>>(
@@ -260,12 +126,14 @@ export class BsddNamespace {
         if (propsList && propsList.length > 0) {
           info = { ...info, classProperties: propsList.map((p) => mapProperty(p, true)) };
         }
-      } catch {
-        // ignore — primary call already succeeded
+      } catch (err) {
+        // Non-fatal — the primary call already succeeded. Logged because the
+        // partial (no classProperties) result gets cached until the entry expires.
+        console.warn(`[bsdd] classProperties fallback failed for ${uri}; caching partial result:`, err);
       }
     }
 
-    setCache(this.cache, uri, info);
+    setCache(this.cache, cacheKey, info, this.maxCacheEntries);
     return info;
   }
 
@@ -274,7 +142,8 @@ export class BsddNamespace {
    * Useful for non-IFC dictionaries (Uniclass, OmniClass, etc.).
    */
   async fetchClassByUri(classUri: string): Promise<BsddClassInfo | null> {
-    const cached = getCached(this.cache, classUri, this.cacheTtl);
+    const cacheKey = `any:${classUri}`; // see fetchClassInfo's cache-key note
+    const cached = getCached(this.cache, cacheKey, this.cacheTtl);
     if (cached) return cached;
 
     try {
@@ -282,7 +151,7 @@ export class BsddNamespace {
         `${this.apiBase}/api/Class/v1?Uri=${encodeURIComponent(classUri)}&IncludeClassProperties=true`,
       );
       const info = mapClassResponse(raw, false);
-      setCache(this.cache, classUri, info);
+      setCache(this.cache, cacheKey, info, this.maxCacheEntries);
       return info;
     } catch (err) {
       if (err instanceof BsddHttpError && err.status === 404) return null;
@@ -305,13 +174,7 @@ export class BsddNamespace {
       const raw = await fetchJson<{ classes?: Array<Record<string, unknown>> }>(
         `${this.apiBase}/api/Class/Search/v1?SearchText=${encodeURIComponent(ifcType)}&RelatedIfcEntities=${encodeURIComponent(ifcType)}`,
       );
-      return (raw.classes ?? []).map((c) => ({
-        uri: String(c.uri ?? ''),
-        code: String(c.code ?? c.name ?? ''),
-        name: String(c.name ?? ''),
-        definition: c.definition ? String(c.definition) : null,
-        dictionaryUri: String(c.dictionaryUri ?? ''),
-      }));
+      return (raw.classes ?? []).map(mapSearchResult);
     } catch (err) {
       if (err instanceof BsddHttpError && err.status === 404) return [];
       throw err;
@@ -326,13 +189,7 @@ export class BsddNamespace {
       const raw = await fetchJson<{ classes?: Array<Record<string, unknown>> }>(
         `${this.apiBase}/api/Class/Search/v1?SearchText=${encodeURIComponent(query)}`,
       );
-      return (raw.classes ?? []).map((c) => ({
-        uri: String(c.uri ?? ''),
-        code: String(c.code ?? c.name ?? ''),
-        name: String(c.name ?? ''),
-        definition: c.definition ? String(c.definition) : null,
-        dictionaryUri: String(c.dictionaryUri ?? ''),
-      }));
+      return (raw.classes ?? []).map(mapSearchResult);
     } catch (err) {
       if (err instanceof BsddHttpError && err.status === 404) return [];
       throw err;

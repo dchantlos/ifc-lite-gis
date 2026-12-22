@@ -6,6 +6,8 @@
  * French translations for IDS validation
  */
 
+import { auditFr } from './audit-fr.js';
+
 export const fr = {
   // ============================================================================
   // Status
@@ -38,11 +40,15 @@ export const fr = {
   // ============================================================================
   relations: {
     IfcRelAggregates: 'agrégé dans',
+    IfcRelAssignsToGroup: 'groupé dans',
     IfcRelContainedInSpatialStructure: 'contenu dans',
     IfcRelNests: 'imbriqué dans',
     IfcRelVoidsElement: 'perçant',
     IfcRelFillsElement: 'remplissant',
+    'IfcRelVoidsElement IfcRelFillsElement': 'relié via une ouverture à',
   },
+  /** A partOf without a relation: any partOf relation, followed recursively (#7401). */
+  anyRelation: 'rattaché à',
 
   // ============================================================================
   // Constraint Descriptions
@@ -50,6 +56,7 @@ export const fr = {
   constraints: {
     simpleValue: '"{value}"',
     pattern: 'correspondant au motif "{pattern}"',
+    conjunction: '{first} et {second}',
     enumeration: {
       single: '"{value}"',
       multiple: "l'un de [{values}]",
@@ -60,6 +67,17 @@ export const fr = {
       atMost: 'au plus {max}',
       greaterThan: 'supérieur à {min}',
       lessThan: 'inférieur à {max}',
+      length: "d'une longueur de {count} caractères exactement",
+      minLength: "d'une longueur d'au moins {count} caractères",
+      maxLength: "d'une longueur d'au plus {count} caractères",
+      totalDigits: "d'au plus {count} chiffres",
+      fractionDigits: "d'au plus {count} décimales",
+      lengthOne: "d'une longueur de {count} caractère exactement",
+      minLengthOne: "d'une longueur d'au moins {count} caractère",
+      maxLengthOne: "d'une longueur d'au plus {count} caractère",
+      totalDigitsOne: "d'au plus {count} chiffre",
+      fractionDigitsOne: "d'au plus {count} décimale",
+      unreadable: 'dans une restriction illisible ({facets})',
     },
   },
 
@@ -171,6 +189,7 @@ export const fr = {
     propertyValueMismatch: 'La propriété "{pset}.{property}" est "{actual}", attendu {expected}',
     propertyPatternMismatch: 'La valeur de la propriété "{pset}.{property}" "{actual}" ne correspond pas à {expected}',
     propertyDatatypeMismatch: 'Le type de données de la propriété "{pset}.{property}" est "{actual}", attendu {expected}',
+    propertyDatatypeUnknown: 'La propriété "{pset}.{property}" n\'a pas de type de données connu et ne peut donc pas être vérifiée par rapport à {expected}',
     propertyOutOfBounds: 'La valeur de la propriété "{pset}.{property}" {actual} est hors de la plage {expected}',
     propertyProhibited: 'La propriété interdite "{pset}.{property}" existe avec la valeur "{actual}"',
 
@@ -181,9 +200,12 @@ export const fr = {
     classificationValueMismatch: 'Le code de classification "{actual}" ne correspond pas à {expected} attendu',
     classificationValueMissingAvailable: 'Le code de classification {expected} n\'a pas été trouvé. Disponibles : {available}',
     classificationProhibited: 'La classification interdite "{actual}" existe dans le système "{system}"',
+    classificationUnresolved: 'L\'entité est classifiée, mais les détails de la classification ne peuvent pas être lus depuis cette source de données',
+    classificationPresenceUnresolved: 'Impossible de déterminer si cette entité est classifiée à partir de cette source de données',
 
     // Material failures
     materialMissing: 'Aucun matériau attribué',
+    materialUnresolved: 'L\'entité a un matériau, mais ses détails ne peuvent pas être lus depuis cette source de données',
     materialValueMismatch: 'Le matériau "{actual}" ne correspond pas à {expected} attendu',
     materialValueMissingAvailable: 'Le matériau {expected} n\'a pas été trouvé. Disponibles : {available}',
     materialProhibited: 'Le matériau interdit "{actual}" est attribué',
@@ -239,4 +261,9 @@ export const fr = {
     runValidation: 'Lancer la validation',
     clearResults: 'Effacer les résultats',
   },
+
+  // ============================================================================
+  // IDS Document Audit
+  // ============================================================================
+  audit: auditFr,
 };

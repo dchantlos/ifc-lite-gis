@@ -8,25 +8,22 @@
  */
 
 import type { StateCreator } from 'zustand';
-import type { ChatMessage, ChatRepairRequest, ChatStatus, CodeExecResult, FileAttachment } from '../../lib/llm/types.js';
+import type { ChatMessage, ChatRepairRequest, ChatStatus, CodeExecResult, FileAttachment, PersistedA2ui } from '../../lib/llm/types.js';
+import { getMessagesStorageKey, loadStoredMessages, persistMessages, trimChatMessages } from './chatPersistence.js';
+export { __resetChatPersistWarningForTests } from './chatPersistence.js';
 import { coerceModelForEntitlement, DEFAULT_FREE_MODEL } from '../../lib/llm/models.js';
 import { extractCodeBlocks } from '../../lib/llm/code-extractor.js';
+import { safeStorageRemove, safeStorageSet } from '../../utils/safeStorage.js';
 import type { ScriptDiagnostic } from '../../lib/llm/script-diagnostics.js';
 import { formatDiagnosticsForPrompt, getPrimaryRootCause, groupDiagnosticsByRootCause } from '../../lib/llm/script-diagnostics.js';
 import { hasAnyApiKey as hasAnyApiKeyAtInit } from '../../services/api-keys.js';
 
 const MODEL_STORAGE_KEY = 'ifc-lite-chat-model';
-const MESSAGES_STORAGE_KEY = 'ifc-lite-chat-messages';
 const AUTO_EXEC_STORAGE_KEY = 'ifc-lite-chat-auto-execute';
 const PANEL_VISIBLE_STORAGE_KEY = 'ifc-lite-chat-panel-visible';
-const MAX_MESSAGES = 200;
 
 function getModelStorageKey(userId: string | null): string {
   return userId ? `${MODEL_STORAGE_KEY}:${userId}` : MODEL_STORAGE_KEY;
-}
-
-function getMessagesStorageKey(userId: string | null): string {
-  return userId ? `${MESSAGES_STORAGE_KEY}:${userId}` : `${MESSAGES_STORAGE_KEY}:anonymous`;
 }
 
 export interface ChatSlice {
@@ -65,6 +62,7 @@ export interface ChatSlice {
   setChatError: (error: string | null) => void;
   setChatAbortController: (controller: AbortController | null) => void;
   setCodeExecResult: (messageId: string, blockIndex: number, result: CodeExecResult) => void;
+  setChatMessageA2ui: (messageId: string, a2ui: PersistedA2ui) => void;
   addChatAttachment: (attachment: FileAttachment) => void;
   removeChatAttachment: (attachmentId: string) => void;
   clearChatAttachments: () => void;
@@ -189,81 +187,6 @@ function loadStoredPanelVisible(): boolean {
   }
 }
 
-/** Load persisted messages from localStorage. */
-function loadStoredMessages(userId: string | null): ChatMessage[] {
-  try {
-    const raw = localStorage.getItem(getMessagesStorageKey(userId));
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as Array<Record<string, unknown>>;
-    return trimChatMessages(parsed.flatMap(deserializeStoredMessage));
-  } catch {
-    return [];
-  }
-}
-
-/** Persist messages to localStorage. */
-function persistMessages(messages: ChatMessage[], userId: string | null) {
-  try {
-    // Only keep last 50 messages in storage to avoid quota issues
-    const toStore = trimChatMessages(messages).slice(-50).map((m) => ({
-      id: m.id,
-      role: m.role,
-      content: m.content,
-      createdAt: m.createdAt,
-      codeBlocks: m.codeBlocks,
-      attachments: m.attachments,
-      // Serialize Map as array of entries
-      execResults: m.execResults ? Array.from(m.execResults.entries()) : undefined,
-    }));
-    localStorage.setItem(getMessagesStorageKey(userId), JSON.stringify(toStore));
-  } catch { /* quota exceeded — ignore */ }
-}
-
-function trimChatMessages(messages: ChatMessage[]): ChatMessage[] {
-  if (messages.length <= MAX_MESSAGES) return messages;
-  return messages.slice(-MAX_MESSAGES);
-}
-
-function deserializeStoredMessage(value: Record<string, unknown>): ChatMessage[] {
-  const id = typeof value.id === 'string' ? value.id : null;
-  const role = value.role;
-  const content = typeof value.content === 'string' ? value.content : null;
-  const createdAt = typeof value.createdAt === 'number' ? value.createdAt : null;
-  if (!id || content === null || createdAt === null || !isValidRole(role)) {
-    return [];
-  }
-  const attachments = Array.isArray(value.attachments)
-    ? value.attachments.filter(isValidAttachment)
-    : undefined;
-  const execResults = Array.isArray(value.execResults)
-    ? new Map((value.execResults as Array<[number, CodeExecResult]>).filter(
-      (entry): entry is [number, CodeExecResult] => Array.isArray(entry) && typeof entry[0] === 'number',
-    ))
-    : undefined;
-  return [{
-    id,
-    role,
-    content,
-    createdAt,
-    codeBlocks: value.codeBlocks as ChatMessage['codeBlocks'],
-    attachments: attachments && attachments.length > 0 ? attachments : undefined,
-    execResults,
-  }];
-}
-
-function isValidRole(value: unknown): value is ChatMessage['role'] {
-  return value === 'user' || value === 'assistant' || value === 'system';
-}
-
-function isValidAttachment(value: unknown): value is FileAttachment {
-  if (!value || typeof value !== 'object') return false;
-  const attachment = value as Record<string, unknown>;
-  return typeof attachment.id === 'string'
-    && typeof attachment.name === 'string'
-    && typeof attachment.type === 'string'
-    && typeof attachment.size === 'number';
-}
-
 export const createChatSlice: StateCreator<ChatSlice, [], [], ChatSlice> = (set, get) => ({
   // Initial state
   chatPanelVisible: loadStoredPanelVisible(),
@@ -284,13 +207,13 @@ export const createChatSlice: StateCreator<ChatSlice, [], [], ChatSlice> = (set,
 
   // Actions
   setChatPanelVisible: (chatPanelVisible) => {
-    try { localStorage.setItem(PANEL_VISIBLE_STORAGE_KEY, String(chatPanelVisible)); } catch { /* ignore */ }
+    safeStorageSet(PANEL_VISIBLE_STORAGE_KEY, String(chatPanelVisible));
     set({ chatPanelVisible });
   },
 
   toggleChatPanel: () => {
     const next = !get().chatPanelVisible;
-    try { localStorage.setItem(PANEL_VISIBLE_STORAGE_KEY, String(next)); } catch { /* ignore */ }
+    safeStorageSet(PANEL_VISIBLE_STORAGE_KEY, String(next));
     set({ chatPanelVisible: next });
   },
 
@@ -334,15 +257,12 @@ export const createChatSlice: StateCreator<ChatSlice, [], [], ChatSlice> = (set,
     // prompt if the selected BYOK model doesn't have a key yet, and guards
     // the send path. Coercion only happens on init and when keys are removed
     // (via setChatHasByokKey).
-    try {
-      const key = getModelStorageKey(get().chatStorageUserId);
-      localStorage.setItem(key, chatActiveModel);
-    } catch { /* ignore */ }
+    safeStorageSet(getModelStorageKey(get().chatStorageUserId), chatActiveModel);
     set({ chatActiveModel });
   },
 
   setChatAutoExecute: (chatAutoExecute) => {
-    try { localStorage.setItem(AUTO_EXEC_STORAGE_KEY, String(chatAutoExecute)); } catch { /* ignore */ }
+    safeStorageSet(AUTO_EXEC_STORAGE_KEY, String(chatAutoExecute));
     set({ chatAutoExecute });
   },
 
@@ -357,6 +277,12 @@ export const createChatSlice: StateCreator<ChatSlice, [], [], ChatSlice> = (set,
       execResults.set(blockIndex, result);
       return { ...msg, execResults };
     });
+    set({ chatMessages: messages });
+    persistMessages(messages, get().chatStorageUserId);
+  },
+
+  setChatMessageA2ui: (messageId, a2ui) => {
+    const messages = get().chatMessages.map((msg) => (msg.id === messageId ? { ...msg, a2ui } : msg));
     set({ chatMessages: messages });
     persistMessages(messages, get().chatStorageUserId);
   },
@@ -384,7 +310,7 @@ export const createChatSlice: StateCreator<ChatSlice, [], [], ChatSlice> = (set,
       chatPendingRepairRequest: null,
       chatViewportScreenshot: null,
     });
-    try { localStorage.removeItem(getMessagesStorageKey(get().chatStorageUserId)); } catch { /* ignore */ }
+    safeStorageRemove(getMessagesStorageKey(get().chatStorageUserId));
   },
 
   queueChatPrompt: (chatPendingPrompt) => set({ chatPendingPrompt }),
@@ -399,10 +325,7 @@ export const createChatSlice: StateCreator<ChatSlice, [], [], ChatSlice> = (set,
 
   setChatHasByokKey: (chatHasByokKey) => {
     const nextModel = coerceModelForEntitlement(get().chatActiveModel, chatHasByokKey);
-    try {
-      const key = getModelStorageKey(get().chatStorageUserId);
-      localStorage.setItem(key, nextModel);
-    } catch { /* ignore */ }
+    safeStorageSet(getModelStorageKey(get().chatStorageUserId), nextModel);
     set({ chatHasByokKey, chatActiveModel: nextModel });
   },
 

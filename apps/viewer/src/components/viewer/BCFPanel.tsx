@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 /**
- * BCFPanel - BIM Collaboration Format issue management panel
+ * BCFPanel - BIM Collaboration Format topic management panel
  *
  * Provides:
  * - Topic list with filtering
@@ -13,279 +13,104 @@
  * - Import/export BCF files
  */
 
-import React, { useCallback, useEffect, useState, useMemo, useRef } from 'react';
+import { useCallback, useState } from 'react';
 import {
-  X,
+  Download,
   MessageSquare,
   Upload,
-  Download,
   User,
   MapPin,
+  FolderX,
 } from 'lucide-react';
-import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import { tourAnchor, TOUR_ANCHORS } from '@/lib/tours/anchors';
 import { Badge } from '@/components/ui/badge';
+import { HiddenFileInput } from '@/components/ui/hidden-file-input';
 import { useViewerStore } from '@/store';
-import type { BCFTopic, BCFViewpoint } from '@ifc-lite/bcf';
-import {
-  readBCF,
-  writeBCF,
-  createBCFProject,
-  createBCFTopic,
-  createBCFComment,
-} from '@ifc-lite/bcf';
+import { useTranslation } from '@/i18n';
 import { useBCF } from '@/hooks/useBCF';
+import { useSectionViewpointCapture } from '@/hooks/bcf/useSectionViewpointCapture';
+import { BCFAuthorDialog } from './bcf/BCFAuthorDialog';
+import { BcfAutosaveNotice } from './bcf/BcfAutosaveNotice';
 import { BCFTopicList } from './bcf/BCFTopicList';
 import { BCFTopicDetail } from './bcf/BCFTopicDetail';
 import { BCFCreateTopicForm } from './bcf/BCFCreateTopicForm';
-import { openGenericFileDialog } from '@/services/file-dialog';
-import { claimNextDesktopPanelAction, subscribeDesktopPanelActions } from '@/services/desktop-panel-actions';
-
-// ============================================================================
-// Main BCF Panel Component
-// ============================================================================
+import { useBcfServerActions } from './bcf/BCFServerControl';
+import { AnalysisPanel } from './analysis/AnalysisPanel';
+import { useBcfArchiveActions } from './bcf/useBcfArchiveActions';
+import { useTopicViewpointCapture } from './bcf/useTopicViewpointCapture';
+import { countSelectedEntities, useBcfTopicLifecycle } from './bcf/useBcfTopicLifecycle';
 
 interface BCFPanelProps {
   onClose: () => void;
 }
 
 export function BCFPanel({ onClose }: BCFPanelProps) {
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
-  // Store state
-  const bcfProject = useViewerStore((s) => s.bcfProject);
-  const setBcfProject = useViewerStore((s) => s.setBcfProject);
-  const activeTopicId = useViewerStore((s) => s.activeTopicId);
-  const setActiveTopic = useViewerStore((s) => s.setActiveTopic);
-  const addTopic = useViewerStore((s) => s.addTopic);
-  const updateTopic = useViewerStore((s) => s.updateTopic);
-  const deleteTopic = useViewerStore((s) => s.deleteTopic);
-  const addComment = useViewerStore((s) => s.addComment);
-  const addViewpoint = useViewerStore((s) => s.addViewpoint);
-  const deleteViewpoint = useViewerStore((s) => s.deleteViewpoint);
-  const bcfAuthor = useViewerStore((s) => s.bcfAuthor);
-  const setBcfAuthor = useViewerStore((s) => s.setBcfAuthor);
-  const setBcfLoading = useViewerStore((s) => s.setBcfLoading);
+  const { t } = useTranslation();
   const bcfOverlayVisible = useViewerStore((s) => s.bcfOverlayVisible);
   const toggleBcfOverlay = useViewerStore((s) => s.toggleBcfOverlay);
+  const bcfServer = useBcfServerActions();
 
   // Viewer state for capture feedback
   const selectedEntityId = useViewerStore((s) => s.selectedEntityId);
   const selectedEntityIds = useViewerStore((s) => s.selectedEntityIds);
   const hiddenEntities = useViewerStore((s) => s.hiddenEntities);
   const isolatedEntities = useViewerStore((s) => s.isolatedEntities);
-
-  // Computed capture state info
-  const selectionCount = useMemo(() => {
-    let count = selectedEntityId !== null ? 1 : 0;
-    count += selectedEntityIds.size;
-    if (selectedEntityId !== null && selectedEntityIds.has(selectedEntityId)) {
-      count--; // Avoid double-counting
-    }
-    return count;
-  }, [selectedEntityId, selectedEntityIds]);
-  const hasIsolation = isolatedEntities !== null && isolatedEntities.size > 0;
-  const hasHiddenEntities = hiddenEntities.size > 0;
   const setBcfError = useViewerStore((s) => s.setBcfError);
-  const models = useViewerStore((s) => s.models);
+  const bcfError = useViewerStore((s) => s.bcfError);
 
-  // BCF hook for camera/snapshot integration
-  const { createViewpointFromState, applyViewpoint } = useBCF();
+  const selectionCount = countSelectedEntities(selectedEntityId, selectedEntityIds);
+  // `isolatedEntities` is meaningfully nullable (`Set<number> | null`):
+  // `null` means no isolation channel is active, while a non-null Set --
+  // EMPTY included -- means one is and currently matches nothing (#4509).
+  const hasIsolation = isolatedEntities !== null;
+  const hasHiddenEntities = hiddenEntities.size > 0;
 
-  // Local state
+  const { createViewpointFromState, headerFilesForViewpoints, applyViewpoint, zoomToTopic, canZoomToTopic } = useBCF({ restoreSectionOnUnmount: true });
+  const sectionCapture = useSectionViewpointCapture(createViewpointFromState);
+  const {
+    bcfProject,
+    activeTopicId,
+    setActiveTopic,
+    bcfAuthor,
+    setBcfAuthor,
+    bcfLoading,
+    topics,
+    activeTopic,
+    getDefaultProjectName,
+    showCreateForm,
+    setShowCreateForm,
+    showEditForm,
+    setShowEditForm,
+    createViewpoint,
+    captureCreateViewpoint,
+    canCaptureSnapshot,
+    capturingCreateSnapshot,
+    creatingTopic,
+    handleCreateTopic,
+    handleEditTopic,
+    handleAddComment,
+    handleActivateViewpoint,
+    handleZoomToTopic,
+    handleDeleteViewpoint,
+    handleUpdateStatus,
+    handleDeleteTopic,
+    closeProject,
+  } = useBcfTopicLifecycle({
+    createViewpointFromState,
+    headerFilesForViewpoints,
+    applyViewpoint,
+    zoomToTopic,
+  });
+
   const [statusFilter, setStatusFilter] = useState('all');
-  const [showCreateForm, setShowCreateForm] = useState(false);
   const [showAuthorDialog, setShowAuthorDialog] = useState(false);
   const [tempAuthor, setTempAuthor] = useState(bcfAuthor);
 
-  // Get topics list
-  const topics = useMemo(() => {
-    if (!bcfProject) return [];
-    return Array.from(bcfProject.topics.values());
-  }, [bcfProject]);
+  // Import / export the BCF archive (C-2: import latest-wins, export single-flight).
+  const { fileInputRef, handleImport, handleImportClick, handleExport, exporting } = useBcfArchiveActions(bcfProject, getDefaultProjectName);
+  // Add Viewpoint (3D) and Capture 2D append to the active topic, one capture at a time.
+  const topicCapture = useTopicViewpointCapture(activeTopicId, createViewpointFromState);
 
-  // Get active topic
-  const activeTopic = useMemo(() => {
-    if (!bcfProject || !activeTopicId) return null;
-    return bcfProject.topics.get(activeTopicId) || null;
-  }, [bcfProject, activeTopicId]);
-
-  // Get a default project name from loaded models
-  const getDefaultProjectName = useCallback(() => {
-    if (models.size === 0) {
-      // No models loaded, use date-based name
-      const date = new Date().toISOString().split('T')[0];
-      return `BCF_Issues_${date}`;
-    }
-    // Use first model's name (without extension) + "_Issues"
-    const firstModel = models.values().next().value;
-    if (firstModel?.name) {
-      const baseName = firstModel.name.replace(/\.(ifc|ifczip)$/i, '');
-      return `${baseName}_Issues`;
-    }
-    return `BCF_Issues_${new Date().toISOString().split('T')[0]}`;
-  }, [models]);
-
-  // Initialize project if needed
-  const ensureProject = useCallback(() => {
-    if (!bcfProject) {
-      setBcfProject(createBCFProject({ name: getDefaultProjectName() }));
-    }
-  }, [bcfProject, setBcfProject, getDefaultProjectName]);
-
-  // Import BCF file
-  const handleImportFile = useCallback(async (file: File | null | undefined) => {
-    if (!file) return;
-
-    try {
-      setBcfLoading(true);
-      setBcfError(null);
-      const project = await readBCF(file);
-      setBcfProject(project);
-    } catch (error) {
-      console.error('Failed to import BCF:', error);
-      setBcfError(error instanceof Error ? error.message : 'Failed to import BCF file');
-    } finally {
-      setBcfLoading(false);
-      if (fileInputRef.current) {
-        fileInputRef.current.value = '';
-      }
-    }
-  }, [setBcfProject, setBcfLoading, setBcfError]);
-
-  const handleImport = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
-    await handleImportFile(e.target.files?.[0]);
-  }, [handleImportFile]);
-
-  const importFromDialog = useCallback(async (): Promise<boolean> => {
-    const file = await openGenericFileDialog({
-      title: 'Import BCF File',
-      filters: [
-        { name: 'BCF Files', extensions: ['bcfzip', 'bcf'] },
-        { name: 'All Files', extensions: ['*'] },
-      ],
-    });
-    if (file) {
-      await handleImportFile(file);
-      return true;
-    }
-    return false;
-  }, [handleImportFile]);
-
-  const handleImportClick = useCallback(async () => {
-    const imported = await importFromDialog();
-    if (imported) {
-      return;
-    }
-    fileInputRef.current?.click();
-  }, [importFromDialog]);
-
-  // Export BCF file
-  const handleExport = useCallback(async () => {
-    if (!bcfProject) return;
-
-    try {
-      setBcfLoading(true);
-      const blob = await writeBCF(bcfProject);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      // Use project name, or generate from model name, or date-based fallback
-      const fileName = bcfProject.name || getDefaultProjectName();
-      a.download = `${fileName}.bcfzip`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    } catch (error) {
-      console.error('Failed to export BCF:', error);
-      setBcfError(error instanceof Error ? error.message : 'Failed to export BCF file');
-    } finally {
-      setBcfLoading(false);
-    }
-  }, [bcfProject, setBcfLoading, setBcfError, getDefaultProjectName]);
-
-  // Create new topic
-  const handleCreateTopic = useCallback(
-    (data: Partial<BCFTopic>) => {
-      ensureProject();
-      const topic = createBCFTopic({
-        title: data.title || 'Untitled',
-        description: data.description,
-        author: bcfAuthor,
-        topicType: data.topicType,
-        topicStatus: 'Open',
-        priority: data.priority,
-      });
-      addTopic(topic);
-      setShowCreateForm(false);
-    },
-    [ensureProject, bcfAuthor, addTopic]
-  );
-
-  // Add comment to topic (optionally associated with a viewpoint)
-  const handleAddComment = useCallback(
-    (text: string, viewpointGuid?: string) => {
-      if (!activeTopicId) return;
-      const comment = createBCFComment({
-        author: bcfAuthor,
-        comment: text,
-        viewpointGuid, // Associate with viewpoint if provided
-      });
-      addComment(activeTopicId, comment);
-    },
-    [activeTopicId, bcfAuthor, addComment]
-  );
-
-  // Capture viewpoint from current viewer state
-  const handleCaptureViewpoint = useCallback(async () => {
-    if (!activeTopicId) return;
-
-    // Create viewpoint from current camera, section plane, and selection state
-    const viewpoint = await createViewpointFromState({
-      includeSnapshot: true,
-      includeSelection: true,
-      includeHidden: true,
-    });
-
-    if (viewpoint) {
-      addViewpoint(activeTopicId, viewpoint);
-    } else {
-      console.warn('[BCFPanel] Failed to capture viewpoint - no camera available');
-    }
-  }, [activeTopicId, addViewpoint, createViewpointFromState]);
-
-  // Activate viewpoint - apply camera and state to viewer
-  const handleActivateViewpoint = useCallback((viewpoint: BCFViewpoint) => {
-    applyViewpoint(viewpoint, true); // Animate to viewpoint
-  }, [applyViewpoint]);
-
-  // Delete viewpoint
-  const handleDeleteViewpoint = useCallback(
-    (viewpointGuid: string) => {
-      if (!activeTopicId) return;
-      deleteViewpoint(activeTopicId, viewpointGuid);
-    },
-    [activeTopicId, deleteViewpoint]
-  );
-
-  // Update topic status
-  const handleUpdateStatus = useCallback(
-    (status: string) => {
-      if (!activeTopicId) return;
-      updateTopic(activeTopicId, { topicStatus: status, modifiedAuthor: bcfAuthor });
-    },
-    [activeTopicId, updateTopic, bcfAuthor]
-  );
-
-  // Delete topic
-  const handleDeleteTopic = useCallback(() => {
-    if (!activeTopicId) return;
-    deleteTopic(activeTopicId);
-    setActiveTopic(null);
-  }, [activeTopicId, deleteTopic, setActiveTopic]);
-
-  // Save author
   const handleSaveAuthor = useCallback(() => {
     if (tempAuthor.trim()) {
       setBcfAuthor(tempAuthor.trim());
@@ -293,104 +118,94 @@ export function BCFPanel({ onClose }: BCFPanelProps) {
     setShowAuthorDialog(false);
   }, [tempAuthor, setBcfAuthor]);
 
-  useEffect(() => {
-    const drainDesktopActions = () => {
-      if (claimNextDesktopPanelAction('bcf-import')) {
-        void importFromDialog();
-      }
-      if (claimNextDesktopPanelAction('bcf-export')) {
-        void handleExport();
-      }
-    };
-
-    drainDesktopActions();
-    return subscribeDesktopPanelActions(drainDesktopActions);
-  }, [handleExport, importFromDialog]);
-
   return (
-    <div className="flex flex-col h-full bg-background">
-      {/* Header */}
-      <div className="flex items-center justify-between px-3 py-2 border-b border-border">
-        <div className="flex items-center gap-2">
-          <MessageSquare className="h-4 w-4" />
-          <h2 className="font-medium text-sm">BCF Issues</h2>
-          {topics.length > 0 && (
-            <Badge variant="secondary" className="text-xs">
-              {topics.length}
-            </Badge>
-          )}
-        </div>
-        <div className="flex items-center gap-1">
-          <input
+    <AnalysisPanel
+      icon={<MessageSquare />}
+      title={t('bcf.panel.title')}
+      badge={topics.length > 0 && (
+        <Badge variant="secondary" className="text-xs">
+          {topics.length}
+        </Badge>
+      )}
+      onClose={onClose}
+      error={bcfError}
+      onDismissError={() => setBcfError(null)}
+      progress={bcfLoading ? { label: t('bcf.panel.busy') } : null}
+      actions={[
+        { id: 'bcf-import', label: t('bcf.panel.importTitle'), icon: <Upload className="h-4 w-4" />, onSelect: handleImportClick },
+        {
+          id: 'bcf-export', label: t('bcf.panel.exportTitle'), icon: <Download className="h-4 w-4" />,
+          disabled: !bcfProject || topics.length === 0 || exporting, onSelect: () => { void handleExport(); }, data: tourAnchor(TOUR_ANCHORS.bcfExport),
+        },
+        bcfProject && { id: 'bcf-close-project', label: t('bcf.autosave.close'), icon: <FolderX className="h-4 w-4" />,
+          disabled: bcfLoading, onSelect: () => void closeProject() },
+        bcfServer.server,
+        bcfServer.drafts,
+        {
+          // One constant name; `pressed` alone says whether markers are shown (#8802).
+          id: 'bcf-markers', label: t('bcf.panel.showMarkers'),
+          icon: <MapPin className="h-4 w-4" />, pressed: bcfOverlayVisible, onSelect: toggleBcfOverlay,
+        },
+        {
+          id: 'bcf-author', label: t('bcf.panel.setAuthorTitle'), icon: <User className="h-4 w-4" />,
+          onSelect: () => { setTempAuthor(bcfAuthor); setShowAuthorDialog(true); },
+        },
+      ]}
+      dialogs={(
+        <>
+          <HiddenFileInput
             ref={fileInputRef}
-            type="file"
             accept=".bcf,.bcfzip"
             onChange={handleImport}
-            className="hidden"
           />
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7"
-            onClick={() => { void handleImportClick(); }}
-            title="Import BCF"
-          >
-            <Upload className="h-4 w-4" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7"
-            onClick={handleExport}
-            disabled={!bcfProject || topics.length === 0}
-            title="Export BCF"
-          >
-            <Download className="h-4 w-4" />
-          </Button>
-          <Button
-            variant={bcfOverlayVisible ? 'secondary' : 'ghost'}
-            size="icon"
-            className="h-7 w-7"
-            onClick={toggleBcfOverlay}
-            title={bcfOverlayVisible ? 'Hide 3D markers' : 'Show 3D markers'}
-          >
-            <MapPin className="h-4 w-4" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7"
-            onClick={() => {
-              setTempAuthor(bcfAuthor);
-              setShowAuthorDialog(true);
-            }}
-            title="Set author"
-          >
-            <User className="h-4 w-4" />
-          </Button>
-          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={onClose}>
-            <X className="h-4 w-4" />
-          </Button>
-        </div>
-      </div>
-
-      {/* Content */}
+          {bcfServer.dialogs}
+        </>
+      )}
+    >
+      <BcfAutosaveNotice />
       <div className="flex-1 overflow-hidden relative">
         {showCreateForm ? (
-          <BCFCreateTopicForm
-            onSubmit={handleCreateTopic}
-            onCancel={() => setShowCreateForm(false)}
-            author={bcfAuthor}
-          />
+          // Scroll the form — the full field set + snapshot can exceed the panel.
+          <div className="h-full overflow-auto">
+            <BCFCreateTopicForm
+              onSubmit={handleCreateTopic}
+              onCancel={() => setShowCreateForm(false)}
+              author={bcfAuthor}
+              snapshot={createViewpoint?.snapshot ?? null}
+              onCaptureSnapshot={canCaptureSnapshot ? () => void captureCreateViewpoint() : undefined}
+              capturingSnapshot={capturingCreateSnapshot}
+              submitting={creatingTopic}
+            />
+          </div>
+        ) : showEditForm && activeTopic ? (
+          // Edit the active topic's fields in place. No snapshot capture here -
+          // viewpoints are managed from the detail view. (#1461)
+          <div className="h-full overflow-auto">
+            <BCFCreateTopicForm
+              key={activeTopic.guid}
+              onSubmit={handleEditTopic}
+              onCancel={() => setShowEditForm(false)}
+              author={bcfAuthor}
+              initialTopic={activeTopic}
+              heading={t('bcf.createForm.editTopicHeading')}
+              submitLabel={t('bcf.createForm.saveChangesSubmitLabel')}
+            />
+          </div>
         ) : activeTopic ? (
           <BCFTopicDetail
             topic={activeTopic}
             onBack={() => setActiveTopic(null)}
+            onEditTopic={() => setShowEditForm(true)}
             onAddComment={handleAddComment}
-            onAddViewpoint={handleCaptureViewpoint}
+            onAddViewpoint={topicCapture.addViewpoint}
+            onAddSectionViewpoint={() => topicCapture.addSectionViewpoint(sectionCapture.capture)}
+            capturingViewpoint={topicCapture.capturing}
+            sectionViewpointBlockReason={sectionCapture.disabledReason}
             onActivateViewpoint={handleActivateViewpoint}
             onDeleteViewpoint={handleDeleteViewpoint}
             onUpdateStatus={handleUpdateStatus}
+            onZoomToTopic={handleZoomToTopic}
+            canZoomToTopic={activeTopic ? canZoomToTopic(activeTopic) : false}
             onDeleteTopic={handleDeleteTopic}
             selectionCount={selectionCount}
             hasIsolation={hasIsolation}
@@ -398,6 +213,7 @@ export function BCFPanel({ onClose }: BCFPanelProps) {
           />
         ) : (
           <BCFTopicList
+            projectName={bcfProject?.name}
             topics={topics}
             onSelectTopic={setActiveTopic}
             onCreateTopic={() => setShowCreateForm(true)}
@@ -408,29 +224,9 @@ export function BCFPanel({ onClose }: BCFPanelProps) {
           />
         )}
 
-        {/* Author Dialog */}
-        {showAuthorDialog && (
-          <div className="absolute inset-0 bg-background/90 flex items-center justify-center p-4">
-            <div className="bg-card border rounded-lg p-4 w-full max-w-xs">
-              <h4 className="font-medium mb-3">Set Author Email</h4>
-              <Input
-                value={tempAuthor}
-                onChange={(e) => setTempAuthor(e.target.value)}
-                placeholder="your@email.com"
-                className="mb-4"
-              />
-              <div className="flex gap-2 justify-end">
-                <Button variant="outline" size="sm" onClick={() => setShowAuthorDialog(false)}>
-                  Cancel
-                </Button>
-                <Button size="sm" onClick={handleSaveAuthor}>
-                  Save
-                </Button>
-              </div>
-            </div>
-          </div>
-        )}
+        {showAuthorDialog && <BCFAuthorDialog value={tempAuthor} onChange={setTempAuthor}
+          onCancel={() => setShowAuthorDialog(false)} onSave={handleSaveAuthor} />}
       </div>
-    </div>
+    </AnalysisPanel>
   );
 }

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "totals": {
+    "arbitrary-value": 92,
+    "bw-class": 4,
+    "hex-literal": 48,
+    "native-control": 385,
+    "palette-class": 35
+  }
+}

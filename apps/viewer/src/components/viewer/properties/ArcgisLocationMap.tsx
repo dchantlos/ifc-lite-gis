@@ -2,448 +2,152 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-/**
- * ArcgisLocationMap — drop-in replacement for the MapLibre `LocationMap`.
- *
- * Renders a small ArcGIS SceneView (topographic-3d basemap) with the IFC
- * placed as a `mesh-3d` Graphic anchored at its georeferenced lat/lon.
- */
-
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ExternalLink, Loader2, MapPinOff } from 'lucide-react';
-import type { MapConversion, ProjectedCRS } from '@ifc-lite/parser';
-import type { CoordinateInfo, GeometryResult } from '@ifc-lite/geometry';
-
-import WebScene from '@arcgis/core/WebScene';
-import SceneView from '@arcgis/core/views/SceneView';
-import Graphic from '@arcgis/core/Graphic';
-import Point from '@arcgis/core/geometry/Point';
-import Mesh from '@arcgis/core/geometry/Mesh';
-import SpatialReference from '@arcgis/core/geometry/SpatialReference';
-import * as webMercatorUtils from '@arcgis/core/geometry/support/webMercatorUtils';
-import PortalItem from '@arcgis/core/portal/PortalItem';
-
+import { ExternalLink } from 'lucide-react';
+import type SceneView from '@arcgis/core/views/SceneView';
+import type { GeometryResult } from '@ifc-lite/geometry';
+import { Button } from '@/components/ui/button';
+import { useDialogs } from '@/components/ui/confirm-dialog';
+import { toast } from '@/components/ui/toast';
+import { useChanged } from '@/hooks/useChanged';
+import { useTranslation } from '@/i18n';
 import { buildMergedGLB } from '@/lib/geo/buildMergedGLB';
-import { reprojectToLatLon } from '@/lib/geo/reproject';
+import { resolveArcgisPlacement, type ArcgisPlacement } from '@/lib/geo/arcgis-placement';
+import { SCENE_VIEWER_PATH, viewerPath } from '@/route-path';
+import { withInstancedMeshes, withReleasedExportGeometry, type InstancedModelRange } from '@/utils/instancedExport';
+import { createArcgisView, SCENE_PAYLOAD, SCENE_READY, showLocationPin, showSceneMesh } from './arcgis-scene';
+import type { LocationMapProps } from './LocationMap';
+import { LocationMapWaiting } from './LocationMapWaiting';
 
-export interface PickedPosition {
-  easting: number;
-  northing: number;
-  terrainHeight: number | null;
+const PREVIEW_LIMIT = 5_000_000;
+const SCENE_LIMIT = 15_000_000;
+
+// Keep the large-model pin usable without allocating a second copy of the whole scene.
+async function sceneGlb(geometry: GeometryResult, range: InstancedModelRange | null, placement: ArcgisPlacement, limit: number) {
+  if (geometry.totalVertices > limit) return null;
+  return withReleasedExportGeometry(context => {
+    const { meshes } = withInstancedMeshes(geometry, range, context);
+    let vertices = 0;
+    for (const mesh of meshes) {
+      vertices += mesh.positions.length / 3;
+      if (vertices > limit) return null;
+    }
+    return buildMergedGLB(meshes, placement.pivot);
+  }, range?.modelId ? [range.modelId] : undefined, geometry);
 }
 
-export interface ArcgisLocationMapProps {
-  mapConversion?: MapConversion;
-  projectedCRS?: ProjectedCRS;
-  coordinateInfo?: CoordinateInfo;
-  geometryResult?: GeometryResult | null;
-  lengthUnitScale?: number;
-  editable?: boolean;
-  onApplyPosition?: (position: PickedPosition) => void;
-  /**
-   * Fallback anchor when no IfcMapConversion exists. Synthesised from
-   * `IfcSite.RefLatitude/RefLongitude/RefElevation`. The mesh origin is
-   * placed at this lat/lon with no rotation or scale.
-   */
-  siteAnchor?: { lat: number; lon: number; elevation: number };
-}
+export default function ArcgisLocationMap({
+  dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale,
+  geometryResult, instancedModelRange = null, siteLocation,
+}: LocationMapProps & { siteLocation?: boolean }) {
+  const { t } = useTranslation();
+  const { confirmDialog } = useDialogs();
+  const [placement, setPlacement] = useState<ArcgisPlacement | null>(null);
+  const [view, setView] = useState<SceneView | null>(null);
+  const [sceneError, setSceneError] = useState<string>();
+  const [error, setError] = useState<string>();
+  const popupRequest = useRef<AbortController | null>(null);
 
-type Status = 'idle' | 'loading' | 'ready' | 'error' | 'no-georef';
-
-export function ArcgisLocationMap({
-  mapConversion,
-  projectedCRS,
-  coordinateInfo,
-  geometryResult,
-  lengthUnitScale = 1,
-  editable: _editable,
-  onApplyPosition: _onApplyPosition,
-  siteAnchor,
-}: ArcgisLocationMapProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const viewRef = useRef<SceneView | null>(null);
-  const graphicRef = useRef<Graphic | null>(null);
-  const [status, setStatus] = useState<Status>('idle');
-  const [error, setError] = useState<string | null>(null);
-  // setReadyView is retained as a no-op placeholder so existing call sites
-  // (the SceneView 'when' callback) don't need restructuring. The minimap
-  // doesn't expose any view-dependent UI of its own.
-  const setReadyView = (_v: SceneView | null) => {};
-
-  const hasMapConversion = !!(mapConversion && projectedCRS?.name);
-  const hasGeoref = hasMapConversion || !!siteAnchor;
-
-  const [anchorLatLon, setAnchorLatLon] = useState<{ lat: number; lon: number } | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    if (hasMapConversion && mapConversion && projectedCRS) {
-      reprojectToLatLon(mapConversion, projectedCRS, coordinateInfo, lengthUnitScale)
-        .then((ll) => {
-          if (cancelled) return;
-          if (!ll) console.warn('[ArcgisLocationMap] reprojectToLatLon returned null', { projectedCRS });
-          setAnchorLatLon(ll);
-        })
-        .catch((err) => {
-          if (!cancelled) {
-            console.error('[ArcgisLocationMap] reprojectToLatLon failed', err);
-            setAnchorLatLon(null);
-          }
-        });
-      return () => { cancelled = true; };
-    }
-    if (siteAnchor) {
-      setAnchorLatLon({ lat: siteAnchor.lat, lon: siteAnchor.lon });
-      return () => { cancelled = true; };
-    }
-    setAnchorLatLon(null);
-    return () => { cancelled = true; };
-  }, [hasMapConversion, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, siteAnchor]);
-
-  const openInSceneViewer = useCallback((): boolean => {
-    const meshes = geometryResult?.meshes;
-    if (!meshes || meshes.length === 0) return false;
-    if (!anchorLatLon) return false;
-    let totalVerts = 0;
-    for (const m of meshes) totalVerts += (m.positions?.length ?? 0) / 3;
-    const HARD_LIMIT = 15_000_000;
-    if (totalVerts > HARD_LIMIT) {
-      alert(
-        `Model is too large to open in Scene Viewer (${(totalVerts / 1e6).toFixed(1)} M verts, limit ${(HARD_LIMIT / 1e6).toFixed(0)} M).\n\nThe browser cannot transfer a single GLB this large without crashing.`,
-      );
-      return false;
-    }
-    if (totalVerts > 5_000_000 && !confirm(
-      `This model has ${(totalVerts / 1e6).toFixed(1)} M vertices. Opening it in Scene Viewer may take a long time and use a lot of memory. Continue?`,
-    )) {
-      return false;
-    }
-
-    const glb = buildMergedGLB(meshes);
-    const buffer = (glb.byteOffset === 0 && glb.byteLength === glb.buffer.byteLength)
-      ? glb.buffer
-      : glb.slice().buffer;
-    let headingDeg = 0;
-    if (mapConversion) {
-      const theta = Math.atan2(
-        mapConversion.xAxisOrdinate ?? 0,
-        mapConversion.xAxisAbscissa ?? 1,
-      );
-      headingDeg = (theta * 180) / Math.PI;
-    }
-    const payload = {
-      glb: buffer,
-      lat: anchorLatLon.lat,
-      lon: anchorLatLon.lon,
-      orthogonalHeight: mapConversion?.orthogonalHeight ?? siteAnchor?.elevation ?? 0,
-      headingDeg,
-      scale: 1,
-      clampToGround: true,
+  // A model or origin change replaces graphics, not the WebScene and its in-flight tile requests.
+  const mountScene = useCallback((container: HTMLDivElement | null) => {
+    if (!container) return;
+    const scene = createArcgisView(container, true);
+    void scene.when().then(() => {
+      if (!scene.destroyed) setView(scene);
+    }).catch((reason: unknown) => {
+      if (scene.destroyed) return;
+      console.error('[ArcGIS] Could not load the WebScene', reason);
+      setSceneError(reason instanceof Error ? reason.message : String(reason));
+    });
+    return () => {
+      popupRequest.current?.abort();
+      scene.destroy();
     };
-    const sceneViewerUrl = `${import.meta.env.BASE_URL.replace(/\/$/, '')}/scene-viewer`;
-    // NOTE: do NOT pass 'noopener' (or any string containing it) here.
-    // window.open's 3rd arg is parsed for the keyword 'noopener'; if
-    // present, the browser strips window.opener in the new tab and
-    // the scene viewer can never receive the GLB via postMessage.
-    const win = window.open(sceneViewerUrl, '_blank');
-    if (!win) {
-      console.warn('[ArcgisLocationMap] popup blocked');
-      return false;
-    }
-    const onMessage = (ev: MessageEvent) => {
-      if (ev.source !== win) return;
-      if (ev.data?.type !== 'ifc-lite:scene-viewer-ready') return;
-      win.postMessage({ type: 'ifc-lite:scene-payload', payload }, '*', [payload.glb]);
-      window.removeEventListener('message', onMessage);
-    };
-    window.addEventListener('message', onMessage);
-    return true;
-  }, [geometryResult, anchorLatLon, mapConversion, siteAnchor]);
+  }, []);
 
-  // ─── Effect 1: build the SceneView once. ────────────────────────────────
+  if (useChanged([dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, siteLocation, geometryResult, instancedModelRange, t])) {
+    setPlacement(null);
+    setError(undefined);
+  }
+
   useEffect(() => {
-    if (!containerRef.current || !hasGeoref) {
-      setStatus(hasGeoref ? 'idle' : 'no-georef');
+    if (!view) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    view.graphics.removeAll();
+    async function load() {
+      const position = await resolveArcgisPlacement({ dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, siteLocation });
+      if (signal.aborted || !view) return;
+      if (!position) throw new Error(t('properties.locationMap.projectionUnresolved'));
+      setPlacement(position);
+      const pin = showLocationPin(view, position);
+      if (!geometryResult) return;
+      const glb = await sceneGlb(geometryResult, instancedModelRange, position, PREVIEW_LIMIT);
+      if (glb && !signal.aborted) await showSceneMesh(view, { placement: position, glb }, signal, pin);
+    }
+    void load().catch((reason: unknown) => {
+      if (signal.aborted) return;
+      console.error('[ArcGIS] Could not load the model preview', reason);
+      setError(reason instanceof Error ? reason.message : String(reason));
+    });
+    return () => controller.abort();
+  }, [view, dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, siteLocation, geometryResult, instancedModelRange, t]);
+
+  async function openScene() {
+    if (!geometryResult || !placement) return;
+    if (geometryResult.totalVertices > SCENE_LIMIT) {
+      toast.error(t('properties.locationMap.sceneTooLarge'));
       return;
     }
+    if (geometryResult.totalVertices > PREVIEW_LIMIT && !await confirmDialog({
+      description: t('properties.locationMap.largeScene'), confirmLabel: t('properties.locationMap.openScene'),
+    })) return;
 
-    setStatus('loading');
-    setError(null);
-
-    let disposed = false;
-    let view: SceneView | null = null;
-    let idleHandle: number | null = null;
-    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-
-    // Defer scene init until the main thread is idle. Heavy IFC parsing /
-    // streaming (multi-hundred-MB files take 30+ seconds and block the main
-    // thread in chunks) starves ArcGIS's terrain-tile decoder web-workers,
-    // causing 'Cannot read properties of null (reading "decode")' errors and
-    // sometimes killing the WebGL context. Waiting for an idle window lets
-    // the IFC pipeline finish (or at least quiet down) before we spin up
-    // ArcGIS's renderer.
-    const initScene = () => {
-      if (disposed || !containerRef.current) return;
-
-      // Load the curated "IFClite Basemap" WebScene (portal item
-      // 200b728276b34f6db53d787b98f20d14): Topographic vector tiles +
-      // Esri3D_Buildings_v1 + Trees + Places & Labels + Terrain3D ground.
-      const scene = new WebScene({
-        portalItem: new PortalItem({ id: '200b728276b34f6db53d787b98f20d14' }),
-      });
-
-      view = new SceneView({
-        container: containerRef.current,
-        map: scene,
-        qualityProfile: 'low',
-        ui: { components: [] },
-        // The saved WebScene has a nighttime datetime baked into its
-        // environment, which makes the minimap render very dark. Force
-        // a daylight noon-UTC sun and disable shadows for a bright,
-        // flat preview suitable for the small map.
-        environment: {
-          lighting: {
-            type: 'sun',
-            date: new Date('2026-06-21T12:00:00Z'),
-            directShadowsEnabled: false,
-          },
-          atmosphere: { quality: 'low' },
-        },
-      });
-      viewRef.current = view;
-
-      view.when(() => {
-        if (disposed || !view) return;
-        // The minimap intentionally has NO widgets — the right-panel space is
-        // tight, and any clicks/Expands tend to mis-fire when the map is only
-        // a few hundred pixels tall. The fullscreen `/scene-viewer` page
-        // mounts LayerList / Daylight / BasemapGallery / AnalysisToolbar.
-
-        setReadyView(view);
-        setStatus('ready');
-      }).catch((err) => {
-        // AbortError happens when StrictMode unmounts mid-load; ignore it.
-        if (disposed || err?.name === 'AbortError') return;
-        console.error('[ArcgisLocationMap] view init failed', err);
-        setError(err?.message ?? 'SceneView init failed');
-        setStatus('error');
-      });
-    };
-
-    // Wait for an idle window before init; fall back to a 2 s timeout.
-    const ric = (window as any).requestIdleCallback as
-      | ((cb: () => void, opts?: { timeout: number }) => number)
-      | undefined;
-    if (ric) {
-      idleHandle = ric(initScene, { timeout: 2000 });
-    } else {
-      timeoutHandle = setTimeout(initScene, 500);
+    // The same-origin child needs its opener to acknowledge readiness before the GLB transfer.
+    const popup = window.open(viewerPath(SCENE_VIEWER_PATH), '_blank');
+    if (!popup) {
+      toast.error(t('properties.locationMap.sceneBlocked'));
+      return;
     }
-
-    return () => {
-      disposed = true;
-      if (idleHandle != null && (window as any).cancelIdleCallback) {
-        (window as any).cancelIdleCallback(idleHandle);
-      }
-      if (timeoutHandle != null) clearTimeout(timeoutHandle);
-      setReadyView(null);
-      if (view) {
-        if (graphicRef.current && view.graphics) view.graphics.remove(graphicRef.current);
-        graphicRef.current = null;
-        view.destroy();
-      }
-      viewRef.current = null;
-    };
-  }, [hasGeoref]);
-
-  // ─── Effect 2: fly to the anchor as soon as we know lat/lon. ────────────
-  useEffect(() => {
-    const view = viewRef.current;
-    if (status !== 'ready' || !view || !anchorLatLon) return;
-    view.goTo({
-      center: [anchorLatLon.lon, anchorLatLon.lat],
-      zoom: 18,
-      tilt: 60,
-    }, { duration: 1000, animate: true }).catch((err) => {
-      if (err?.name !== 'AbortError') {
-        console.warn('[ArcgisLocationMap] goTo(anchor) failed', err);
-      }
-    });
-  }, [status, anchorLatLon]);
-
-  // ─── Effect 3: build / refresh the IFC mesh graphic. ────────────────────
-  useEffect(() => {
-    const view = viewRef.current;
-    if (status !== 'ready' || !view || !anchorLatLon) return;
-    if (!mapConversion && !siteAnchor) return;
-
-    let cancelled = false;
-    let blobUrl: string | null = null;
-
-    (async () => {
-      try {
-        if (graphicRef.current) {
-          view.graphics.remove(graphicRef.current);
-          graphicRef.current = null;
-        }
-
-        const orthogonalHeight = mapConversion?.orthogonalHeight ?? siteAnchor?.elevation ?? 0;
-        const anchorWGS84 = new Point({
-          longitude: anchorLatLon.lon,
-          latitude: anchorLatLon.lat,
-          z: orthogonalHeight,
-          spatialReference: SpatialReference.WGS84,
-        });
-        // The view's SR comes from the basemap (topo-3d is Web Mercator /
-        // wkid 102100). Mesh geometry doesn't auto-reproject, so a WGS84
-        // mesh would be silently rejected as incompatible. Match view SR.
-        const viewSR = view.spatialReference ?? SpatialReference.WGS84;
-        const anchor = viewSR.isWebMercator
-          ? (webMercatorUtils.geographicToWebMercator(anchorWGS84) as Point)
-          : anchorWGS84;
-        if (viewSR.isWebMercator) {
-          anchor.z = anchorWGS84.z;
-        }
-
-        // Drop a pin first so something appears even if the GLB load fails.
-        const pin = new Graphic({
-          geometry: anchor,
-          symbol: {
-            type: 'point-3d',
-            symbolLayers: [{
-              type: 'object',
-              width: 6, depth: 6, height: 30,
-              resource: { primitive: 'cylinder' },
-              material: { color: [0, 200, 255, 0.9] },
-            }],
-          } as any,
-        });
-        view.graphics.add(pin);
-        graphicRef.current = pin;
-
-        const meshes = geometryResult?.meshes;
-        if (!meshes || meshes.length === 0) return;
-
-        // Guard against OOM on huge models. A merged GLB stores positions
-        // (12 B/vert) + normals (12 B/vert) + indices (~12 B/tri). At 5 M
-        // verts that's already ~150 MB, plus ArcGIS allocates again for GPU
-        // upload. Above this threshold the tab tends to crash. Leave the pin
-        // visible so the user still sees the model's location.
-        let totalVerts = 0;
-        for (const m of meshes) totalVerts += (m.positions?.length ?? 0) / 3;
-        const VERT_BUDGET = 5_000_000;
-        if (totalVerts > VERT_BUDGET) {
-          console.warn(
-            `[ArcgisLocationMap] skipping inline mesh: ${totalVerts.toLocaleString()} verts exceeds ${VERT_BUDGET.toLocaleString()} budget. Showing pin only.`,
-          );
-          return;
-        }
-
-        const glb = buildMergedGLB(meshes);
-        const blob = new Blob([glb as BlobPart], { type: 'model/gltf-binary' });
-        blobUrl = URL.createObjectURL(blob);
-
-        const mesh = await Mesh.createFromGLTF(anchor, blobUrl);
-        if (cancelled) return;
-        await mesh.load();
-
-        // MapConversion-based rotation. Site-anchor fallback assumes IFC
-        // local +X already points east — there is no rotation info available.
-        if (mapConversion) {
-          const theta = Math.atan2(
-            mapConversion.xAxisOrdinate ?? 0,
-            mapConversion.xAxisAbscissa ?? 1,
-          );
-          const headingDeg = (theta * 180) / Math.PI;
-          if (Math.abs(headingDeg) > 1e-6) {
-            mesh.rotate(0, 0, headingDeg, { origin: anchor });
-          }
-        }
-
-        // Always clamp the IFC's local origin (z=0, conventionally finished
-        // floor / grade level) to terrain. IFC orthogonalHeight is unreliable
-        // across authoring tools (units often wrong, sometimes bogus values).
-        // Clamping the origin — not the mesh's lowest point — keeps
-        // foundations below grade where they belong.
-        try {
-          const result: any = await view.map.ground.queryElevation(anchor);
-          const groundZ = (result?.geometry?.z as number | undefined) ?? 0;
-          const dz = groundZ - anchor.z;
-          if (Number.isFinite(dz) && Math.abs(dz) > 1e-3) {
-            mesh.offset(0, 0, dz);
-          }
-        } catch (err) {
-          console.warn('[ArcgisLocationMap] terrain clamp failed', err);
-        }
-        // NOTE: mapConversion.scale is the engineering→projected-CRS scale
-        // factor. The mesh vertices are already in metres and the WGS84 anchor
-        // places them in real-world metric space, so we must NOT apply the
-        // map-conversion scale here (would shrink the building).
-
-        const graphic = new Graphic({
-          geometry: mesh,
-          symbol: {
-            type: 'mesh-3d',
-            symbolLayers: [{ type: 'fill' }],
-          } as any,
-        });
-
-        // Replace the placeholder pin with the actual mesh.
-        if (graphicRef.current) view.graphics.remove(graphicRef.current);
-        view.graphics.add(graphic);
-        graphicRef.current = graphic;
-
-        view.goTo({ target: graphic, tilt: 60 }, { duration: 800, animate: true }).catch((err) => {
-          if (err?.name !== 'AbortError') {
-            console.warn('[ArcgisLocationMap] goTo(mesh) failed', err);
-          }
-        });
-      } catch (err) {
-        if (!cancelled) {
-          console.error('[ArcgisLocationMap] mesh load failed', err);
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      } finally {
-        if (blobUrl) URL.revokeObjectURL(blobUrl);
-      }
-    })();
-
-    return () => { cancelled = true; };
-  }, [status, mapConversion, anchorLatLon, geometryResult, siteAnchor]);
-
-  if (!hasGeoref) {
-    return (
-      <div className="flex flex-col items-center justify-center gap-2 p-4 border border-dashed border-zinc-300 dark:border-zinc-700 text-zinc-500 dark:text-zinc-400 text-xs font-mono">
-        <MapPinOff className="h-4 w-4" />
-        <span>No georeferencing data</span>
-      </div>
-    );
+    popupRequest.current?.abort();
+    const request = new AbortController();
+    popupRequest.current = request;
+    const timeout = window.setTimeout(() => {
+      request.abort();
+      if (!popup.closed) toast.error(t('properties.locationMap.mapLoadFailed'));
+    }, 60_000);
+    request.signal.addEventListener('abort', () => window.clearTimeout(timeout), { once: true });
+    window.addEventListener('message', event => {
+      if (event.source !== popup || event.origin !== window.location.origin || event.data?.type !== SCENE_READY) return;
+      request.abort();
+      void sceneGlb(geometryResult, instancedModelRange, placement, SCENE_LIMIT).then(glb => {
+        if (!glb) throw new Error(t('properties.locationMap.sceneTooLarge'));
+        popup.postMessage({ type: SCENE_PAYLOAD, payload: { placement, glb } }, window.location.origin, [glb]);
+      }).catch((reason: unknown) => {
+        console.error('[ArcGIS] Scene transfer failed', reason);
+        const message = reason instanceof Error ? reason.message : String(reason);
+        toast.error(message);
+        popup.postMessage({ type: SCENE_PAYLOAD, error: message }, window.location.origin);
+      });
+    }, { signal: request.signal });
   }
 
   return (
     <div className="space-y-1.5">
-      <div className="relative w-full h-64 border border-zinc-300 dark:border-zinc-700 overflow-hidden">
-        <div ref={containerRef} className="absolute inset-0" />
-        {status === 'loading' && (
-          <div className="absolute inset-0 flex items-center justify-center bg-black/30 backdrop-blur-sm text-white text-xs font-mono">
-            <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-            Loading 3D scene…
-          </div>
-        )}
-        {status === 'error' && error && (
-          <div className="absolute top-2 left-2 right-2 z-10 px-2 py-1 bg-red-900/80 text-red-100 text-[10px] font-mono rounded">
-            {error}
-          </div>
-        )}
+      <div className="relative h-64 overflow-hidden border-y border-border">
+        <div ref={mountScene} className="absolute inset-0" />
+        {!view && !sceneError && <LocationMapWaiting label={t('common.loading')} />}
+        {(sceneError || error) && <div role="alert" className="absolute inset-x-2 top-2 bg-background p-2 text-xs text-destructive">{sceneError ?? error}</div>}
       </div>
-      {anchorLatLon && (
-        <button
-          type="button"
-          onClick={() => { openInSceneViewer(); }}
-          className="flex items-center justify-center gap-1.5 w-full px-2 py-1 text-[10px] font-medium text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/40 hover:bg-teal-100 dark:hover:bg-teal-900/40 border border-teal-300/50 dark:border-teal-700/50 transition-colors"
-        >
-          <ExternalLink className="h-2.5 w-2.5" />
-          Open IFC in Scene Viewer
-        </button>
+      {placement && (
+        <div className="px-3 text-xs text-muted-foreground">
+          {t('properties.locationMap.heading')} · {placement.lat.toFixed(5)}, {placement.lon.toFixed(5)}
+        </div>
+      )}
+      {placement && geometryResult && (
+        <Button type="button" variant="outline" size="sm" className="w-full" onClick={openScene}>
+          <ExternalLink />{t('properties.locationMap.openScene')}
+        </Button>
       )}
     </div>
   );

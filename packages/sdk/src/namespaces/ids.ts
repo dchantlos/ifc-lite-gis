@@ -10,6 +10,12 @@
  * multi-language translation (EN, DE, FR).
  */
 
+import type { IDSValidationReport } from '@ifc-lite/ids';
+import type { BimBackend } from '../types.js';
+import { IDSAuthoringNamespace } from './ids-authoring.js';
+
+export { IDSAuthoringNamespace, IDSAuthoringDocument, type IDSAuthoringApplyResult, type IDSAuthoringLintOptions } from './ids-authoring.js';
+
 // ============================================================================
 // Summary type (standalone — no dependency on @ifc-lite/ids types at compile time)
 // ============================================================================
@@ -18,6 +24,15 @@ export interface IDSValidationSummary {
   totalSpecifications: number;
   passedSpecifications: number;
   failedSpecifications: number;
+  /**
+   * Specifications whose applicability matched no entities and whose
+   * cardinality does not require a match (e.g. no `minOccurs`). Neither
+   * a pass nor a fail — kept separate so `passed + failed +
+   * notApplicable === total` always holds, matching
+   * `@ifc-lite/ids`'s `IDSValidationSummary.overallPassRate` denominator
+   * semantics (not_applicable specs are never counted as passed there).
+   */
+  notApplicableSpecifications: number;
   totalEntities: number;
   passedEntities: number;
   failedEntities: number;
@@ -25,15 +40,36 @@ export interface IDSValidationSummary {
 
 export type IDSSupportedLocale = 'en' | 'de' | 'fr';
 
+/** Progress shape emitted by the @ifc-lite/ids validator. */
+interface IDSValidationProgress {
+  phase: 'filtering' | 'validating' | 'complete';
+  specificationIndex: number;
+  totalSpecifications: number;
+  entitiesProcessed: number;
+  totalEntities: number;
+  percentage: number;
+}
+
 export interface IDSValidateOptions {
   /** IFC data accessor — maps IFC model data for validation */
   accessor: unknown;
-  /** Model info (schema version, name, etc.) for spec applicability checks */
-  modelInfo?: { schemaVersion?: string; name?: string; [key: string]: unknown };
+  /**
+   * Model info for spec applicability checks. Mirrors the shape
+   * `@ifc-lite/ids`'s `IDSModelInfo` expects (`modelId`, `schemaVersion`,
+   * `entityCount`). All fields are optional here — the validator is called with
+   * `options.modelInfo ?? {}`, so a caller may supply only what it knows.
+   */
+  modelInfo?: { modelId?: string; schemaVersion?: string; entityCount?: number };
   /** Progress callback */
-  onProgress?: (progress: { current: number; total: number; specName: string }) => void;
+  onProgress?: (progress: IDSValidationProgress) => void;
   /** Locale for human-readable messages */
   locale?: IDSSupportedLocale;
+  /**
+   * Whether per-entity results for PASSING entities are retained in the
+   * report (default true). Disable for summary/failure-focused flows on
+   * large models — pass/fail counts stay correct either way.
+   */
+  includePassingEntities?: boolean;
 }
 
 // ============================================================================
@@ -53,6 +89,16 @@ type AnyFn = (...args: unknown[]) => unknown;
 
 /** bim.ids — IDS (Information Delivery Specification) parsing, validation, and reporting */
 export class IDSNamespace {
+  /** IDS authoring: open, edit through grounded ops, lint and write IDS documents. */
+  readonly authoring = new IDSAuthoringNamespace();
+
+  constructor(private readonly backend?: Pick<BimBackend, 'validateModelIds'>) {}
+
+  /** Validate XML against the active model on a supported local host. */
+  async validateModel(xml: string, signal?: AbortSignal): Promise<IDSValidationReport> {
+    if (!this.backend?.validateModelIds) throw new Error('IDS validation against the active model is unavailable on this host');
+    return this.backend.validateModelIds(xml, signal);
+  }
 
   // --------------------------------------------------------------------------
   // Parsing
@@ -79,9 +125,17 @@ export class IDSNamespace {
    */
   async validate(idsDocument: unknown, options: IDSValidateOptions): Promise<unknown> {
     const mod = await loadIDS();
+    // `ValidatorOptions` has no `locale` field — the validator only
+    // understands a `translator` (see @ifc-lite/ids `ValidatorOptions`).
+    // Build one from the requested locale so `locale` actually reaches
+    // the human-readable messages instead of being silently dropped.
+    const translator = options.locale
+      ? (mod.createTranslationService as AnyFn)(options.locale)
+      : undefined;
     return (mod.validateIDS as AnyFn)(idsDocument, options.accessor, options.modelInfo ?? {}, {
       onProgress: options.onProgress,
-      locale: options.locale,
+      translator,
+      includePassingEntities: options.includePassingEntities,
     });
   }
 
@@ -186,22 +240,53 @@ export class IDSNamespace {
   // --------------------------------------------------------------------------
 
   /** Summarize a validation report into pass/fail counts. */
-  summarize(report: { specificationResults: Array<{ entityResults: Array<{ passed: boolean }> }> }): IDSValidationSummary {
-    let totalSpecs = 0, passedSpecs = 0, failedSpecs = 0;
+  summarize(report: {
+    specificationResults: Array<{
+      entityResults: Array<{ passed: boolean }>;
+      status?: 'pass' | 'fail' | 'not_applicable';
+    }>;
+  }): IDSValidationSummary {
+    let totalSpecs = 0, passedSpecs = 0, failedSpecs = 0, notApplicableSpecs = 0;
     let totalEntities = 0, passedEntities = 0, failedEntities = 0;
 
     for (const spec of report.specificationResults) {
       totalSpecs++;
-      let specPassed = true;
+      let anyEntityFailed = false;
       for (const entity of spec.entityResults) {
         totalEntities++;
         if (entity.passed) passedEntities++;
-        else { failedEntities++; specPassed = false; }
+        else { failedEntities++; anyEntityFailed = true; }
       }
-      if (specPassed) passedSpecs++;
-      else failedSpecs++;
+      // Prefer the validator's own verdict when present: it also covers
+      // cardinality-only failures (e.g. a required spec matching zero
+      // entities), which entity results alone cannot express. Deriving
+      // from entities here used to make this summary disagree with the
+      // validator's report.summary for exactly those specs.
+      //
+      // A spec explicitly marked not_applicable is neither pass nor
+      // fail. It used to fall through to an unconditional `else` and get
+      // counted as passed — silently inflating the spec-level pass rate
+      // for any IDS containing a spec that matched nothing. There is no
+      // legacy-shape fallback for `status === undefined` here because
+      // `not_applicable` only ever comes from the validator, which always
+      // sets `status`.
+      if (spec.status === 'not_applicable') {
+        notApplicableSpecs++;
+        continue;
+      }
+      const specFailed = spec.status !== undefined ? spec.status === 'fail' : anyEntityFailed;
+      if (specFailed) failedSpecs++;
+      else passedSpecs++;
     }
 
-    return { totalSpecifications: totalSpecs, passedSpecifications: passedSpecs, failedSpecifications: failedSpecs, totalEntities, passedEntities, failedEntities };
+    return {
+      totalSpecifications: totalSpecs,
+      passedSpecifications: passedSpecs,
+      failedSpecifications: failedSpecs,
+      notApplicableSpecifications: notApplicableSpecs,
+      totalEntities,
+      passedEntities,
+      failedEntities,
+    };
   }
 }

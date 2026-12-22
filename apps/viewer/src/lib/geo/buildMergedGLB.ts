@@ -12,26 +12,13 @@ import type { MeshData } from '@ifc-lite/geometry';
  * placement). For a 42K-mesh model: GLTFExporter takes seconds, this takes
  * ~100ms.
  *
- * Vertices are emitted in viewer-space metres (Z-up). The caller is
- * responsible for placing the GLB into world space via a model matrix or
- * (for ArcGIS) by anchoring an `Mesh.createFromGLTF` call to a `Point`.
+ * The viewer and glTF are both Y-up in metres. Subtract the horizontal
+ * pivot already included in the projected anchor; keep grade at Y=0.
  */
-export interface BuildMergedGLBOptions {
-  /**
-   * Swizzle vertices from viewer-space Z-up into glTF-spec Y-up.
-   * Use this for consumers that strictly follow the glTF Y-up convention
-   * and don't expose an upAxis override (e.g. ArcGIS `Mesh.createFromGLTF`).
-   * Cesium accepts Z-up GLBs via `upAxis: Cesium.Axis.Z`, so leave this
-   * `false` (default) for the Cesium pipeline.
-   */
-  yUp?: boolean;
-}
-
 export function buildMergedGLB(
   meshes: ReadonlyArray<MeshData>,
-  options: BuildMergedGLBOptions = {},
-): Uint8Array {
-  const { yUp = false } = options;
+  pivot: { x: number; z: number },
+): ArrayBuffer {
   let totalVerts = 0;
   let totalIdxs = 0;
   for (const m of meshes) {
@@ -40,6 +27,7 @@ export function buildMergedGLB(
     totalIdxs += m.indices.length;
   }
 
+  if (totalVerts === 0) throw new Error('No IFC triangles are available for the scene.');
   const positions = new Float32Array(totalVerts * 3);
   const colors = new Uint8Array(totalVerts * 4);
   const indices = new Uint32Array(totalIdxs);
@@ -49,21 +37,11 @@ export function buildMergedGLB(
   for (const m of meshes) {
     if (!m.positions?.length || !m.indices?.length) continue;
     const nv = m.positions.length / 3;
-    if (yUp) {
-      // Swap Z-up → Y-up: (x, y, z) → (x, z, -y)
-      const src = m.positions;
-      const dst = positions;
-      const off3 = vertOff * 3;
-      for (let i = 0; i < nv; i++) {
-        const sx = src[i * 3];
-        const sy = src[i * 3 + 1];
-        const sz = src[i * 3 + 2];
-        dst[off3 + i * 3] = sx;
-        dst[off3 + i * 3 + 1] = sz;
-        dst[off3 + i * 3 + 2] = -sy;
-      }
-    } else {
-      positions.set(m.positions, vertOff * 3);
+    for (let i = 0; i < m.positions.length; i += 3) {
+      const offset = vertOff * 3 + i;
+      positions[offset] = m.positions[i] - pivot.x;
+      positions[offset + 1] = m.positions[i + 1];
+      positions[offset + 2] = m.positions[i + 2] - pivot.z;
     }
     const r = Math.round((m.color?.[0] ?? 0.7) * 255);
     const g = Math.round((m.color?.[1] ?? 0.7) * 255);
@@ -74,18 +52,7 @@ export function buildMergedGLB(
       colors[ci] = r; colors[ci + 1] = g; colors[ci + 2] = b; colors[ci + 3] = a;
     }
     for (let i = 0; i < m.indices.length; i++) {
-      // Swizzle reverses winding order along one axis; flip triangle orientation
-      // by swapping i+1 and i+2 of every triangle to keep faces front-facing.
       indices[idxOff + i] = m.indices[i] + vertOff;
-    }
-    if (yUp) {
-      // Flip winding for every triangle (was CCW in Z-up, becomes CW after the
-      // y/-z reflection — swap the last two indices of each triangle).
-      for (let t = 0; t < m.indices.length; t += 3) {
-        const tmp = indices[idxOff + t + 1];
-        indices[idxOff + t + 1] = indices[idxOff + t + 2];
-        indices[idxOff + t + 2] = tmp;
-      }
     }
     vertOff += nv;
     idxOff += m.indices.length;
@@ -110,7 +77,8 @@ export function buildMergedGLB(
     scene: 0,
     scenes: [{ nodes: [0] }],
     nodes: [{ mesh: 0 }],
-    meshes: [{ primitives: [{ attributes: { POSITION: 0, COLOR_0: 1 }, indices: 2 }] }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0, COLOR_0: 1 }, indices: 2, material: 0 }] }],
+    materials: [{ doubleSided: true, extensions: { KHR_materials_unlit: {} } }],
     accessors: [
       { bufferView: 0, componentType: 5126, count: totalVerts, type: 'VEC3', min: [minX, minY, minZ], max: [maxX, maxY, maxZ] },
       { bufferView: 1, componentType: 5121, count: totalVerts, type: 'VEC4', normalized: true },
@@ -152,5 +120,5 @@ export function buildMergedGLB(
   new Uint8Array(glb, off, colByteLen).set(colors); off += colByteLen;
   new Uint8Array(glb, off, idxByteLen).set(new Uint8Array(indices.buffer)); off += idxByteLen;
 
-  return new Uint8Array(glb);
+  return glb;
 }

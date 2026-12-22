@@ -1,0 +1,42 @@
+# @ifc-lite/geo
+
+## 0.2.2
+
+### Patch Changes
+
+- [#14019](https://github.com/LTplus-AG/ifc-lite/pull/14019) [`01859c9`](https://github.com/LTplus-AG/ifc-lite/commit/01859c993d05d98973e7e6569d935eadcbe915b2) Thanks [@louistrue](https://github.com/louistrue)! - Narrow extension inputs through the existing validators, use the Yjs and proj4 declarations directly, and document how storage and socket cleanup handle failures.
+- Updated dependencies [[`2565347`](https://github.com/LTplus-AG/ifc-lite/commit/2565347f6097543a7f91f2b6b182a131127c7db1)]:
+  - @ifc-lite/data@7.3.1
+
+## 0.2.1
+
+### Patch Changes
+
+- [#13475](https://github.com/LTplus-AG/ifc-lite/pull/13475) [`0cdbb9f`](https://github.com/LTplus-AG/ifc-lite/commit/0cdbb9ff2d01d10511543741301b1f2d6bd4395d) Thanks [@louistrue](https://github.com/louistrue)! - Stop exporting internal helpers, constants and types that nothing outside their module uses, and delete the few helpers with no callers. The public API surface is unchanged.
+
+- [#13649](https://github.com/LTplus-AG/ifc-lite/pull/13649) [`71d7953`](https://github.com/LTplus-AG/ifc-lite/commit/71d7953d17f21b9178d7ac4e2cb0a871ae27a382) Thanks [@louistrue](https://github.com/louistrue)! - Replace avoidable `as unknown as` casts and an unannotated promise swallow with typed guards and explicit decoders. Public signatures are unchanged. Stored BCF publication records now decode to fresh records, and fields that must be strings (`state`, failure `code`, receipt `evidence`, check `result`) are no longer accepted as single-element arrays. `parseTagRules` and `parseCheckJobs` in `@ifc-lite/flow-nodes` now return fresh objects with only their declared fields: undeclared keys on rules, jobs and sources are dropped, including `filename` on an embedded source and `name` on a slot source, which `ResourceSource` does not declare for those kinds. Validation is unchanged, so the same inputs are accepted and refused as before.
+- Updated dependencies [[`e302532`](https://github.com/LTplus-AG/ifc-lite/commit/e302532b2eeeecb87988eafcc8a24d33724ce6ca), [`da541c6`](https://github.com/LTplus-AG/ifc-lite/commit/da541c688eab844da905585e256757ba95fd0df4), [`93a1eca`](https://github.com/LTplus-AG/ifc-lite/commit/93a1ecaf4d2a8d115299dda99694d161168cc9c1), [`717dd96`](https://github.com/LTplus-AG/ifc-lite/commit/717dd968dec141894f2ff9872ebd21114e34f1d7), [`a44716c`](https://github.com/LTplus-AG/ifc-lite/commit/a44716c3ec0aed90b2dec4f60728578a865add10), [`dfee76a`](https://github.com/LTplus-AG/ifc-lite/commit/dfee76a6d44f81b6c69bbc6c6a568e6c8d798393), [`b762f15`](https://github.com/LTplus-AG/ifc-lite/commit/b762f15a12192ee176a7fcee62e02400ba04da3c)]:
+  - @ifc-lite/data@7.2.1
+
+## 0.2.0
+
+### Minor Changes
+
+- [#10481](https://github.com/LTplus-AG/ifc-lite/pull/10481) [`40dd89f`](https://github.com/LTplus-AG/ifc-lite/commit/40dd89f534f021f5ebfa6dca0ede28274adf168a) Thanks [@louistrue](https://github.com/louistrue)! - Load site context in the viewer: for a model georeferenced in Switzerland, the Georeference panel's new "Site context" section fetches swissALTI3D terrain, the cadastral parcel and neighbouring swissBUILDINGS3D buildings (neutral grey massing, roofs darker, the model's own building hidden) straight from geo.admin.ch (only on click, through `@ifc-lite/site-context`'s swisstopo host allowlist, shared with the CLI, and an IndexedDB response cache) and loads each category as its own federated model, placed in the model's frame through the federation spatial reference, selectable, with its attributes in the properties panel (the parcel as `IfcSite` with `Pset_LandRegistration`). SWISSIMAGE can be draped on the terrain. Attribution shows in the viewport while any context model is visible and on each context model's card with every issue the data carries. A site-context GLB written by `ifc-lite site-context` and dropped on the viewer loads the same way.
+  
+  Federation: an `IfcProjectedCRS` named by a well-known alias ("CH1903+ / LV95", "LV95", ...) now resolves to its EPSG code, marked as assumed from the name in the Georeference panel, and `LN02`/`LHN95` vertical datum names resolve to EPSG:5728/5729. Site context placed against a model that states no vertical datum takes its heights as LN02 and says so; one that states another datum is refused rather than mixed. A model whose map unit reads as metres is told metres are assumed, because an unreadable `MapUnit` reads the same.
+  
+  `@ifc-lite/geo` exports `wellKnownCrsCode`, the name-alias lookup it already used internally.
+
+## 0.1.0
+
+### Minor Changes
+
+- [#10385](https://github.com/LTplus-AG/ifc-lite/pull/10385) [`e15f582`](https://github.com/LTplus-AG/ifc-lite/commit/e15f5824cb0747471e0f2dc15c16ef47972fcb89) Thanks [@louistrue](https://github.com/louistrue)! - New package `@ifc-lite/geo` (first release 0.1.0): the CRS engine the viewer places models on a map with, now usable from Node. `resolveCrs({ epsg, name, wkt })` returns a transformer that converts points to and from WGS84 (projected coordinates in metres, with the CRS's own unit reported as `linearUnit`), reads grid convergence and point scale factor, and says how its datum shift is done (`datumShift`); `egm96Undulation` gives the EGM96 geoid height. The package makes no network request and writes no log by itself: the epsg.io lookup and the cdn.proj.org datum grids are loaders the host installs with `configureCrsLoaders` (one configuration per process) or gives to an engine of its own with `createCrsEngine`, and diagnostics go to a handler installed with `configureCrsDiagnostics`. `@ifc-lite/geo/wkt` reads what a CRS WKT states without resolving it. The viewer installs both loaders and a console handler, and behaves as before except as follows.
+  
+  Behaviour change in the viewer: an `IfcWellKnownText` WKT2 map-projection parameter written without a unit (`PARAMETER["central_meridian",9]`) is now read in decimal degrees, as ISO 19162:2019 9.3.4 and PROJ read it. It used to be taken as radians, so a central meridian of 9 put an ETRS89 / UTM 32N site near Munich at 158.2° E, about 10,900 km away. A WKT whose projection lacks a parameter it needs after reading (a central meridian or scale factor for transverse Mercator) is refused instead of placed on the wrong meridian (also when the IFC CRS name names an EPSG code; a WKT that cannot be read at all still falls back to the name), the precision-grid badge shows a failed grid download as failed instead of loading indefinitely, and a WGS84 position outside the extent a WKT declares no longer converts back to map coordinates either. proj4 is updated to 2.23.0 with `wkt-parser` 1.9.0, which reads WKT1-style parameter names in WKT2 itself, so the local `wkt-parser` patch is gone.
+
+### Patch Changes
+
+- Updated dependencies [[`a6a6331`](https://github.com/LTplus-AG/ifc-lite/commit/a6a63314fa4c5da2696e394c727e57dee461ba66), [`6cbd92c`](https://github.com/LTplus-AG/ifc-lite/commit/6cbd92c9cd0dc6669c2429c80c9fed354ecee192), [`e15f582`](https://github.com/LTplus-AG/ifc-lite/commit/e15f5824cb0747471e0f2dc15c16ef47972fcb89), [`13ab690`](https://github.com/LTplus-AG/ifc-lite/commit/13ab690f111eeebe7dd2ac28a944feadc98fd5c4), [`9505c27`](https://github.com/LTplus-AG/ifc-lite/commit/9505c2734a8061b62277f034a1bb87ba822a025f), [`358d4bf`](https://github.com/LTplus-AG/ifc-lite/commit/358d4bf05c9a723b169fb93b250c59f7366f0ea9), [`a3fc186`](https://github.com/LTplus-AG/ifc-lite/commit/a3fc1869c457a2262033cb42f72a5157f173fe49), [`6c8cdee`](https://github.com/LTplus-AG/ifc-lite/commit/6c8cdee71b36d120f17bbb2907715695f4952ff8), [`dded228`](https://github.com/LTplus-AG/ifc-lite/commit/dded228fd11fa6a7c514be1f6525f9b3906a0a7c), [`53730fd`](https://github.com/LTplus-AG/ifc-lite/commit/53730fdab891c3463e18680f4a84f0c5674a25b0), [`ef74836`](https://github.com/LTplus-AG/ifc-lite/commit/ef748363a34f40ea69805973372e1476f590218b)]:
+  - @ifc-lite/data@7.0.0

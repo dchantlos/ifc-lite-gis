@@ -6,7 +6,7 @@
  * @ifc-lite/bcf - BIM Collaboration Format support
  *
  * This package provides BCF (BIM Collaboration Format) support for IFC-Lite.
- * It implements BCF 2.1 and 3.0 specifications for issue tracking in BIM projects.
+ * It implements BCF 2.1 and 3.0 specifications for topic tracking in BIM projects.
  *
  * @see https://github.com/buildingSMART/BCF-XML
  * @see https://www.buildingsmart.org/standards/bsi-standards/bim-collaboration-format/
@@ -71,6 +71,7 @@ export {
   createViewpoint,
   extractViewpointState,
 } from './viewpoint.js';
+export { translateViewpoint, viewpointFromWorld } from './viewpoint-frame.js';
 
 // 3D Overlay (viewer-agnostic marker positioning)
 export type {
@@ -83,10 +84,6 @@ export type {
 } from './overlay.js';
 export { computeMarkerPositions } from './overlay.js';
 
-// 3D Overlay DOM Renderer (browser-only, framework-agnostic)
-export type { BCFOverlayRendererOptions } from './overlay-renderer.js';
-export { BCFOverlayRenderer } from './overlay-renderer.js';
-
 // IDS → BCF reporter
 export type {
   IDSReportInput,
@@ -97,13 +94,16 @@ export type {
   EntityBoundsInput,
 } from './ids-reporter.js';
 export { createBCFFromIDSReport } from './ids-reporter.js';
+export { fillMissingSnapshots, isPlaceholderSnapshot, placeholderSnapshotPng } from './placeholder-snapshot.js';
+export { namesAuthor } from './author.js';
 
 // ============================================================================
 // Convenience functions
 // ============================================================================
 
 import type { BCFProject, BCFTopic, BCFComment, BCFViewpoint } from './types.js';
-import { generateIfcGuid, generateUuid } from '@ifc-lite/encoding';
+import { generateUuid } from '@ifc-lite/encoding';
+import { namesAuthor } from './author.js';
 
 /**
  * Create a new empty BCF project
@@ -120,8 +120,12 @@ export function createBCFProject(options?: {
   };
 }
 
+/** A blank author names nobody: record the default author instead. */
+const DEFAULT_AUTHOR = 'ifc-lite';
+const authorOrDefault = (author: string): string => (namesAuthor(author) ? author : DEFAULT_AUTHOR);
+
 /**
- * Create a new BCF topic (issue)
+ * Create a new BCF topic
  */
 export function createBCFTopic(options: {
   title: string;
@@ -142,7 +146,7 @@ export function createBCFTopic(options: {
     topicStatus: options.topicStatus ?? 'Open',
     priority: options.priority,
     creationDate: new Date().toISOString(),
-    creationAuthor: options.author,
+    creationAuthor: authorOrDefault(options.author),
     assignedTo: options.assignedTo,
     dueDate: options.dueDate,
     labels: options.labels,
@@ -162,7 +166,7 @@ export function createBCFComment(options: {
   return {
     guid: generateUuid(),
     date: new Date().toISOString(),
-    author: options.author,
+    author: authorOrDefault(options.author),
     comment: options.comment,
     viewpointGuid: options.viewpointGuid,
   };
@@ -201,7 +205,7 @@ export function updateTopicStatus(
 ): void {
   topic.topicStatus = status;
   topic.modifiedDate = new Date().toISOString();
-  topic.modifiedAuthor = modifiedAuthor;
+  topic.modifiedAuthor = authorOrDefault(modifiedAuthor);
 }
 
 /**

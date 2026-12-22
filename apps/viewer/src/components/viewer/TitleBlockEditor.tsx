@@ -12,11 +12,11 @@
  * - Add revision entries
  */
 
-import React, { useCallback, useState, useMemo } from 'react';
+import React, { useCallback, useRef, useState, useMemo } from 'react';
 import { Plus, Trash2, Upload, Calendar, Hash, FileText, User } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { IconButton } from '@/components/ui/icon-button';
 import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import {
   Dialog,
   DialogContent,
@@ -24,8 +24,13 @@ import {
   DialogTitle,
   DialogFooter,
 } from '@/components/ui/dialog';
+import { HiddenFileInput } from '@/components/ui/hidden-file-input';
 import { useViewerStore } from '@/store';
-import type { TitleBlockField, RevisionEntry } from '@ifc-lite/drawing-2d';
+import { usePlacedTitleBlockFields } from '@/lib/drawing/sheet-title-block';
+import { useTranslation } from '@/i18n';
+import { useMountFocus } from '@/hooks/useMountFocus';
+import type { TitleBlockField } from '@ifc-lite/drawing-2d';
+import { TitleBlockRevisionsSection, type RevisionDraft } from './TitleBlockRevisionsSection';
 
 interface TitleBlockEditorProps {
   open: boolean;
@@ -59,6 +64,7 @@ const STANDARD_FIELD_IDS = [
 ];
 
 export function TitleBlockEditor({ open, onOpenChange }: TitleBlockEditorProps): React.ReactElement {
+  const { t } = useTranslation();
   const activeSheet = useViewerStore((s) => s.activeSheet);
   const updateTitleBlockField = useViewerStore((s) => s.updateTitleBlockField);
   const addTitleBlockField = useViewerStore((s) => s.addTitleBlockField);
@@ -69,10 +75,11 @@ export function TitleBlockEditor({ open, onOpenChange }: TitleBlockEditorProps):
 
   // Local state for new field form
   const [newFieldLabel, setNewFieldLabel] = useState('');
+  const newFieldFocusRef = useMountFocus<HTMLInputElement>();
   const [showNewFieldForm, setShowNewFieldForm] = useState(false);
 
-  // Local state for new revision form
-  const [newRevision, setNewRevision] = useState({
+  // Local state for new revision form (kept on always-mounted editor so drafts survive dialog hide/reopen)
+  const [newRevision, setNewRevision] = useState<RevisionDraft>({
     revision: '',
     date: new Date().toLocaleDateString(),
     description: '',
@@ -80,23 +87,22 @@ export function TitleBlockEditor({ open, onOpenChange }: TitleBlockEditorProps):
   });
   const [showRevisionForm, setShowRevisionForm] = useState(false);
 
+  const placed = usePlacedTitleBlockFields(activeSheet); // what the sheet prints (#12572)
   // Group fields by category
   const fieldGroups = useMemo(() => {
     if (!activeSheet) return { standard: [], custom: [] };
-
     const standard: TitleBlockField[] = [];
     const custom: TitleBlockField[] = [];
-
-    for (const field of activeSheet.titleBlock.fields) {
+    for (const [i, stored] of activeSheet.titleBlock.fields.entries()) {
+      const field = stored.editable && !stored.autoPopulate ? stored : placed[i]; // a read-only Scale shows the sheet's own scale (#11581)
       if (STANDARD_FIELD_IDS.includes(field.id)) {
         standard.push(field);
       } else {
         custom.push(field);
       }
     }
-
     return { standard, custom };
-  }, [activeSheet]);
+  }, [activeSheet, placed]);
 
   // Handle field value change
   const handleFieldChange = useCallback((fieldId: string, value: string) => {
@@ -132,6 +138,7 @@ export function TitleBlockEditor({ open, onOpenChange }: TitleBlockEditorProps):
   }, [newFieldLabel, activeSheet, addTitleBlockField]);
 
   // Handle logo upload
+  const logoInput = useRef<HTMLInputElement>(null);
   const handleLogoUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -169,20 +176,25 @@ export function TitleBlockEditor({ open, onOpenChange }: TitleBlockEditorProps):
     setShowRevisionForm(false);
   }, [newRevision, addRevision]);
 
+  const handleCancelRevision = useCallback(() => {
+    setShowRevisionForm(false);
+    setNewRevision({ revision: '', date: new Date().toLocaleDateString(), description: '', author: '' });
+  }, []);
+
   if (!activeSheet) return <></>;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-2xl max-h-[80vh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>Edit Title Block</DialogTitle>
+          <DialogTitle>{t('sheetsPdf.titleBlock.dialogTitle')}</DialogTitle>
         </DialogHeader>
 
         <div className="space-y-6">
           {/* Standard Fields */}
           <div className="space-y-3">
             <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wide">
-              Standard Fields
+              {t('sheetsPdf.titleBlock.standardFieldsHeading')}
             </h3>
             <div className="grid gap-3">
               {fieldGroups.standard.map((field) => (
@@ -191,10 +203,10 @@ export function TitleBlockEditor({ open, onOpenChange }: TitleBlockEditorProps):
                     {FIELD_ICONS[field.id] || <FileText className="h-4 w-4" />}
                     <span className="truncate">{field.label}</span>
                   </div>
-                  <Input
+                  <Input aria-label={field.label}
                     value={field.value}
                     onChange={(e) => handleFieldChange(field.id, e.target.value)}
-                    placeholder={`Enter ${field.label.toLowerCase()}...`}
+                    placeholder={t('sheetsPdf.titleBlock.fieldPlaceholder', { label: field.label.toLowerCase() })}
                     className="h-8"
                     disabled={!field.editable}
                   />
@@ -207,46 +219,38 @@ export function TitleBlockEditor({ open, onOpenChange }: TitleBlockEditorProps):
           <div className="space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wide">
-                Custom Fields
+                {t('sheetsPdf.titleBlock.customFieldsHeading')}
               </h3>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setShowNewFieldForm(true)}
-              >
+              <Button variant="outline" size="sm" onClick={() => setShowNewFieldForm(true)}>
                 <Plus className="h-4 w-4 mr-1" />
-                Add Field
+                {t('sheetsPdf.titleBlock.addFieldButton')}
               </Button>
             </div>
 
             {showNewFieldForm && (
               <div className="flex gap-2 p-3 bg-muted/30 rounded-lg">
-                <Input
+                <Input ref={newFieldFocusRef} aria-label={t('sheetsPdf.titleBlock.fieldLabelPlaceholder')}
                   value={newFieldLabel}
                   onChange={(e) => setNewFieldLabel(e.target.value)}
-                  placeholder="Field label..."
+                  placeholder={t('sheetsPdf.titleBlock.fieldLabelPlaceholder')}
                   className="h-8 flex-1"
-                  autoFocus
                 />
                 <Button size="sm" onClick={handleAddField} disabled={!newFieldLabel.trim()}>
-                  Add
+                  {t('common.add')}
                 </Button>
                 <Button
                   size="sm"
                   variant="ghost"
-                  onClick={() => {
-                    setShowNewFieldForm(false);
-                    setNewFieldLabel('');
-                  }}
+                  onClick={() => { setShowNewFieldForm(false); setNewFieldLabel(''); }}
                 >
-                  Cancel
+                  {t('common.cancel')}
                 </Button>
               </div>
             )}
 
             {fieldGroups.custom.length === 0 && !showNewFieldForm ? (
               <div className="text-sm text-muted-foreground text-center py-4">
-                No custom fields yet
+                {t('sheetsPdf.titleBlock.noCustomFields')}
               </div>
             ) : (
               <div className="grid gap-2">
@@ -254,21 +258,21 @@ export function TitleBlockEditor({ open, onOpenChange }: TitleBlockEditorProps):
                   <div key={field.id} className="flex items-center gap-2">
                     <div className="grid grid-cols-[120px_1fr] items-center gap-3 flex-1">
                       <span className="text-sm truncate">{field.label}</span>
-                      <Input
+                      <Input aria-label={field.label}
                         value={field.value}
                         onChange={(e) => handleFieldChange(field.id, e.target.value)}
-                        placeholder={`Enter ${field.label.toLowerCase()}...`}
+                        placeholder={t('sheetsPdf.titleBlock.fieldPlaceholder', { label: field.label.toLowerCase() })}
                         className="h-8"
                       />
                     </div>
-                    <Button
-                      variant="ghost"
+                    <IconButton
+                      label={t('sheetsPdf.titleBlock.removeFieldLabel', { label: field.label })}
                       size="icon-sm"
                       className="text-destructive hover:text-destructive"
                       onClick={() => removeTitleBlockField(field.id)}
                     >
                       <Trash2 className="h-4 w-4" />
-                    </Button>
+                    </IconButton>
                   </div>
                 ))}
               </div>
@@ -278,7 +282,7 @@ export function TitleBlockEditor({ open, onOpenChange }: TitleBlockEditorProps):
           {/* Logo */}
           <div className="space-y-3">
             <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wide">
-              Company Logo
+              {t('sheetsPdf.titleBlock.companyLogoHeading')}
             </h3>
             <div className="flex items-center gap-4">
               {activeSheet.titleBlock.logo ? (
@@ -286,7 +290,7 @@ export function TitleBlockEditor({ open, onOpenChange }: TitleBlockEditorProps):
                   <div className="w-16 h-10 bg-muted rounded flex items-center justify-center overflow-hidden">
                     <img
                       src={activeSheet.titleBlock.logo.source}
-                      alt="Logo"
+                      alt={t('sheetsPdf.titleBlock.logoAlt')}
                       className="max-w-full max-h-full object-contain"
                     />
                   </div>
@@ -295,25 +299,18 @@ export function TitleBlockEditor({ open, onOpenChange }: TitleBlockEditorProps):
                     size="sm"
                     onClick={() => setTitleBlockLogo(null)}
                   >
-                    Remove
+                    {t('common.remove')}
                   </Button>
                 </div>
               ) : (
                 <div className="flex items-center gap-2">
-                  <label className="cursor-pointer">
-                    <input
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={handleLogoUpload}
-                    />
-                    <div className="flex items-center gap-2 px-3 py-2 border rounded-md text-sm hover:bg-muted/50 transition-colors">
-                      <Upload className="h-4 w-4" />
-                      Upload Logo
-                    </div>
-                  </label>
+                  <HiddenFileInput ref={logoInput} accept="image/*" onChange={handleLogoUpload} />
+                  <Button variant="outline" size="sm" onClick={() => logoInput.current?.click()}>
+                    <Upload />
+                    {t('sheetsPdf.titleBlock.uploadLogo')}
+                  </Button>
                   <span className="text-xs text-muted-foreground">
-                    PNG, JPG, or SVG
+                    {t('sheetsPdf.titleBlock.logoFormats')}
                   </span>
                 </div>
               )}
@@ -321,114 +318,21 @@ export function TitleBlockEditor({ open, onOpenChange }: TitleBlockEditorProps):
           </div>
 
           {/* Revisions */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wide">
-                Revision History
-              </h3>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setShowRevisionForm(true)}
-              >
-                <Plus className="h-4 w-4 mr-1" />
-                Add Revision
-              </Button>
-            </div>
-
-            {showRevisionForm && (
-              <div className="p-3 bg-muted/30 rounded-lg space-y-3">
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <Label className="text-xs">Rev #</Label>
-                    <Input
-                      value={newRevision.revision}
-                      onChange={(e) => setNewRevision(prev => ({ ...prev, revision: e.target.value }))}
-                      placeholder="A, B, 01..."
-                      className="h-8 mt-1"
-                    />
-                  </div>
-                  <div>
-                    <Label className="text-xs">Date</Label>
-                    <Input
-                      value={newRevision.date}
-                      onChange={(e) => setNewRevision(prev => ({ ...prev, date: e.target.value }))}
-                      placeholder="2024-01-15"
-                      className="h-8 mt-1"
-                    />
-                  </div>
-                </div>
-                <div>
-                  <Label className="text-xs">Description</Label>
-                  <Input
-                    value={newRevision.description}
-                    onChange={(e) => setNewRevision(prev => ({ ...prev, description: e.target.value }))}
-                    placeholder="Description of changes..."
-                    className="h-8 mt-1"
-                  />
-                </div>
-                <div>
-                  <Label className="text-xs">Author</Label>
-                  <Input
-                    value={newRevision.author}
-                    onChange={(e) => setNewRevision(prev => ({ ...prev, author: e.target.value }))}
-                    placeholder="Initials..."
-                    className="h-8 mt-1"
-                  />
-                </div>
-                <div className="flex gap-2 pt-2">
-                  <Button size="sm" onClick={handleAddRevision} disabled={!newRevision.revision || !newRevision.description}>
-                    Add Revision
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      setShowRevisionForm(false);
-                      setNewRevision({ revision: '', date: new Date().toLocaleDateString(), description: '', author: '' });
-                    }}
-                  >
-                    Cancel
-                  </Button>
-                </div>
-              </div>
-            )}
-
-            {activeSheet.revisions.length === 0 && !showRevisionForm ? (
-              <div className="text-sm text-muted-foreground text-center py-4">
-                No revisions yet
-              </div>
-            ) : (
-              <div className="space-y-1">
-                {activeSheet.revisions.map((rev, index) => (
-                  <div
-                    key={index}
-                    className="flex items-center justify-between px-3 py-2 bg-muted/30 rounded text-xs"
-                  >
-                    <div className="flex gap-4">
-                      <span className="font-mono font-bold">{rev.revision}</span>
-                      <span className="text-muted-foreground">{rev.date}</span>
-                      <span className="truncate">{rev.description}</span>
-                      {rev.author && <span className="text-muted-foreground">by {rev.author}</span>}
-                    </div>
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      className="h-6 w-6 text-destructive hover:text-destructive"
-                      onClick={() => removeRevision(index)}
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </Button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+          <TitleBlockRevisionsSection
+            revisions={activeSheet.revisions}
+            showForm={showRevisionForm}
+            draft={newRevision}
+            onOpenForm={() => setShowRevisionForm(true)}
+            onDraftChange={setNewRevision}
+            onAddRevision={handleAddRevision}
+            onCancelForm={handleCancelRevision}
+            onRemoveRevision={removeRevision}
+          />
         </div>
 
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
-            Done
+            {t('common.done')}
           </Button>
         </DialogFooter>
       </DialogContent>

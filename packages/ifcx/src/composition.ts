@@ -8,10 +8,16 @@
  */
 
 import type { IfcxFile, IfcxNode, ComposedNode } from './types.js';
+import { applyTombstones } from './tombstones.js';
+import { rememberOwn, transferOwn, missingReferences } from './param/carrier.js';
+import { reconcileInheritance, resolveChildPaths } from './composition-paths.js';
+import { inheritsField } from './definitions.js';
 
 interface PreComposedNode {
   path: string;
   children: Record<string, string | null>;
+  removedChildren?: Set<string>;
+  removedAttributes?: Set<string>;
   inherits: Record<string, string | null>;
   attributes: Record<string, unknown>;
 }
@@ -24,6 +30,8 @@ interface PreComposedNode {
  * 2. Merge attributes (later wins - layer semantics)
  * 3. Resolve inherits references (type-level data)
  * 4. Build parent-child tree from children references
+ * 5. Apply tombstones: nodes whose strongest `ifclite::deleted` opinion is
+ *    true are removed together with their subtrees (see tombstones.ts)
  */
 export function composeIfcx(file: IfcxFile): Map<string, ComposedNode> {
   // Phase 1: Group nodes by path
@@ -37,8 +45,13 @@ export function composeIfcx(file: IfcxFile): Map<string, ComposedNode> {
   // Phase 2: Flatten to pre-composition nodes
   const preComposed = new Map<string, PreComposedNode>();
   for (const [path, nodes] of nodesByPath) {
-    preComposed.set(path, flattenNodes(path, nodes));
+    const pre = flattenNodes(path, nodes);
+    rememberOwn(pre, pre);
+    preComposed.set(path, pre);
   }
+
+  reconcileInheritance(preComposed);
+  resolveChildPaths(preComposed, Infinity);
 
   // Phase 3: Resolve inherits and build tree
   const composed = new Map<string, ComposedNode>();
@@ -48,7 +61,8 @@ export function composeIfcx(file: IfcxFile): Map<string, ComposedNode> {
     }
   }
 
-  return composed;
+  // Phase 4: Apply deletion overlays
+  return applyTombstones(composed);
 }
 
 /**
@@ -66,14 +80,12 @@ function flattenNodes(path: string, nodes: IfcxNode[]): PreComposedNode {
   // Later nodes override earlier (layer semantics)
   for (const node of nodes) {
     if (node.children) {
-      for (const [key, value] of Object.entries(node.children)) {
-        if (value === null) {
-          // null means remove this child
-          delete result.children[key];
-        } else {
-          result.children[key] = value;
-        }
-      }
+      // Later wins, INCLUDING null: a null is a removal opinion and must
+      // survive flattening as a mask — composeNode resolves it after
+      // inheritance so a removed child also shadows an inherited child of
+      // the same name, mirroring the attribute mask (#1031). A later
+      // non-null opinion overwrites the mask (resurrect).
+      Object.assign(result.children, node.children);
     }
     if (node.inherits) {
       for (const [key, value] of Object.entries(node.inherits)) {
@@ -86,6 +98,10 @@ function flattenNodes(path: string, nodes: IfcxNode[]): PreComposedNode {
       }
     }
     if (node.attributes) {
+      // Later wins, INCLUDING null: a null is a removal opinion and must
+      // survive flattening as a mask — composeNode resolves it after
+      // inheritance so removals also shadow inherited values (#1031). A
+      // later non-null opinion overwrites the mask (resurrect).
       Object.assign(result.attributes, node.attributes);
     }
   }
@@ -102,16 +118,20 @@ function composeNode(
   composed: Map<string, ComposedNode>,
   visited: Set<string>
 ): ComposedNode {
-  // Cycle detection
-  if (visited.has(path)) {
-    throw new Error(`Circular reference detected: ${path}`);
-  }
-  visited.add(path);
-
   // Already composed?
   if (composed.has(path)) {
     return composed.get(path)!;
   }
+
+  // Cycle detection: break the cycle gracefully instead of aborting the parse.
+  // (Mirrors federated-composition.ts and traversal.ts, which both tolerate cycles.)
+  if (visited.has(path)) {
+    const stub: ComposedNode = { path, attributes: new Map(), children: new Map() };
+    composed.set(path, stub);
+    console.warn(`[ifcx] Circular reference detected, breaking cycle at: ${path}`);
+    return stub;
+  }
+  visited.add(path);
 
   const pre = preComposed.get(path);
   const node: ComposedNode = {
@@ -121,37 +141,70 @@ function composeNode(
   };
 
   if (!pre) {
+    missingReferences.add(node);
     composed.set(path, node);
     return node;
   }
 
-  // Resolve inherits first (type-level data)
-  for (const inheritPath of Object.values(pre.inherits)) {
+  const links = inheritsField(pre.inherits);
+  for (const inheritPath of Object.values(links.inherits ?? {})) {
     if (inheritPath) {
       const inherited = composeNode(inheritPath, preComposed, composed, new Set(visited));
-      // Copy inherited attributes (can be overridden)
+      // Composed maps omit removals. Carry them across templates so a later
+      // inherit can mask an earlier value and a stronger value can restore it.
+      const parent = preComposed.get(inheritPath);
+      if (parent?.removedAttributes) {
+        for (const key of parent.removedAttributes) {
+          node.attributes.delete(key);
+          (pre.removedAttributes ??= new Set()).add(key);
+        }
+      }
       for (const [key, value] of inherited.attributes) {
+        pre.removedAttributes?.delete(key);
         node.attributes.set(key, value);
       }
-      // Copy inherited children
+      const removed = parent?.removedChildren;
+      if (removed) {
+        for (const key of removed) {
+          node.children.delete(key);
+          (pre.removedChildren ??= new Set()).add(key);
+        }
+      }
       for (const [key, child] of inherited.children) {
+        pre.removedChildren?.delete(key);
         node.children.set(key, child);
       }
     }
   }
 
-  // Apply own attributes (override inherited)
+  // Apply own attributes (override inherited). Null opinions are removal
+  // masks: they delete the (possibly inherited) attribute and never
+  // appear in composed output.
   for (const [key, value] of Object.entries(pre.attributes)) {
-    node.attributes.set(key, value);
+    if (value === null) {
+      (pre.removedAttributes ??= new Set()).add(key);
+      node.attributes.delete(key);
+    } else {
+      pre.removedAttributes?.delete(key);
+      node.attributes.set(key, value);
+    }
   }
 
-  // Resolve children
+  // Resolve children. A null opinion is a removal mask: it deletes the
+  // (possibly inherited) child and never appears in composed output.
   for (const [name, childPath] of Object.entries(pre.children)) {
-    if (childPath) {
+    if (childPath === null || (typeof childPath === 'string' && childPath.includes('/') && !preComposed.has(childPath))) {
+      (pre.removedChildren ??= new Set()).add(name);
+      node.children.delete(name);
+    } else if (childPath) {
+      pre.removedChildren?.delete(name);
       const child = composeNode(childPath, preComposed, composed, new Set(visited));
       node.children.set(name, child);
     }
   }
+
+  transferOwn(pre, node, pre.removedAttributes);
+  Object.assign(node, links);
 
   composed.set(path, node);
   return node;
@@ -182,7 +235,17 @@ export function findRoots(composed: Map<string, ComposedNode>): ComposedNode[] {
 }
 
 /**
- * Get all descendant nodes of a given node.
+ * Get all descendant nodes of a given node — the whole subtree, not just
+ * the direct children. Each node appears once; a cycle terminates.
+ *
+ * The child is marked visited by the recursive call that opens on it, NOT
+ * by the loop before it. Marking it here and then recursing made
+ * `traverse`'s own `visited.has(n.path)` guard fire on entry every single
+ * time, so the walk returned after one level: `a -> b -> c -> d` answered
+ * `[b]` instead of `[b, c, d]`. The two tests over this function could not
+ * see it — one asserts only that the result is duplicate-free (true of a
+ * one-level result) and the other's expectation, `['b']` for a two-node
+ * cycle, is what the truncated walk produces anyway.
  */
 export function getDescendants(node: ComposedNode): ComposedNode[] {
   const descendants: ComposedNode[] = [];
@@ -195,7 +258,6 @@ export function getDescendants(node: ComposedNode): ComposedNode[] {
     for (const child of n.children.values()) {
       if (visited.has(child.path)) continue;
       descendants.push(child);
-      visited.add(child.path);
       traverse(child);
     }
   }

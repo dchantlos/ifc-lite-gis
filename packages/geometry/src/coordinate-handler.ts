@@ -13,182 +13,125 @@
  */
 
 import type { MeshData } from './types.js';
-
-export interface Vec3 {
-    x: number;
-    y: number;
-    z: number;
-}
-
-export interface AABB {
-    min: Vec3;
-    max: Vec3;
-}
-
-export interface CoordinateInfo {
-    originShift: Vec3;
-    originalBounds: AABB;
-    shiftedBounds: AABB;
-    /** True if model had large coordinates requiring RTC shift. NOT the same as proper georeferencing via IfcMapConversion. */
-    hasLargeCoordinates: boolean;
-    /** RTC offset applied by WASM in IFC coordinates (Z-up). Used for multi-model alignment. */
-    wasmRtcOffset?: Vec3;
-    /** Building rotation angle in radians (from IfcSite placement). Rotation of building's principal axes relative to world X/Y/Z. */
-    buildingRotation?: number;
-}
+import type { AABB, CoordinateInfo, Vec3 } from './coordinate-types.js';
+import { finiteVec3, resolveWasmMetadataFrame, type RtcFrame } from './rtc-frame.js';
+import { inferWasmRtcApplied } from './coordinate-rtc-policy.js';
+import {
+    MAX_REASONABLE_COORD,
+    NORMAL_COORD_THRESHOLD_M,
+    boundsNeedsShift,
+    boundsRequireIncrementalShift,
+    boundsWithinNormalThreshold,
+    buildCoordinateInfo,
+    calculateBoundsCentroid,
+    calculateBoundsFast,
+    calculateBoundsFiltered,
+    createZeroBounds,
+    expandBoundsInPlace,
+    hasValidBounds,
+    isBoundsPoisoned,
+    offsetVec3,
+    shiftBoundsBy,
+    shiftPositionsInPlace,
+} from './coordinate-bounds.js';
+export type { AABB, CoordinateInfo, Vec3 } from './coordinate-types.js';
+export { NORMAL_COORD_THRESHOLD_M } from './coordinate-bounds.js';
 
 export class CoordinateHandler {
     private originShift: Vec3 = { x: 0, y: 0, z: 0 };
-    private readonly THRESHOLD = 10000; // 10km - threshold for large coordinates
     // Maximum reasonable coordinate - 10,000 km covers any georeferenced building on Earth
     // Values beyond this are garbage/corrupted data (safety net)
-    private readonly MAX_REASONABLE_COORD = 1e7;
+    private readonly MAX_REASONABLE_COORD = MAX_REASONABLE_COORD;
 
     // For incremental processing
     private accumulatedBounds: AABB | null = null;
     private shiftCalculated: boolean = false;
 
-    // WASM RTC detection - if WASM already applied RTC, skip TypeScript shift
-    private wasmRtcDetected: boolean = false;
-    // Threshold for "normal" coordinates when WASM RTC is active (10km = reasonable campus/site size)
-    private readonly NORMAL_COORD_THRESHOLD = 10000;
-    // Active threshold for coordinate validation (set based on wasmRtcDetected)
-    private activeThreshold: number = 1e7;
+    // Count of batches where the fast-path result failed `isBoundsPoisoned`
+    // and `calculateBounds` fell back to the filtered slow path (#5210).
+    // Recovery is silent by design — the corrupted vertex is filtered out,
+    // not reported to the caller — so this is the only signal that the
+    // mesher emitted a qualifying vertex at all. Surfaced on `CoordinateInfo`
+    // via `getCurrentCoordinateInfo`/`getFinalCoordinateInfo`.
+    private boundsRecoveryFallbackCount: number = 0;
+
+    // Authoritative pre-pass state. Undefined is reserved for native producers
+    // that cannot report their coordinate frame and therefore need inference.
+    private wasmRtcApplied: boolean | undefined = undefined;
+    // Sampling is a separate bounds policy: a validated near-origin WASM model
+    // can use it even when the pre-pass authoritatively applied no RTC shift.
+    private fastBoundsEligible: boolean = false;
+    // Active threshold used by both bounds validation and position cleanup.
+    private activeThreshold: number = MAX_REASONABLE_COORD;
+
+    // World→render metadata supplied by the WASM pre-pass (issue #945). These
+    // are reported on CoordinateInfo so external viewers can map externally-
+    // resolved geometry (grids, survey points) into the render frame.
+    //
+    // `wasmRtcOffset` is the RTC offset (IFC Z-up, metres) the WASM mesh path
+    // actually subtracted — `null` when no shift was applied (model within
+    // Rust `LARGE_COORD_THRESHOLD_METERS`, 1km since #4934). Mirrors the value
+    // the viewer captures from the `rtcOffset` streaming event, but populated
+    // here without viewer-side patching. `lengthUnitScale` is the file-units→metres factor.
+    private appliedWasmRtcOffset: Vec3 | null = null;
+    private wasmRtcFrame: RtcFrame | undefined = undefined;
+    private lengthUnitScale: number | undefined = undefined;
+    private siteOrigin: Vec3 | undefined = undefined;
 
     /**
-     * Check if a coordinate value is reasonable (not corrupted garbage)
+     * #5210: the fast path samples without the per-vertex filter, so its
+     * per-batch result is checked once instead. A bound outside
+     * MAX_REASONABLE_COORD (or non-finite) means a sampled vertex was garbage;
+     * only a batch empty on EVERY axis is clean (a one-axis NaN is not empty).
      */
-    private isReasonableValue(value: number): boolean {
-        return Number.isFinite(value) && Math.abs(value) < this.MAX_REASONABLE_COORD;
+    private isBoundsPoisoned(b: AABB): boolean {
+        return isBoundsPoisoned(b, this.MAX_REASONABLE_COORD);
     }
 
     /**
      * Calculate bounding box from all meshes (filtering out corrupted values)
      * @param meshes - Meshes to calculate bounds from
      * @param maxCoord - Optional max coordinate threshold (default: MAX_REASONABLE_COORD).
-     *   NOTE: Ignored when WASM RTC is active — coordinates are already guaranteed
-     *   small and valid by the WASM layer, so the fast sampling path is used instead.
+     *   NOTE: Not applied on the established sampling path (see below).
      */
     calculateBounds(meshes: MeshData[], maxCoord?: number): AABB {
-        // PERF: When WASM RTC is detected, coordinates are already small and valid.
-        // Skip per-vertex Number.isFinite + Math.abs checks (saves ~6 calls per vertex
-        // across 63.5M vertices = ~380M function calls avoided).
-        // maxCoord is intentionally unused here — WASM RTC guarantees valid bounds.
-        if (this.wasmRtcDetected && this.shiftCalculated) {
-            return this.calculateBoundsFast(meshes);
+        // PERF: Once the initial frame/bounds decision validates a producer,
+        // sample instead of filtering every vertex (~380M Number.isFinite +
+        // Math.abs calls avoided across 63.5M vertices). The sampled result is
+        // checked once per batch (#5210): a poisoned batch is recomputed through
+        // the filtered path and counted, so one garbage vertex costs one batch
+        // instead of poisoning the accumulator for the rest of the load. The
+        // recompute filters at MAX_REASONABLE_COORD, the criterion that tripped
+        // it, so it drops only the garbage and keeps what the fast path keeps.
+        if (this.fastBoundsEligible && this.shiftCalculated) {
+            const sampled = this.calculateBoundsFast(meshes);
+            if (!this.isBoundsPoisoned(sampled)) return sampled;
+            this.boundsRecoveryFallbackCount++;
+            maxCoord = this.MAX_REASONABLE_COORD;
         }
 
-        const bounds: AABB = {
-            min: { x: Infinity, y: Infinity, z: Infinity },
-            max: { x: -Infinity, y: -Infinity, z: -Infinity },
-        };
-
-        const threshold = maxCoord ?? this.MAX_REASONABLE_COORD;
-        let validVertexCount = 0;
-        let corruptedVertexCount = 0;
-
-        for (const mesh of meshes) {
-            const positions = mesh.positions;
-            for (let i = 0; i < positions.length; i += 3) {
-                const x = positions[i];
-                const y = positions[i + 1];
-                const z = positions[i + 2];
-
-                // Only include values within threshold (filter out outliers/garbage)
-                const coordsFinite = Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z);
-                const withinThreshold = coordsFinite &&
-                    Math.abs(x) < threshold && Math.abs(y) < threshold && Math.abs(z) < threshold;
-
-                if (withinThreshold) {
-                    bounds.min.x = Math.min(bounds.min.x, x);
-                    bounds.min.y = Math.min(bounds.min.y, y);
-                    bounds.min.z = Math.min(bounds.min.z, z);
-                    bounds.max.x = Math.max(bounds.max.x, x);
-                    bounds.max.y = Math.max(bounds.max.y, y);
-                    bounds.max.z = Math.max(bounds.max.z, z);
-                    validVertexCount++;
-                } else {
-                    corruptedVertexCount++;
-                }
-            }
-        }
-
-        if (corruptedVertexCount > 0) {
-            // Corrupted vertices filtered during bounds calculation
-        }
-
-        return bounds;
+        return calculateBoundsFiltered(meshes, maxCoord ?? this.MAX_REASONABLE_COORD);
     }
 
     /**
      * Fast bounds calculation using vertex sampling.
-     * Used when WASM RTC is confirmed — coordinates are small and valid.
+     * Used after the initial coordinate-frame decision validates sampling.
      * Samples first and last vertex of each mesh instead of scanning all vertices.
      * For 208K meshes this is ~416K vertex checks vs 63.5M = ~150x faster.
      * Accuracy is excellent because meshes are localized objects.
      */
     private calculateBoundsFast(meshes: MeshData[]): AABB {
-        let minX = Infinity, minY = Infinity, minZ = Infinity;
-        let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-
-        for (const mesh of meshes) {
-            const positions = mesh.positions;
-            const len = positions.length;
-            if (len < 3) continue;
-
-            // Sample first vertex
-            const x0 = positions[0];
-            const y0 = positions[1];
-            const z0 = positions[2];
-            if (x0 < minX) minX = x0;
-            if (y0 < minY) minY = y0;
-            if (z0 < minZ) minZ = z0;
-            if (x0 > maxX) maxX = x0;
-            if (y0 > maxY) maxY = y0;
-            if (z0 > maxZ) maxZ = z0;
-
-            // Sample last vertex (if different from first)
-            if (len >= 6) {
-                const x1 = positions[len - 3];
-                const y1 = positions[len - 2];
-                const z1 = positions[len - 1];
-                if (x1 < minX) minX = x1;
-                if (y1 < minY) minY = y1;
-                if (z1 < minZ) minZ = z1;
-                if (x1 > maxX) maxX = x1;
-                if (y1 > maxY) maxY = y1;
-                if (z1 > maxZ) maxZ = z1;
-            }
-        }
-
-        return {
-            min: { x: minX, y: minY, z: minZ },
-            max: { x: maxX, y: maxY, z: maxZ },
-        };
+        return calculateBoundsFast(meshes);
     }
 
-    /**
-     * Check if coordinate shift is needed
-     */
+    /** Check if coordinate shift is needed */
     needsShift(bounds: AABB): boolean {
-        const maxCoord = Math.max(
-            Math.abs(bounds.min.x), Math.abs(bounds.max.x),
-            Math.abs(bounds.min.y), Math.abs(bounds.max.y),
-            Math.abs(bounds.min.z), Math.abs(bounds.max.z)
-        );
-
-        return maxCoord > this.THRESHOLD;
+        return boundsNeedsShift(bounds);
     }
 
-    /**
-     * Calculate centroid (center point) from bounds
-     */
+    /** Calculate centroid (center point) from bounds */
     calculateCentroid(bounds: AABB): Vec3 {
-        return {
-            x: (bounds.min.x + bounds.max.x) / 2,
-            y: (bounds.min.y + bounds.max.y) / 2,
-            z: (bounds.min.z + bounds.max.z) / 2,
-        };
+        return calculateBoundsCentroid(bounds);
     }
 
     /**
@@ -199,63 +142,44 @@ export class CoordinateHandler {
      * @param threshold - Optional threshold for valid coordinates (defaults to MAX_REASONABLE_COORD)
      */
     shiftPositions(positions: Float32Array, shift: Vec3, threshold?: number): void {
-        const maxCoord = threshold ?? this.MAX_REASONABLE_COORD;
-        for (let i = 0; i < positions.length; i += 3) {
-            const x = positions[i];
-            const y = positions[i + 1];
-            const z = positions[i + 2];
-
-            // For corrupted/outlier values, set to center (0) in shifted space
-            const coordsValid = Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) &&
-                Math.abs(x) < maxCoord && Math.abs(y) < maxCoord && Math.abs(z) < maxCoord;
-
-            if (coordsValid) {
-                positions[i] = x - shift.x;
-                positions[i + 1] = y - shift.y;
-                positions[i + 2] = z - shift.z;
-            } else {
-                // Corrupted/outlier vertex - set to origin to avoid visual artifacts
-                positions[i] = 0;
-                positions[i + 1] = 0;
-                positions[i + 2] = 0;
-            }
-        }
+        shiftPositionsInPlace(positions, shift, threshold ?? this.MAX_REASONABLE_COORD);
     }
 
     /**
      * Shift bounds by subtracting origin shift
      */
     shiftBounds(bounds: AABB, shift: Vec3): AABB {
-        return {
-            min: {
-                x: bounds.min.x - shift.x,
-                y: bounds.min.y - shift.y,
-                z: bounds.min.z - shift.z,
-            },
-            max: {
-                x: bounds.max.x - shift.x,
-                y: bounds.max.y - shift.y,
-                z: bounds.max.z - shift.z,
-            },
-        };
+        return shiftBoundsBy(bounds, shift);
+    }
+
+    private buildInfo(originShift: Vec3, originalBounds: AABB, shiftedBounds: AABB, hasLargeCoordinates: boolean): CoordinateInfo {
+        return buildCoordinateInfo(originShift, originalBounds, shiftedBounds, hasLargeCoordinates, this.boundsRecoveryFallbackCount, this.wasmMetadataProps());
+    }
+
+    private emptyCoordinateInfo(): CoordinateInfo {
+        const zero = createZeroBounds();
+        return this.buildInfo({ x: 0, y: 0, z: 0 }, zero, createZeroBounds(), false);
+    }
+
+    private accumulateBatchBounds(batchBounds: AABB): void {
+        if (this.accumulatedBounds === null) {
+            this.accumulatedBounds = batchBounds;
+        } else {
+            expandBoundsInPlace(this.accumulatedBounds, batchBounds);
+        }
+    }
+
+    private shiftBatchPositions(meshes: MeshData[], shift: Vec3, threshold?: number): void {
+        for (const mesh of meshes) {
+            this.shiftPositions(mesh.positions, shift, threshold);
+        }
     }
 
     /**
      * Process meshes: detect large coordinates and shift if needed
      */
     processMeshes(meshes: MeshData[]): CoordinateInfo {
-        const emptyResult: CoordinateInfo = {
-            originShift: { x: 0, y: 0, z: 0 },
-            originalBounds: {
-                min: { x: 0, y: 0, z: 0 },
-                max: { x: 0, y: 0, z: 0 },
-            },
-            shiftedBounds: {
-                min: { x: 0, y: 0, z: 0 },
-                max: { x: 0, y: 0, z: 0 },
-            },
-            hasLargeCoordinates: false,
-        };
+        const emptyResult = this.emptyCoordinateInfo();
 
         if (meshes.length === 0) {
             return emptyResult;
@@ -265,178 +189,102 @@ export class CoordinateHandler {
         const originalBounds = this.calculateBounds(meshes);
 
         // Check if we got valid bounds
-        const hasValidBounds =
-            originalBounds.min.x !== Infinity && originalBounds.max.x !== -Infinity;
-
-        if (!hasValidBounds) {
+        if (!hasValidBounds(originalBounds)) {
             console.warn('[CoordinateHandler] No valid coordinates found in geometry');
             return emptyResult;
         }
 
-        const size = {
-            x: originalBounds.max.x - originalBounds.min.x,
-            y: originalBounds.max.y - originalBounds.min.y,
-            z: originalBounds.max.z - originalBounds.min.z,
-        };
-        const maxSize = Math.max(size.x, size.y, size.z);
-
         // Check if shift is needed (>10km from origin)
-        const needsShift = this.needsShift(originalBounds);
-
-        if (!needsShift) {
-            // No shift needed - just clean up corrupted values in-place
-            // Still shift by 0 to clean up corrupted vertices
+        if (!this.needsShift(originalBounds)) {
+            // No shift needed - still shift by 0 to clean up corrupted vertices in-place
             const zeroShift = { x: 0, y: 0, z: 0 };
-            for (const mesh of meshes) {
-                this.shiftPositions(mesh.positions, zeroShift);
-            }
-            return {
-                originShift: zeroShift,
-                originalBounds,
-                shiftedBounds: originalBounds,
-                hasLargeCoordinates: false,
-            };
+            this.shiftBatchPositions(meshes, zeroShift);
+            return this.buildInfo(zeroShift, originalBounds, originalBounds, false);
         }
 
         // Calculate centroid as origin shift
         const centroid = this.calculateCentroid(originalBounds);
         this.originShift = centroid;
+        this.shiftBatchPositions(meshes, centroid);
+        return this.buildInfo(centroid, originalBounds, this.shiftBounds(originalBounds, centroid), true);
+    }
 
-        // Shift all mesh positions
-        for (const mesh of meshes) {
-            this.shiftPositions(mesh.positions, centroid);
-        }
-
-        // Calculate shifted bounds
-        const shiftedBounds = this.shiftBounds(originalBounds, centroid);
-
-
+    /**
+     * World→render metadata for a returned {@link CoordinateInfo}: the
+     * length-unit scale and the RTC offset the WASM mesh path actually
+     * subtracted (see {@link setWasmMetadata}). `wasmRtcOffset` is attached
+     * only when a shift was actually applied, so `wasmRtcOffset !== undefined`
+     * keeps meaning "geometry re-based" for downstream federation / cache /
+     * georeference consumers. The batch `processMeshes` path used to DROP
+     * this metadata (only the incremental path attached it), so every sync
+     * `process()` consumer read the re-based bounds as if they were absolute
+     * — losing the site offset that georeferencing math needs (#2526).
+     */
+    private wasmMetadataProps(): Pick<CoordinateInfo, 'wasmRtcOffset' | 'wasmRtcFrame' | 'lengthUnitScale' | 'siteOrigin'> {
         return {
-            originShift: centroid,
-            originalBounds,
-            shiftedBounds,
-            hasLargeCoordinates: true,
+            ...(this.siteOrigin ? { siteOrigin: { ...this.siteOrigin } } : {}),
+            ...(this.appliedWasmRtcOffset ? { wasmRtcOffset: { ...this.appliedWasmRtcOffset } } : {}),
+            ...(this.wasmRtcFrame ? { wasmRtcFrame: { ...this.wasmRtcFrame } } : {}),
+            ...(this.lengthUnitScale !== undefined ? { lengthUnitScale: this.lengthUnitScale } : {}),
         };
     }
 
-    /**
-     * Convert local (shifted) coordinates back to world coordinates
-     */
-    toWorldCoordinates(localPos: Vec3): Vec3 {
-        return {
-            x: localPos.x + this.originShift.x,
-            y: localPos.y + this.originShift.y,
-            z: localPos.z + this.originShift.z,
-        };
-    }
+    /** Convert local (shifted) coordinates back to world coordinates */
+    toWorldCoordinates(localPos: Vec3): Vec3 { return offsetVec3(localPos, this.originShift, 1); }
+
+    /** Convert world coordinates to local (shifted) coordinates */
+    toLocalCoordinates(worldPos: Vec3): Vec3 { return offsetVec3(worldPos, this.originShift, -1); }
+
+    /** Get current origin shift */
+    getOriginShift(): Vec3 { return { ...this.originShift }; }
 
     /**
-     * Convert world coordinates to local (shifted) coordinates
-     */
-    toLocalCoordinates(worldPos: Vec3): Vec3 {
-        return {
-            x: worldPos.x - this.originShift.x,
-            y: worldPos.y - this.originShift.y,
-            z: worldPos.z - this.originShift.z,
-        };
-    }
-
-    /**
-     * Get current origin shift
-     */
-    getOriginShift(): Vec3 {
-        return { ...this.originShift };
-    }
-
-    /**
-     * Process meshes incrementally for streaming
-     * Accumulates bounds and applies shift once calculated
+     * Process a batch using authoritative WASM metadata when available.
      *
-     * IMPORTANT: Detects if WASM already applied RTC offset by checking if
-     * majority of meshes have small coordinates. If so, skips TypeScript shift.
+     * Native buffer streaming and adaptive native processing have no pre-pass
+     * decision and retain the legacy first-vertex vote. WASM callers set their
+     * authoritative frame first through `setWasmMetadata`.
      */
     processMeshesIncremental(batch: MeshData[]): void {
-        // If WASM RTC was detected, use stricter threshold to exclude outliers
-        // Store in instance variable so shiftPositions uses the same threshold
-        this.activeThreshold = this.wasmRtcDetected ? this.NORMAL_COORD_THRESHOLD : this.MAX_REASONABLE_COORD;
-        const batchBounds = this.calculateBounds(batch, this.activeThreshold);
-
-        if (this.accumulatedBounds === null) {
-            this.accumulatedBounds = batchBounds;
-        } else {
-            // Expand accumulated bounds
-            this.accumulatedBounds.min.x = Math.min(this.accumulatedBounds.min.x, batchBounds.min.x);
-            this.accumulatedBounds.min.y = Math.min(this.accumulatedBounds.min.y, batchBounds.min.y);
-            this.accumulatedBounds.min.z = Math.min(this.accumulatedBounds.min.z, batchBounds.min.z);
-            this.accumulatedBounds.max.x = Math.max(this.accumulatedBounds.max.x, batchBounds.max.x);
-            this.accumulatedBounds.max.y = Math.max(this.accumulatedBounds.max.y, batchBounds.max.y);
-            this.accumulatedBounds.max.z = Math.max(this.accumulatedBounds.max.z, batchBounds.max.z);
-        }
+        // Applied WASM RTC uses the stricter post-RTC validation threshold.
+        // Known-not-applied and unknown native coordinates start broad.
+        this.activeThreshold = this.wasmRtcApplied === true
+            ? NORMAL_COORD_THRESHOLD_M
+            : this.MAX_REASONABLE_COORD;
+        this.accumulateBatchBounds(this.calculateBounds(batch, this.activeThreshold));
 
         // Calculate shift on first batch if needed
-        if (!this.shiftCalculated && this.accumulatedBounds) {
-            const hasValidBounds =
-                this.accumulatedBounds.min.x !== Infinity &&
-                this.accumulatedBounds.max.x !== -Infinity;
+        if (!this.shiftCalculated && this.accumulatedBounds && hasValidBounds(this.accumulatedBounds)) {
+            const centroid = this.calculateCentroid(this.accumulatedBounds);
+            const requiresShift = boundsRequireIncrementalShift(this.accumulatedBounds, centroid);
+            const withinThreshold = boundsWithinNormalThreshold(this.accumulatedBounds);
+            const wasmRtcApplied = this.wasmRtcApplied
+                ?? inferWasmRtcApplied(batch, NORMAL_COORD_THRESHOLD_M);
 
-            if (hasValidBounds) {
-                const size = {
-                    x: this.accumulatedBounds.max.x - this.accumulatedBounds.min.x,
-                    y: this.accumulatedBounds.max.y - this.accumulatedBounds.min.y,
-                    z: this.accumulatedBounds.max.z - this.accumulatedBounds.min.z,
-                };
-                const maxSize = Math.max(size.x, size.y, size.z);
-                const centroid = this.calculateCentroid(this.accumulatedBounds);
-                const distanceFromOrigin = Math.sqrt(
-                    centroid.x ** 2 + centroid.y ** 2 + centroid.z ** 2
-                );
-
-                // DETECT IF WASM ALREADY APPLIED RTC
-                // If majority of meshes have small coordinates, WASM already shifted them
-                let smallCoordCount = 0;
-                let largeCoordCount = 0;
-                const SMALL_COORD_THRESHOLD = this.THRESHOLD; // Use same threshold as RTC detection
-
-                for (const mesh of batch) {
-                    const positions = mesh.positions;
-                    if (positions.length >= 3) {
-                        // Check first vertex of each mesh
-                        const x = Math.abs(positions[0]);
-                        const y = Math.abs(positions[1]);
-                        const z = Math.abs(positions[2]);
-                        const maxCoord = Math.max(x, y, z);
-                        if (maxCoord < SMALL_COORD_THRESHOLD) {
-                            smallCoordCount++;
-                        } else {
-                            largeCoordCount++;
-                        }
-                    }
-                }
-
-                // If >50% have small coords, WASM RTC was likely applied
-                const totalMeshes = smallCoordCount + largeCoordCount;
-                const wasmRtcLikelyApplied = totalMeshes > 0 && (smallCoordCount / totalMeshes) > 0.5;
-
-                if (wasmRtcLikelyApplied) {
-                    this.wasmRtcDetected = true;
-                    // Recalculate bounds excluding outliers (use stricter threshold)
-                    this.accumulatedBounds = this.calculateBounds(batch, this.NORMAL_COORD_THRESHOLD);
-                }
-
-                // Check if shift is needed (>10km from origin) AND WASM didn't already apply RTC
-                if ((distanceFromOrigin > this.THRESHOLD || maxSize > this.THRESHOLD) && !wasmRtcLikelyApplied) {
-                    this.originShift = centroid;
-                }
+            if (wasmRtcApplied) {
+                // Recalculate bounds excluding outliers (use stricter threshold)
+                this.accumulatedBounds = this.calculateBounds(batch, NORMAL_COORD_THRESHOLD_M);
+                this.activeThreshold = NORMAL_COORD_THRESHOLD_M;
             }
+
+            // Check if shift is needed (>10km from origin) AND WASM didn't already apply RTC
+            if (requiresShift && !wasmRtcApplied) {
+                this.originShift = centroid;
+            }
+
+            // Keep the established WASM fast path independent of whether
+            // RTC was actually needed. Unknown native producers retain the
+            // legacy inference behavior; shifted data remains fully checked.
+            this.fastBoundsEligible = wasmRtcApplied ||
+                (this.wasmRtcApplied === false && !requiresShift && withinThreshold &&
+                    this.originShift.x === 0 && this.originShift.y === 0 && this.originShift.z === 0);
             this.shiftCalculated = true;
         }
 
         // Apply shift to this batch (only if we determined shift is needed AND WASM didn't already apply)
         // Use the same threshold for vertex cleanup as was used for bounds calculation
         if (this.originShift.x !== 0 || this.originShift.y !== 0 || this.originShift.z !== 0) {
-            for (const mesh of batch) {
-                this.shiftPositions(mesh.positions, this.originShift, this.activeThreshold);
-            }
+            this.shiftBatchPositions(batch, this.originShift, this.activeThreshold);
         }
     }
 
@@ -450,59 +298,34 @@ export class CoordinateHandler {
      */
     processTrustedMeshesIncremental(batch: MeshData[]): void {
         const batchBounds = this.calculateBoundsFast(batch);
-        const hasValidBounds =
-            batchBounds.min.x !== Infinity &&
-            batchBounds.max.x !== -Infinity;
-
-        if (!hasValidBounds) {
+        if (!hasValidBounds(batchBounds)) {
             return;
         }
 
-        if (this.accumulatedBounds === null) {
-            this.accumulatedBounds = batchBounds;
-        } else {
-            this.accumulatedBounds.min.x = Math.min(this.accumulatedBounds.min.x, batchBounds.min.x);
-            this.accumulatedBounds.min.y = Math.min(this.accumulatedBounds.min.y, batchBounds.min.y);
-            this.accumulatedBounds.min.z = Math.min(this.accumulatedBounds.min.z, batchBounds.min.z);
-            this.accumulatedBounds.max.x = Math.max(this.accumulatedBounds.max.x, batchBounds.max.x);
-            this.accumulatedBounds.max.y = Math.max(this.accumulatedBounds.max.y, batchBounds.max.y);
-            this.accumulatedBounds.max.z = Math.max(this.accumulatedBounds.max.z, batchBounds.max.z);
-        }
-
+        this.accumulateBatchBounds(batchBounds);
         this.originShift = { x: 0, y: 0, z: 0 };
-        this.wasmRtcDetected = true;
+        this.fastBoundsEligible = true;
         this.shiftCalculated = true;
-        this.activeThreshold = this.NORMAL_COORD_THRESHOLD;
+        this.activeThreshold = NORMAL_COORD_THRESHOLD_M;
     }
 
-    /**
-     * Get current coordinate info (for incremental updates)
-     */
+    /** Get current coordinate info (for incremental updates) */
     getCurrentCoordinateInfo(): CoordinateInfo | null {
-        if (!this.accumulatedBounds) {
+        if (!this.accumulatedBounds || !hasValidBounds(this.accumulatedBounds)) {
             return null;
         }
 
-        const hasValidBounds =
-            this.accumulatedBounds.min.x !== Infinity &&
-            this.accumulatedBounds.max.x !== -Infinity;
-
-        if (!hasValidBounds) {
-            return null;
-        }
-
-        const shiftedBounds = this.shiftBounds(this.accumulatedBounds, this.originShift);
         const hasLargeCoordinates =
             this.originShift.x !== 0 ||
             this.originShift.y !== 0 ||
             this.originShift.z !== 0;
 
-        return {
-            originShift: { ...this.originShift },
-            originalBounds: { ...this.accumulatedBounds },
-            shiftedBounds,
+        return this.buildInfo(
+            this.originShift,
+            this.accumulatedBounds,
+            this.shiftBounds(this.accumulatedBounds, this.originShift),
             hasLargeCoordinates,
-        };
+        );
     }
 
     /**
@@ -515,18 +338,36 @@ export class CoordinateHandler {
         }
 
         // Fallback to zero bounds if no valid bounds found
-        return {
-            originShift: { x: 0, y: 0, z: 0 },
-            originalBounds: {
-                min: { x: 0, y: 0, z: 0 },
-                max: { x: 0, y: 0, z: 0 },
-            },
-            shiftedBounds: {
-                min: { x: 0, y: 0, z: 0 },
-                max: { x: 0, y: 0, z: 0 },
-            },
-            hasLargeCoordinates: false,
-        };
+        return this.emptyCoordinateInfo();
+    }
+
+    /**
+     * Record the world→render metadata the WASM pre-pass resolved for this
+     * model (issue #945): the length-unit scale and the RTC offset the mesh
+     * path actually subtracted. Pass `rtcOffset: null` when no shift was
+     * applied. Surfaced on the returned {@link CoordinateInfo} so external
+     * viewers can map externally-resolved geometry into the render frame.
+     * Exact provenance is strict. For compatibility, a legacy two-argument
+     * call with a non-finite offset remains non-throwing but publishes no
+     * `wasmRtcFrame`.
+     */
+    setWasmMetadata(
+        lengthUnitScale: number | undefined,
+        rtcOffset: Vec3 | null,
+        exactFrame?: RtcFrame,
+        siteOrigin?: ArrayLike<number> | null,
+    ): void {
+        const frame = resolveWasmMetadataFrame(rtcOffset, exactFrame);
+        this.lengthUnitScale = lengthUnitScale;
+        this.siteOrigin = finiteVec3(siteOrigin);
+        this.appliedWasmRtcOffset = rtcOffset ? { ...rtcOffset } : null;
+        this.wasmRtcApplied = rtcOffset !== null;
+        // Calling this setter explicitly asserts WASM provenance. Legacy
+        // two-argument callers therefore get the deterministic frame implied
+        // by a finite applied offset. Preserve the old non-throwing contract
+        // for non-finite legacy input, but do not invent provenance for it.
+        // Native/unknown paths never call the setter.
+        this.wasmRtcFrame = frame;
     }
 
     /**
@@ -536,7 +377,13 @@ export class CoordinateHandler {
         this.accumulatedBounds = null;
         this.shiftCalculated = false;
         this.originShift = { x: 0, y: 0, z: 0 };
-        this.wasmRtcDetected = false;
+        this.wasmRtcApplied = undefined;
+        this.fastBoundsEligible = false;
         this.activeThreshold = this.MAX_REASONABLE_COORD;
+        this.appliedWasmRtcOffset = null;
+        this.wasmRtcFrame = undefined;
+        this.lengthUnitScale = undefined;
+        this.siteOrigin = undefined;
+        this.boundsRecoveryFallbackCount = 0;
     }
 }

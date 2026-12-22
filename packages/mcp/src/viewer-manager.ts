@@ -26,6 +26,7 @@ import {
   createStreamingViewerAdapter,
   createStreamingVisibilityAdapter,
   startViewerServer,
+  viewerUrl,
 } from '@ifc-lite/viewer-core';
 import { EntityNode } from '@ifc-lite/query';
 import type { LoadedModel } from './context.js';
@@ -54,8 +55,18 @@ export class ViewerManager {
   private modelId: string | null = null;
   private currentSelection: SelectionEvent[] = [];
   private listeners = new Set<SelectionListener>();
+  private listeningToEvents = false;
   private sseAbort: AbortController | null = null;
   private resolveModel: (id: string | null) => LoadedModel | null;
+  /**
+   * Once-per-session latches for the two high-frequency degradation paths
+   * below (`handleSseFrame`, `handlePicked`). Both triggers are viewer/client
+   * controlled and can repeat once per frame or once per pick — logging every
+   * occurrence would let a misbehaving or hostile viewer client flood the
+   * host console. Reset in `open()` so a fresh session reports again.
+   */
+  private sseParseWarned = false;
+  private globalIdWarned = false;
 
   constructor(resolveModel: (id: string | null) => LoadedModel | null) {
     this.resolveModel = resolveModel;
@@ -65,11 +76,15 @@ export class ViewerManager {
     return this.server !== null;
   }
 
+  hasConnectedClient(): boolean {
+    return this.listeningToEvents && (this.server?.clientCount() ?? 0) > 1;
+  }
+
   state(): ViewerState | null {
     if (!this.server) return null;
     return {
       port: this.port,
-      url: `http://localhost:${this.port}/`,
+      url: viewerUrl(this.port, '/'),
       modelId: this.modelId,
       startedAt: this.startedAt,
       clientCount: this.server.clientCount(),
@@ -111,6 +126,8 @@ export class ViewerManager {
     this.modelId = model.id;
     this.startedAt = Date.now();
     this.currentSelection = [];
+    this.sseParseWarned = false;
+    this.globalIdWarned = false;
     this.subscribeToEvents();
     return this.state() as ViewerState;
   }
@@ -118,10 +135,10 @@ export class ViewerManager {
   close(): void {
     this.sseAbort?.abort();
     this.sseAbort = null;
+    this.listeningToEvents = false;
     if (this.server) {
       try { this.server.close(); } catch (err) {
         // Server already disposed — surface for diagnostics, then move on.
-        // eslint-disable-next-line no-console
         console.error('[viewer-manager] close error', err);
       }
     }
@@ -149,7 +166,7 @@ export class ViewerManager {
   /** Send a one-off command via the viewer's REST API. */
   async sendCommand(action: string, payload: Record<string, unknown> = {}): Promise<void> {
     if (!this.server) throw new Error('Viewer is not open. Call viewer_open first.');
-    const res = await fetch(`http://localhost:${this.port}/api/command`, {
+    const res = await fetch(viewerUrl(this.port, '/api/command'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, ...payload }),
@@ -159,25 +176,32 @@ export class ViewerManager {
     }
   }
 
+  async selectEntities(model: LoadedModel, selection: SelectionEvent[]): Promise<void> {
+    await this.sendCommand('selectEntities', { ids: selection.map(({ expressId }) => expressId) });
+    if (this.modelId === model.id) this.publishSelection(selection, model);
+  }
+
   // ── internals ──────────────────────────────────────────────────────────
 
   private subscribeToEvents(): void {
     this.sseAbort = new AbortController();
-    void this.consumeSse(this.sseAbort.signal).catch((err: unknown) => {
+    const signal = this.sseAbort.signal;
+    void this.consumeSse(signal).catch((err: unknown) => {
       if ((err as { name?: string }).name === 'AbortError') return;
-      // eslint-disable-next-line no-console
       console.error('[viewer-manager] SSE error', err);
+    }).finally(() => {
+      if (this.sseAbort?.signal === signal) this.listeningToEvents = false;
     });
   }
 
   private async consumeSse(signal: AbortSignal): Promise<void> {
-    const url = `http://localhost:${this.port}/events`;
+    const url = viewerUrl(this.port, '/events');
     const res = await fetch(url, { signal, headers: { Accept: 'text/event-stream' } });
-    if (!res.body) return;
+    if (!res.body || signal.aborted) return;
+    this.listeningToEvents = true;
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
-    // eslint-disable-next-line no-constant-condition
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -200,7 +224,21 @@ export class ViewerManager {
     let parsed: { action?: string; expressId?: number; ifcType?: string };
     try {
       parsed = JSON.parse(payload) as typeof parsed;
-    } catch {
+    } catch (err) {
+      // Legitimately silent as a *control-flow* matter: the viewer's SSE
+      // stream carries frames this client does not model (and
+      // comment/keepalive lines). A frame we can't parse is one we don't act
+      // on — dropping it loses nothing, and the caller's contract (no throw)
+      // is unchanged. But it should not be silent as a *diagnostic* matter:
+      // warn once per session rather than once per frame, since this trigger
+      // is server-controlled and can repeat at frame frequency.
+      if (!this.sseParseWarned) {
+        this.sseParseWarned = true;
+        console.warn(
+          '[viewer-manager] SSE frame failed to parse as JSON; dropping it (further occurrences this session are suppressed)',
+          err,
+        );
+      }
       return;
     }
     if (parsed.action === 'picked' && typeof parsed.expressId === 'number') {
@@ -211,18 +249,36 @@ export class ViewerManager {
   private handlePicked(expressId: number, ifcType?: string): void {
     const model = this.resolveModel(this.modelId);
     let globalId: string | undefined;
+    // @raw-entity-enumeration-ok optional GlobalId enrichment for one source pick event, not a live entity enumeration
     if (model && model.store.entityIndex.byId.has(expressId)) {
       try {
         globalId = new EntityNode(model.store, expressId).globalId || undefined;
-      } catch {
+      } catch (err) {
+        // Legitimately silent as a *control-flow* matter: GlobalId is an
+        // optional enrichment of the selection event. Its absence is already
+        // representable (`undefined`) and the selection is still reported
+        // with expressId + ifcType — the caller's contract does not change.
+        // But it should not be silent as a *diagnostic* matter: warn once
+        // per session rather than once per pick, since picks are
+        // viewer-client controlled and can repeat quickly.
+        if (!this.globalIdWarned) {
+          this.globalIdWarned = true;
+          console.warn(
+            '[viewer-manager] globalId enrichment failed; reporting selection without globalId (further occurrences this session are suppressed)',
+            err,
+          );
+        }
         globalId = undefined;
       }
     }
-    this.currentSelection = [{ expressId, ifcType, globalId }];
+    this.publishSelection([{ expressId, ifcType, globalId }], model);
+  }
+
+  private publishSelection(selection: SelectionEvent[], model: LoadedModel | null): void {
+    this.currentSelection = selection;
     for (const listener of this.listeners) {
       try { listener(this.currentSelection, model); }
       catch (err) {
-        // eslint-disable-next-line no-console
         console.error('[viewer-manager] listener error', err);
       }
     }

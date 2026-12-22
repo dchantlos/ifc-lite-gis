@@ -10,112 +10,121 @@
  *   toast.error('Export failed');
  */
 
-import { useState, useEffect, useCallback, useRef } from 'react';
-import { Check, AlertCircle, Download, X } from 'lucide-react';
+import { useSyncExternalStore } from 'react';
+import { Check, AlertCircle, Info, X } from 'lucide-react';
+import { Button } from './button';
 import { cn } from '@/lib/utils';
-
-// ─── Store (vanilla, framework-agnostic) ─────────────────────────────────
-
-interface Toast {
-  id: number;
-  type: 'success' | 'error' | 'info';
-  message: string;
-}
-
-type Listener = () => void;
-
-let nextId = 0;
-let toasts: Toast[] = [];
-const listeners = new Set<Listener>();
-
-function notify() {
-  for (const l of listeners) l();
-}
-
-function addToast(type: Toast['type'], message: string, durationMs = 3000) {
-  const id = nextId++;
-  toasts = [...toasts, { id, type, message }];
-  notify();
-  setTimeout(() => {
-    toasts = toasts.filter((t) => t.id !== id);
-    notify();
-  }, durationMs);
-}
-
-function dismiss(id: number) {
-  toasts = toasts.filter((t) => t.id !== id);
-  notify();
-}
-
-/** Imperative toast API */
-export const toast = {
-  success: (message: string) => addToast('success', message, 3000),
-  error: (message: string) => addToast('error', message, 5000),
-  info: (message: string) => addToast('info', message, 3000),
-};
+import { useTranslation } from '@/i18n';
+import { dismiss, getToasts, subscribeToasts, type Toast } from './toast-store';
+export { toast } from './toast-store';
 
 // ─── React Component ──────────────────────────────────────────────────────
 
-function useToasts(): Toast[] {
-  const [, setTick] = useState(0);
-  const tickRef = useRef(0);
-
-  useEffect(() => {
-    const listener = () => {
-      tickRef.current++;
-      setTick(tickRef.current);
-    };
-    listeners.add(listener);
-    return () => { listeners.delete(listener); };
-  }, []);
-
-  return toasts;
+export function useToastItems(): Toast[] {
+  return useSyncExternalStore(subscribeToasts, getToasts, getToasts);
 }
 
 const iconMap = {
   success: Check,
   error: AlertCircle,
-  info: Download,
+  info: Info,
 };
 
+/** Status by fill and words, never hue (IFClite): an error is the solid ink
+ *  strip, success an ink outline with its tick, info the plain card. */
 const colorMap = {
-  success: 'border-emerald-500/50 bg-emerald-50 dark:bg-emerald-950/80 text-emerald-800 dark:text-emerald-200',
-  error: 'border-red-500/50 bg-red-50 dark:bg-red-950/80 text-red-800 dark:text-red-200',
-  info: 'border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-800 dark:text-zinc-200',
+  success: 'border-foreground bg-card text-foreground',
+  error: 'border-foreground bg-foreground text-background',
+  info: 'border-line-strong bg-card text-foreground',
 };
 
-/** Mount this once at the app root (e.g. in App.tsx) */
-export function Toaster() {
-  const items = useToasts();
+export interface ToasterProps {
+  /**
+   * `fixed` (default) pins the stack to the browser viewport — the app
+   * shell's own mount (`App.tsx`, and the `/mcp` routes, which have no
+   * viewport panel to anchor to). `absolute` anchors it to the nearest
+   * positioned ancestor instead: the main viewer mounts one inside
+   * `ViewportContainer`'s own `relative` root (#5504, charter #5478 item
+   * 22) so toasts sit at the viewport's bottom-right, above the status bar,
+   * rather than the whole window's.
+   */
+  variant?: 'fixed' | 'absolute';
+}
 
-  const handleDismiss = useCallback((id: number) => dismiss(id), []);
-
-  if (items.length === 0) return null;
-
-  return (
-    <div className="fixed bottom-4 right-4 z-[9999] flex flex-col gap-2 pointer-events-none max-w-sm">
-      {items.map((t) => {
-        const Icon = iconMap[t.type];
-        return (
-          <div
-            key={t.id}
-            className={cn(
-              'pointer-events-auto flex items-center gap-2 border-2 px-3 py-2 shadow-lg',
-              'animate-in slide-in-from-bottom-2 fade-in-0 duration-200',
-              colorMap[t.type],
-            )}
+/** Shared rows for the app anchor and modal-owned notice shelf (#9875). */
+export function ToastMessages({ items, insideDialog = false }: { items: Toast[]; insideDialog?: boolean }) {
+  const { t } = useTranslation();
+  const renderItem = (item: Toast) => {
+    const Icon = iconMap[item.type];
+    const actions = Array.isArray(item.action) ? item.action : item.action ? [item.action] : [];
+    return (
+      <div
+        key={item.id}
+        data-toast-seq={item.seq}
+        // The error row is an ink fill: its buttons take the paper focus ring (index.css).
+        data-ink-surface={item.type === 'error' ? '' : undefined}
+        className={cn(
+          'pointer-events-auto flex items-center gap-2 border px-3 py-2',
+          'animate-in slide-in-from-bottom-2 fade-in-0 duration-200',
+          colorMap[item.type],
+        )}
+      >
+        <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+        <span className="font-mono text-xs flex-1 min-w-0 break-words">{item.message}</span>
+        {item.count > 1 && (
+          <span className="shrink-0 text-2xs font-semibold tabular-nums opacity-70" aria-hidden="true">
+            ×{item.count}
+          </span>
+        )}
+        {actions.map((action) => (
+          <Button key={action.label} size="sm" variant="link"
+            onClick={() => {
+              action.onClick();
+              if (action.dismiss !== false) dismiss(item.id);
+            }}
+            className="shrink-0 min-h-6 rounded-sm px-1 text-xs font-semibold text-inherit underline underline-offset-2 hover:bg-current/15"
           >
-            <Icon className="h-4 w-4 shrink-0" />
-            <span className="text-xs font-medium flex-1 min-w-0">{t.message}</span>
-            <button
-              onClick={() => handleDismiss(t.id)}
-              className="shrink-0 p-0.5 rounded-sm hover:bg-black/10 dark:hover:bg-white/10"
-            >
-              <X className="h-3 w-3" />
-            </button>
-          </div>
-        );
-      })}
+            {action.label}
+          </Button>
+        ))}
+        <button
+          onClick={() => dismiss(item.id)}
+          aria-label={t('viewerShell.toast.dismiss')}
+          className="shrink-0 min-h-6 min-w-6 p-0.5 rounded-sm hover:bg-current/15"
+        >
+          <X className="h-3 w-3" aria-hidden="true" />
+        </button>
+      </div>
+    );
+  };
+
+  return <>
+      <div role={insideDialog ? undefined : 'alert'} aria-live={insideDialog ? 'assertive' : undefined} aria-atomic="false" className="flex flex-col-reverse gap-2 pb-2 empty:pb-0">
+        {items.filter((item) => item.type === 'error').map(renderItem)}
+      </div>
+      {/* A toast row contains block elements, which cannot be children of output. */}
+      <div role={insideDialog ? undefined : 'status'} aria-live="polite" className="flex flex-col-reverse gap-2">
+        {items.filter((item) => item.type !== 'error').map(renderItem)}
+      </div>
+  </>;
+}
+
+/**
+ * Mount once per anchor (app root by default, or a `relative` viewport
+ * container — see {@link ToasterProps.variant}). Both live regions stay
+ * mounted while empty so the first toast is announced; errors go to the
+ * assertive `alert` region. Each region shows its newest toast on top.
+ * Mount only ONE live instance at a time: every `Toaster` reads the same
+ * module-level store, so two mounted together would render every toast twice.
+ */
+export function Toaster({ variant = 'fixed' }: ToasterProps = {}) {
+  const items = useToastItems().filter((item) => !item.dialogId);
+  return (
+    <div data-toast-anchor className={cn(
+      'bottom-4 right-4 z-(--z-toast) flex flex-col pointer-events-none max-w-sm',
+      variant === 'absolute' ? 'absolute' : 'fixed',
+    )}>
+      <ToastMessages items={items} />
     </div>
   );
 }

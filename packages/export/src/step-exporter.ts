@@ -9,131 +9,87 @@
  * Supports applying property and root attribute mutations before export.
  */
 
-import type { IfcDataStore, IfcAttributeValue } from '@ifc-lite/parser';
-import {
-  EntityExtractor,
-  generateHeader,
-  getAttributeNames,
-  serializeValue,
-  ref,
-  type MapConversion,
-  type ProjectedCRS,
-} from '@ifc-lite/parser';
+import { finishStepConversion } from './schema-converter-step-finish.js';
+import { hasGeorefEdits, IFC2X3_GEOREF_REFUSAL } from './step-coordinate-options.js';
+import type { IfcDataStore, IfcSourceHeader } from '@ifc-lite/parser';
+import { EntityExtractor, parseSourceHeader } from '@ifc-lite/parser';
 import type { MutablePropertyView } from '@ifc-lite/mutations';
-import type { PropertySet, QuantitySet } from '@ifc-lite/data';
-import { generateIfcGuid } from '@ifc-lite/encoding';
-import { collectReferencedEntityIds, getVisibleEntityIds, collectStyleEntities } from './reference-collector.js';
-import { convertStepLine, needsConversion, type IfcSchemaVersion } from './schema-converter.js';
+import { fileSchemaIdentifier } from '@ifc-lite/data';
+import { needsConversion, type IfcSchemaVersion } from './schema-converter.js';
+import { getCompleteEntityIndex, getMaxExpressId } from './entity-iteration.js';
+import { createSourceRefReader } from './source-ref-bounds.js';
+import { writeSourceEntityLines } from './step-source-iteration.js';
+import { writeOverlayCreatedEntities } from './step-overlay-entities.js';
+import { convertAppendedLines, generatePropertyAndQuantitySetEntities } from './step-property-sets.js';
 import {
-  escapeStepString,
-  toStepReal,
-  quantityTypeToIfcType,
-  serializePropertyValue,
-  serializeAttributeValue,
-  serializeStepArgs,
-  serializeStepValue,
-  splitTopLevelArgs,
-  splitTopLevelStepArguments,
-} from './step-serialization.js';
+  allocatedExpressId,
+  resolveFallbackOwnerHistoryRef,
+  type OwnerHistoryCache,
+  type PropertySetContext,
+} from './step-property-set-readers.js';
+import { type GeorefContext } from './step-georeferencing.js';
+import { collectModifications, type CollectionContext } from './step-collection.js';
+import { normalizeCoordinateMetadata } from './step-map-unit-normalization.js';
+import { normalizeMapGeometry } from './step-map-transform.js';
+import { reportStepExportProgress } from './step-export-progress.js';
+import { assembleExportResult } from './step-header.js';
+import { applySourceLineMutations } from './step-attribute-mutations.js';
+import { trySourceSave } from './step-source-save.js';
 
 /**
- * Options for STEP export
+ * The export vocabulary lives in `step-export-types.ts` (#2475). Re-exported
+ * here, unchanged, so that the package entry point and the seven sibling
+ * modules that import `ExportPass` / `SourceLineMutations` from this file
+ * carry on doing exactly that -- the split moved declarations, not call sites.
  */
-export interface StepExportOptions {
-  /** IFC schema version for the output file (any version, will convert if needed) */
-  schema: 'IFC2X3' | 'IFC4' | 'IFC4X3' | 'IFC5';
-  /** File description */
-  description?: string;
-  /** Author name */
-  author?: string;
-  /** Organization name */
-  organization?: string;
-  /** Application name (defaults to 'ifc-lite') */
-  application?: string;
-  /** Output filename */
-  filename?: string;
+export type {
+  StepExportOptions,
+  StepExportProgress,
+  StepExportResult,
+  SourceLineMutations,
+  ExportPass,
+} from './step-export-types.js';
+// Only the three this file's own body still names. `StepExportProgress` and
+// `SourceLineMutations` are re-exported above but never referenced here, and
+// importing them too raises TS6196 under --noUnusedLocals.
+import type { StepExportOptions, StepExportResult, ExportPass } from './step-export-types.js';
+import { buildExportPass } from './step-pass-builder.js';
+import { evaluateOmissionPredicates } from './step-omission-predicates.js';
+import { noteBoundariesLeftOut } from './schema-converter-space-boundary.js';
+import { isGeometryEntity } from './step-geometry-types.js';
+import {
+  buildSourceIterationContext,
+  buildOverlayEntitiesContext,
+} from './step-export-contexts.js';
 
-  /** Include original geometry entities (default: true) */
-  includeGeometry?: boolean;
-  /** Include property sets (default: true) */
-  includeProperties?: boolean;
-  /** Include quantity sets (default: true) */
-  includeQuantities?: boolean;
-  /** Include relationships (default: true) */
-  includeRelationships?: boolean;
-
-  /** Apply mutations from MutablePropertyView (default: true if provided) */
-  applyMutations?: boolean;
-  /** Only export entities with mutations (delta export) */
-  deltaOnly?: boolean;
-
-  /** Only export entities currently visible in the viewer */
-  visibleOnly?: boolean;
-  /** Hidden entity IDs (local expressIds) — required when visibleOnly is true */
-  hiddenEntityIds?: Set<number>;
-  /** Isolated entity IDs (local expressIds, null = no isolation active) */
-  isolatedEntityIds?: Set<number> | null;
-
-  /** Georeferencing mutations to apply (IfcProjectedCRS / IfcMapConversion edits) */
-  georefMutations?: {
-    projectedCRS?: Partial<ProjectedCRS>;
-    mapConversion?: Partial<MapConversion>;
-  };
-
-  /** Progress callback for async export */
-  onProgress?: (progress: StepExportProgress) => void;
-}
-
-/**
- * Progress information during STEP export
- */
-export interface StepExportProgress {
-  /** Current phase of export */
-  phase: 'preparing' | 'entities' | 'assembling';
-  /** Progress 0-1 */
-  percent: number;
-  /** Number of entities processed so far */
-  entitiesProcessed: number;
-  /** Total entities to process */
-  entitiesTotal: number;
-}
-
-/**
- * Result of STEP export
- */
-export interface StepExportResult {
-  /** STEP file content as bytes (avoids V8 string length limit for large files) */
-  content: Uint8Array;
-  /** Statistics about the export */
-  stats: {
-    /** Total entities exported */
-    entityCount: number;
-    /** New entities created for mutations */
-    newEntityCount: number;
-    /** Entities modified by mutations */
-    modifiedEntityCount: number;
-    /** File size in bytes */
-    fileSize: number;
-  };
-}
-
-/**
- * IFC STEP file exporter
- */
+/** IFC STEP file exporter. */
 export class StepExporter {
   private dataStore: IfcDataStore;
   private mutationView: MutablePropertyView | null;
-  private nextExpressId: number;
+  private nextExpressId = 1;
   private entityExtractor: EntityExtractor | null;
+  /**
+   * The owner-history memos the property-set and quantity-set generators read.
+   *
+   * Owned here and handed to `step-property-set-readers.ts` BY REFERENCE rather than
+   * stored on its context: the reset below is an `export()`-level statement,
+   * and the comment there is where "per export, not per exporter" is argued.
+   * Moving the storage into a per-export context would make that reset
+   * implicit — the same invariant, in a place nothing says it (#2475 step 2b).
+   */
+  private ownerHistory: OwnerHistoryCache = { fallbackRef: undefined, byEntity: new Map() };
+  /**
+   * "Can this record's line actually be read out of this store's source?"
+   * (`source-ref-bounds.ts`, #2491). Built once — `dataStore` is assigned in
+   * the constructor and never reassigned — so the gates outside `export`'s
+   * closure share one predicate instead of rebuilding it per call.
+   */
+  private isReadableSourceRef: ReturnType<typeof createSourceRefReader>;
 
   constructor(dataStore: IfcDataStore, mutationView?: MutablePropertyView) {
     this.dataStore = dataStore;
+    this.isReadableSourceRef = createSourceRefReader(dataStore.source);
     this.mutationView = mutationView || null;
-    const maxExisting = this.findMaxExpressId();
-    const overlayWatermark = typeof mutationView?.peekNextExpressId === 'function'
-      ? mutationView.peekNextExpressId() - 1
-      : 0;
-    this.nextExpressId = Math.max(maxExisting, overlayWatermark) + 1;
     this.entityExtractor = dataStore.source ? new EntityExtractor(dataStore.source) : null;
   }
 
@@ -141,529 +97,168 @@ export class StepExporter {
    * Export to STEP format
    */
   export(options: StepExportOptions): StepExportResult {
-    const entities: string[] = [];
-    let newEntityCount = 0;
-    let modifiedEntityCount = 0;
+    if (options.normalizeMapGeometry) {
+      throw new Error('Map geometry normalization requires exportAsync().');
+    }
+    const prepared = this.preparePass(options);
+    return 'result' in prepared ? prepared.result : assembleExportResult(prepared.pass);
+  }
+
+  private preparePass(options: StepExportOptions): { pass: ExportPass } | { result: StepExportResult } {
+    const sourceSave = trySourceSave(this.dataStore, this.mutationView, options);
+    if (sourceSave) return { result: sourceSave };
+    const overlayNextId = this.mutationView?.peekNextExpressId?.() ?? 1;
+    this.nextExpressId = Math.max(this.findMaxExpressId() + 1, overlayNextId);
+
+    // Both owner-history caches are per-EXPORT, not per-exporter: they now
+    // depend on `willBeEmitted`, which depends on this call's options. Reusing
+    // one exporter for a `visibleOnly` export and then a full one would
+    // otherwise answer the second from the first one's closure.
+    this.ownerHistory.fallbackRef = undefined;
+    this.ownerHistory.byEntity.clear();
 
     // Determine target schema from options, source schema from data store
     const schema = options.schema || (this.dataStore.schemaVersion as IfcSchemaVersion) || 'IFC4';
     const sourceSchema = (this.dataStore.schemaVersion as IfcSchemaVersion) || 'IFC4';
     const converting = needsConversion(sourceSchema, schema);
 
-    if (
-      schema === 'IFC2X3' &&
-      options.applyMutations !== false &&
-      options.georefMutations &&
-      (
-        Object.keys(options.georefMutations.projectedCRS ?? {}).length > 0 ||
-        Object.keys(options.georefMutations.mapConversion ?? {}).length > 0
-      )
-    ) {
-      throw new Error('Georeferencing creation and editing requires IFC4 or newer. IFC2X3 does not support IfcProjectedCRS or IfcMapConversion.');
+    // Read ONCE, here, and consumed everywhere below instead of re-spelling
+    // `options.applyMutations !== false` per site. `options` is the caller's
+    // object and this export re-enters it dozens of times; an accessor that
+    // answered differently on the second read would have let the effective
+    // index be built WITH the overlay while a later guard — including the
+    // relationship-filter precondition — decided there was none. Reading each
+    // option that feeds that precondition exactly once makes the two agree by
+    // construction rather than by every site happening to spell it the same
+    // way (adversarial review of #2668's replacement gate).
+    const applyMutations = options.applyMutations !== false;
+    // Same, for the other option the precondition reads. `isGeometryExcluded`
+    // below and both output passes' own geometry skips consume this one const,
+    // so "the gate thinks geometry is included while the predicate thinks it is
+    // excluded" is not a state this export can reach.
+    const excludeGeometry = options.includeGeometry === false;
+
+    if (schema === 'IFC2X3' && applyMutations && hasGeorefEdits(options.georefMutations)) {
+      throw new Error(IFC2X3_GEOREF_REFUSAL);
     }
 
-    // Generate header
-    const header = generateHeader({
+    // Round-trip header fidelity: prefer the verbatim source HEADER fields so
+    // a re-export reproduces the original FILE_DESCRIPTION items + exact
+    // FILE_SCHEMA token instead of a fresh ifc-lite header. The parser stores
+    // `sourceHeader`; fall back to parsing the (always-present) source bytes so
+    // cache-restored stores — which don't carry `sourceHeader` — still work.
+    const sourceHeader: IfcSourceHeader | undefined =
+      this.dataStore.sourceHeader
+      ?? (this.dataStore.source.byteLength > 0
+        ? parseSourceHeader(this.dataStore.source)
+        : undefined);
+
+    // Preserve the exact FILE_SCHEMA identifier (e.g. IFC4X3_ADD2) only when we
+    // are NOT converting schemas; otherwise declare the target family's file
+    // identifier (IFC4X3 is written as IFC4X3_ADD2, #5351).
+    const schemaToken: string =
+      !converting && sourceHeader?.schemaIdentifiers?.[0]
+        ? sourceHeader.schemaIdentifiers[0]
+        : fileSchemaIdentifier(schema);
+
+    // The one construction site for the state this export shares across its
+    // seven phases, built in `step-pass-builder.ts` (#2475). `ExportPass` in
+    // `step-export-types.ts` says what belongs on it and what deliberately
+    // does not.
+    //
+    // What comes back is the object the phases below MUTATE -- notably
+    // `collectModifications`, which fills in the `allowedEntityIds` /
+    // `hiddenProductIds` that the pass's own predicates close over. Do not
+    // copy it; `step-pass-builder.test.ts` is what stops that.
+    const pass: ExportPass = buildExportPass({
+      dataStore: this.dataStore,
+      mutationView: this.mutationView,
+      isGeometryEntity,
+      options,
       schema,
-      description: options.description || 'Exported from ifc-lite',
-      author: options.author || '',
-      organization: options.organization || '',
-      application: options.application || 'ifc-lite',
-      filename: options.filename || 'export.ifc',
+      sourceSchema,
+      converting,
+      applyMutations,
+      excludeGeometry,
+      sourceHeader,
+      schemaToken,
     });
 
-    // Collect entities that need to be modified or created
-    const modifiedEntities = new Set<number>();
-    const modifiedPsets = new Map<number, Set<string>>(); // entityId -> psetNames being modified
-    const modifiedAttributes = new Map<number, Map<string, string>>();
-    const newPropertySets: Array<{ entityId: number; psets: PropertySet[] }> = [];
-    const newQuantitySets: Array<{ entityId: number; qsets: QuantitySet[] }> = [];
-    const typeOwnedPsetNamesByEntity = new Map<number, Set<string>>();
-    const typeOwnedPsetIdsByEntity = new Map<number, number[]>();
-    const rewrittenEntityIds = new Set<number>();
-    const rewrittenEntityLines = new Map<number, string>();
+    // Visible-only closure, overlay mutation grouping, and georeferencing
+    // edits — everything `pass` needs before the omission predicates below,
+    // and before the output passes that consume them, can run (#2475, the
+    // collection block).
+    const notFullSourceExport = options.deltaOnly || converting || (schema !== 'IFC4' && schema !== 'IFC4X3');
+    if (notFullSourceExport && (options.normalizeMapUnitsToMetres || options.normalizeVerticalDatumToEgm2008)) {
+      throw new Error('Map-unit and vertical datum normalization require a full export to the source IFC4 or IFC4X3 schema.');
+    }
+    if (options.normalizeMapGeometry && (notFullSourceExport || excludeGeometry)) {
+      throw new Error('Map geometry normalization requires a full geometry export to the source IFC4 or IFC4X3 schema.');
+    }
+    collectModifications(pass, options, applyMutations, this.collectionContext());
+    // Edited source style assignments reach the D57 flatten before any styled item is written (#7801).
+    pass.styleFlatten?.noteEdited(this.dataStore, (id, text, type) => { const t = applySourceLineMutations(this.mutationView, id, text, type, pass.modifiedAttributes.get(id), pass.sourceSchema, pass.overlayActive).text; return t === text ? null : t; });
+    noteBoundariesLeftOut(pass, this.dataStore); // #11457, before any record is converted
 
-    // Track property set IDs and relationship IDs to skip
-    const skipPropertySetIds = new Set<number>();
-    const skipRelationshipIds = new Set<number>();
+    // Which ids this export may still NAME, now that the collection phase has
+    // decided which ids it is WRITING (#2475). Must stay here, between those
+    // two -- see `step-omission-predicates.ts` for why the position is load
+    // bearing rather than stylistic.
+    const omission = evaluateOmissionPredicates(
+      pass,
+      options,
+      applyMutations,
+      excludeGeometry,
+      this.mutationView,
+    );
+    // A deltaOnly export with nothing to say is already finished.
+    if (omission.kind === 'short-circuit') return { result: omission.result };
+    const { isOmittedFromOutput, mayNameOmittedRefs } = omission; pass.styleFlatten?.retainGrids((id) => !isOmittedFromOutput(id));
 
-    // Process mutations if we have a mutation view
-    if (this.mutationView && (options.applyMutations !== false)) {
-      const mutations = this.mutationView.getMutations();
-
-      // Group mutations by entity, separating property vs quantity mutations
-      const entityPropMutations = new Map<number, Set<string>>();
-      const entityQuantMutations = new Map<number, Set<string>>();
-      for (const mutation of mutations) {
-        if (mutation.type === 'UPDATE_ATTRIBUTE' && mutation.attributeName) {
-          modifiedEntities.add(mutation.entityId);
-          if (!modifiedAttributes.has(mutation.entityId)) {
-            modifiedAttributes.set(mutation.entityId, new Map());
-          }
-          modifiedAttributes.get(mutation.entityId)!.set(
-            mutation.attributeName,
-            mutation.newValue == null ? '' : String(mutation.newValue),
-          );
-          continue;
-        }
-
-        if (!mutation.psetName) continue;
-
-        const isQuantity = mutation.type === 'CREATE_QUANTITY' || mutation.type === 'UPDATE_QUANTITY' || mutation.type === 'DELETE_QUANTITY';
-        const targetMap = isQuantity ? entityQuantMutations : entityPropMutations;
-
-        if (!targetMap.has(mutation.entityId)) {
-          targetMap.set(mutation.entityId, new Set());
-        }
-        targetMap.get(mutation.entityId)!.add(mutation.psetName);
-      }
-
-      // Build a reverse index of IfcRelDefinesByProperties → (relId, psetId)
-      // pairs keyed on each related entity. The two property/quantity loops
-      // below previously walked every entity in `entityIndex.byId` per
-      // modified entity (O(E·N)); the index keeps the per-entity step
-      // O(K) where K is the number of rels referencing that entity.
-      const relDefinesByEntity = this.buildRelDefinesByPropertiesIndex();
-
-      // Collect modified property sets and find original psets to skip
-      for (const [entityId, psetNames] of entityPropMutations) {
-        modifiedEntities.add(entityId);
-        modifiedPsets.set(entityId, psetNames);
-        modifiedEntityCount++;
-
-        // Get the FULL mutated property sets for this entity (merged base + mutations)
-        const allPsets = this.mutationView.getForEntity(entityId);
-        const relevantPsets = allPsets.filter((pset: PropertySet) => psetNames.has(pset.name));
-        const relDefinedPsetNames = new Set<string>();
-
-        if (relevantPsets.length > 0) {
-          newPropertySets.push({ entityId, psets: relevantPsets });
-        }
-
-        // Find original property set IDs and relationship IDs to skip — look
-        // up only the IfcRelDefinesByProperties rels that reference this entity.
-        const rels = relDefinesByEntity.get(entityId);
-        if (rels) {
-          for (const { relId, psetId: relatedPsetId } of rels) {
-            // Check if this pset is one we're modifying
-            const psetName = this.getPropertySetName(relatedPsetId);
-            if (psetName) {
-              relDefinedPsetNames.add(psetName);
-            }
-            if (psetName && psetNames.has(psetName)) {
-              skipRelationshipIds.add(relId);
-              skipPropertySetIds.add(relatedPsetId);
-              // Also skip the individual properties in this pset
-              const propIds = this.getPropertyIdsInSet(relatedPsetId);
-              for (const propId of propIds) {
-                skipPropertySetIds.add(propId);
-              }
-            }
-          }
-        }
-
-        if (this.isTypeEntity(entityId)) {
-          const typeOwnedPsetIds = this.getTypeOwnedHasPropertySetIds(entityId);
-          const typeOwnedAffected = new Set<string>();
-
-          for (const psetId of typeOwnedPsetIds) {
-            const psetName = this.getPropertySetName(psetId);
-            if (!psetName || !psetNames.has(psetName)) continue;
-            typeOwnedAffected.add(psetName);
-            skipPropertySetIds.add(psetId);
-            const propIds = this.getPropertyIdsInSet(psetId);
-            for (const propId of propIds) {
-              skipPropertySetIds.add(propId);
-            }
-          }
-
-          for (const psetName of psetNames) {
-            if (!relDefinedPsetNames.has(psetName)) {
-              typeOwnedAffected.add(psetName);
-            }
-          }
-
-          if (typeOwnedAffected.size > 0) {
-            typeOwnedPsetNamesByEntity.set(entityId, typeOwnedAffected);
-            typeOwnedPsetIdsByEntity.set(entityId, typeOwnedPsetIds);
-            rewrittenEntityIds.add(entityId);
-          }
-        }
-      }
-
-      // Collect modified quantity sets (only if quantities are included)
-      if (options.includeQuantities === false) entityQuantMutations.clear();
-      for (const [entityId, qsetNames] of entityQuantMutations) {
-        modifiedEntities.add(entityId);
-        if (!modifiedPsets.has(entityId)) modifiedEntityCount++;
-
-        const allQsets = this.mutationView.getQuantitiesForEntity(entityId);
-        const relevantQsets = allQsets.filter((qset: QuantitySet) => qsetNames.has(qset.name));
-
-        if (relevantQsets.length > 0) {
-          newQuantitySets.push({ entityId, qsets: relevantQsets });
-        }
-
-        // Skip original quantity set entities (IfcElementQuantity).
-        // Same per-entity index lookup as the property branch above.
-        const rels = relDefinesByEntity.get(entityId);
-        if (rels) {
-          for (const { relId, psetId: relatedPsetId } of rels) {
-            const qsetName = this.getElementQuantityName(relatedPsetId);
-            if (qsetName && qsetNames.has(qsetName)) {
-              skipRelationshipIds.add(relId);
-              skipPropertySetIds.add(relatedPsetId);
-              const quantIds = this.getPropertyIdsInSet(relatedPsetId);
-              for (const quantId of quantIds) {
-                skipPropertySetIds.add(quantId);
-              }
-            }
-          }
-        }
-      }
-
-      for (const [entityId] of modifiedAttributes) {
-        if (!entityPropMutations.has(entityId) && !entityQuantMutations.has(entityId)) {
-          modifiedEntityCount++;
-        }
-      }
+    // The owner history an IFC2X3 downgrade reuses for `$` OwnerHistory slots
+    // (#4686): the same surviving one the generated property sets fall back to.
+    if (converting && schema === 'IFC2X3') {
+      pass.slotFill.prefer(resolveFallbackOwnerHistoryRef(this.propertySetContext(), pass.willBeEmitted, pass.effective));
     }
 
-    // Process georeferencing mutations (only when applyMutations is enabled)
-    const newGeorefLines: string[] = [];
-    if (options.applyMutations !== false && options.georefMutations) {
-      const gm = options.georefMutations;
-      const existingCrsIds = this.dataStore.entityIndex.byType.get('IFCPROJECTEDCRS');
-      const existingMcIds = this.dataStore.entityIndex.byType.get('IFCMAPCONVERSION');
+    // Write every source-backed record this export keeps (#2475 step 2d),
+    // preceded — inside that call — by the shared-atom retention that decides
+    // which member atoms the skip sets may still drop.
+    writeSourceEntityLines(pass, options, mayNameOmittedRefs, isOmittedFromOutput, buildSourceIterationContext(this.dataStore, this.mutationView, () => this.propertySetContext()));
 
-      // Modify existing IfcProjectedCRS
-      if (gm.projectedCRS && existingCrsIds?.length) {
-        const entityId = existingCrsIds[0];
-        if (!modifiedAttributes.has(entityId)) {
-          modifiedAttributes.set(entityId, new Map());
-        }
-        const attrMap = modifiedAttributes.get(entityId)!;
-        const crs = gm.projectedCRS;
-        let changed = false;
-        if (crs.name !== undefined) { attrMap.set('Name', String(crs.name)); changed = true; }
-        if (crs.description !== undefined) { attrMap.set('Description', String(crs.description)); changed = true; }
-        if (crs.geodeticDatum !== undefined) { attrMap.set('GeodeticDatum', String(crs.geodeticDatum)); changed = true; }
-        if (crs.verticalDatum !== undefined) { attrMap.set('VerticalDatum', String(crs.verticalDatum)); changed = true; }
-        if (crs.mapProjection !== undefined) { attrMap.set('MapProjection', String(crs.mapProjection)); changed = true; }
-        if (crs.mapZone !== undefined) { attrMap.set('MapZone', String(crs.mapZone)); changed = true; }
-        if (crs.mapUnit !== undefined) {
-          const mapUnitRef = this.resolveMapUnitReference(String(crs.mapUnit), newGeorefLines);
-          attrMap.set('MapUnit', `#${mapUnitRef}`);
-          changed = true;
-        }
-        if (changed && !modifiedEntities.has(entityId)) {
-          modifiedEntities.add(entityId);
-          modifiedEntityCount++;
-        }
-      }
+    // Generated property/quantity sets and the type-object `HasPropertySets`
+    // rewrite that resolves against them, in that one order (#2475 steps 2b
+    // and 2c). `pass.rewrittenEntityLines`, this call's output, is flushed
+    // just below — after the quantity-set loop inside it, as it always was.
+    const generatedSetsStart = pass.entities.length;
+    generatePropertyAndQuantitySetEntities(pass, options, this.propertySetContext(), mayNameOmittedRefs, isOmittedFromOutput);
+    const generatedSetsEnd = pass.entities.length;
 
-      // Modify existing IfcMapConversion
-      if (gm.mapConversion && existingMcIds?.length) {
-        const entityId = existingMcIds[0];
-        if (!modifiedAttributes.has(entityId)) {
-          modifiedAttributes.set(entityId, new Map());
-        }
-        const attrMap = modifiedAttributes.get(entityId)!;
-        const mc = gm.mapConversion;
-        let changed = false;
-        if (mc.eastings !== undefined) { attrMap.set('Eastings', String(mc.eastings)); changed = true; }
-        if (mc.northings !== undefined) { attrMap.set('Northings', String(mc.northings)); changed = true; }
-        if (mc.orthogonalHeight !== undefined) { attrMap.set('OrthogonalHeight', String(mc.orthogonalHeight)); changed = true; }
-        if (mc.xAxisAbscissa !== undefined) { attrMap.set('XAxisAbscissa', String(mc.xAxisAbscissa)); changed = true; }
-        if (mc.xAxisOrdinate !== undefined) { attrMap.set('XAxisOrdinate', String(mc.xAxisOrdinate)); changed = true; }
-        if (mc.scale !== undefined) { attrMap.set('Scale', String(mc.scale)); changed = true; }
-        if (changed && !modifiedEntities.has(entityId)) {
-          modifiedEntities.add(entityId);
-          modifiedEntityCount++;
-        }
-      }
+    // The rewritten type-object lines, then the new georeferencing entities
+    // (IfcProjectedCRS, IfcMapConversion), through the one emit path every
+    // appended record takes, so a converting export converts them (#7682).
+    pass.entities.push(...convertAppendedLines(pass, options, [...pass.rewrittenEntityLines.values()]));
+    const appendedStart = pass.entities.length;
+    pass.entities.push(...convertAppendedLines(pass, options, pass.newGeorefLines));
 
-      // CREATE new georef entities when file has none
-      if (gm.projectedCRS && !existingCrsIds?.length) {
-        const crs = gm.projectedCRS;
-        const crsId = this.nextExpressId++;
-        // IfcProjectedCRS(Name, Description, GeodeticDatum, VerticalDatum, MapProjection, MapZone, MapUnit)
-        const name = crs.name ? `'${escapeStepString(String(crs.name))}'` : '$';
-        const desc = crs.description ? `'${escapeStepString(String(crs.description))}'` : '$';
-        const datum = crs.geodeticDatum ? `'${escapeStepString(String(crs.geodeticDatum))}'` : '$';
-        const vDatum = crs.verticalDatum ? `'${escapeStepString(String(crs.verticalDatum))}'` : '$';
-        const proj = crs.mapProjection ? `'${escapeStepString(String(crs.mapProjection))}'` : '$';
-        const zone = crs.mapZone ? `'${escapeStepString(String(crs.mapZone))}'` : '$';
-        const mapUnitRef = crs.mapUnit
-          ? `#${this.resolveMapUnitReference(String(crs.mapUnit), newGeorefLines)}`
-          : '$';
-        newGeorefLines.push(`#${crsId}=IFCPROJECTEDCRS(${name},${desc},${datum},${vDatum},${proj},${zone},${mapUnitRef});`);
-        newEntityCount++;
+    // Add overlay-created entities (store.addEntity / mutationView.createEntity),
+    // applying the same filters as the source-iteration pass (#2475 step 2e).
+    writeOverlayCreatedEntities(
+      pass,
+      options,
+      excludeGeometry,
+      applyMutations,
+      mayNameOmittedRefs,
+      isOmittedFromOutput,
+      buildOverlayEntitiesContext(this.dataStore, this.mutationView),
+    );
 
-        // Find IfcGeometricRepresentationContext as SourceCRS for MapConversion
-        const contextId = this.findPreferredGeometricRepresentationContextId();
-
-        if (contextId) {
-          const mc = gm.mapConversion || {};
-          const mcId = this.nextExpressId++;
-          const eastings = toStepReal(Number(mc.eastings) || 0);
-          const northings = toStepReal(Number(mc.northings) || 0);
-          const height = toStepReal(Number(mc.orthogonalHeight) || 0);
-          const abscissa = mc.xAxisAbscissa !== undefined ? toStepReal(Number(mc.xAxisAbscissa)) : '$';
-          const ordinate = mc.xAxisOrdinate !== undefined ? toStepReal(Number(mc.xAxisOrdinate)) : '$';
-          const scale = mc.scale !== undefined ? toStepReal(Number(mc.scale)) : '$';
-          // IfcMapConversion(SourceCRS, TargetCRS, Eastings, Northings, OrthogonalHeight, XAxisAbscissa, XAxisOrdinate, Scale)
-          newGeorefLines.push(`#${mcId}=IFCMAPCONVERSION(#${contextId},#${crsId},${eastings},${northings},${height},${abscissa},${ordinate},${scale});`);
-          newEntityCount++;
-        } else {
-          console.warn('[StepExporter] Cannot create IfcMapConversion: no IfcGeometricRepresentationContext found in source file');
-        }
-      } else if (gm.mapConversion && !existingMcIds?.length && existingCrsIds?.length) {
-        // CRS exists but no MapConversion — create just the conversion
-        const contextId = this.findPreferredGeometricRepresentationContextId();
-        if (contextId) {
-          const mc = gm.mapConversion;
-          const mcId = this.nextExpressId++;
-          const eastings = toStepReal(Number(mc.eastings) || 0);
-          const northings = toStepReal(Number(mc.northings) || 0);
-          const height = toStepReal(Number(mc.orthogonalHeight) || 0);
-          const abscissa = mc.xAxisAbscissa !== undefined ? toStepReal(Number(mc.xAxisAbscissa)) : '$';
-          const ordinate = mc.xAxisOrdinate !== undefined ? toStepReal(Number(mc.xAxisOrdinate)) : '$';
-          const scale = mc.scale !== undefined ? toStepReal(Number(mc.scale)) : '$';
-          newGeorefLines.push(`#${mcId}=IFCMAPCONVERSION(#${contextId},#${existingCrsIds[0]},${eastings},${northings},${height},${abscissa},${ordinate},${scale});`);
-          newEntityCount++;
-        } else {
-          console.warn('[StepExporter] Cannot create IfcMapConversion: no IfcGeometricRepresentationContext found in source file');
-        }
-      }
-    }
-
-    // If delta only, only export modified entities. Overlay-created entities
-    // also count — without this, `createEntity()`-only edits would silently
-    // drop out of delta exports.
-    const overlayNewEntityCount = (
-      this.mutationView
-      && options.applyMutations !== false
-      && typeof this.mutationView.getNewEntities === 'function'
-    ) ? this.mutationView.getNewEntities().length : 0;
-    // Georef-only deltas (newGeorefLines populated but no entity changes) must
-    // still produce a non-empty DATA section.
-    if (
-      options.deltaOnly
-      && modifiedEntities.size === 0
-      && overlayNewEntityCount === 0
-      && newGeorefLines.length === 0
-    ) {
-      const emptyContent = new TextEncoder().encode(header + 'DATA;\nENDSEC;\nEND-ISO-10303-21;\n');
-      return {
-        content: emptyContent,
-        stats: {
-          entityCount: 0,
-          newEntityCount: 0,
-          modifiedEntityCount: 0,
-          fileSize: emptyContent.byteLength,
-        },
-      };
-    }
-
-    // Build visible-only closure if requested
-    let allowedEntityIds: Set<number> | null = null;
-    if (options.visibleOnly && this.dataStore.source) {
-      const { roots, hiddenProductIds } = getVisibleEntityIds(
-        this.dataStore,
-        options.hiddenEntityIds ?? new Set(),
-        options.isolatedEntityIds ?? null,
-      );
-      allowedEntityIds = collectReferencedEntityIds(
-        roots,
-        this.dataStore.source,
-        this.dataStore.entityIndex.byId,
-        hiddenProductIds,
-      );
-      // Second pass: collect IFCSTYLEDITEM entities that reference included
-      // geometry. Styled items reference geometry items but nothing references
-      // them back, so the forward closure misses them.
-      collectStyleEntities(
-        allowedEntityIds,
-        this.dataStore.source,
-        this.dataStore.entityIndex,
-      );
-    }
-
-    // Export original entities from source buffer, SKIPPING modified property sets
-    if (!options.deltaOnly && this.dataStore.source) {
-      const decoder = new TextDecoder();
-      const source = this.dataStore.source;
-
-      // Extract existing entities from source
-      const overlayActive = !!this.mutationView && (options.applyMutations !== false);
-      for (const [expressId, entityRef] of this.dataStore.entityIndex.byId) {
-        // Skip entities deleted via the overlay (only when mutations are applied)
-        if (overlayActive && typeof this.mutationView!.isDeleted === 'function' && this.mutationView!.isDeleted(expressId)) {
-          continue;
-        }
-
-        // Skip overlay-only entities — emitted by the new-entities pass below
-        if (entityRef.byteLength === 0 || entityRef.byteOffset < 0) {
-          continue;
-        }
-
-        // Skip entities outside the visible closure
-        if (allowedEntityIds !== null && !allowedEntityIds.has(expressId)) {
-          continue;
-        }
-
-        // Skip property sets/relationships that are being replaced
-        if (skipPropertySetIds.has(expressId) || skipRelationshipIds.has(expressId)) {
-          continue;
-        }
-
-        // Skip type entities whose HasPropertySets attribute will be rewritten
-        if (rewrittenEntityIds.has(expressId)) {
-          continue;
-        }
-
-        // Skip if we're only doing geometry or specific types
-        const entityType = entityRef.type.toUpperCase();
-
-        // Skip geometry if not included
-        if (options.includeGeometry === false && this.isGeometryEntity(entityType)) {
-          continue;
-        }
-
-        // Get original entity text
-        const entityText = decoder.decode(
-          source.subarray(entityRef.byteOffset, entityRef.byteOffset + entityRef.byteLength)
-        );
-        let nextEntityText = modifiedAttributes.has(expressId)
-          ? this.applyAttributeMutations(entityText, entityType, modifiedAttributes.get(expressId)!)
-          : entityText;
-
-        const positional = overlayActive && typeof this.mutationView!.getPositionalMutationsForEntity === 'function'
-          ? this.mutationView!.getPositionalMutationsForEntity(expressId)
-          : null;
-        if (positional && positional.size > 0) {
-          nextEntityText = this.applyPositionalMutations(nextEntityText, positional);
-          if (!modifiedEntities.has(expressId)) {
-            modifiedEntities.add(expressId);
-            modifiedEntityCount++;
-          }
-        }
-
-        // Apply schema conversion if exporting to a different schema version
-        if (converting) {
-          const converted = convertStepLine(nextEntityText, sourceSchema, schema);
-          if (converted !== null) {
-            entities.push(converted);
-          }
-          // null means entity should be skipped (no valid representation in target schema)
-        } else {
-          entities.push(nextEntityText);
-        }
-      }
-    }
-
-    // Generate new property entities for mutations (these REPLACE the skipped ones)
-    for (const { entityId, psets } of newPropertySets) {
-      const newEntities = this.generatePropertySetEntities(
-        entityId,
-        psets,
-        typeOwnedPsetNamesByEntity.get(entityId)
-      );
-      entities.push(...newEntities.lines);
-      newEntityCount += newEntities.count;
-
-      const typeOwnedPsetNames = typeOwnedPsetNamesByEntity.get(entityId);
-      if (typeOwnedPsetNames && typeOwnedPsetNames.size > 0) {
-        const rewritten = this.rewriteTypeEntityHasPropertySets(
-          entityId,
-          typeOwnedPsetIdsByEntity.get(entityId) ?? [],
-          typeOwnedPsetNames,
-          newEntities.generatedTypeOwnedPsetIds
-        );
-        if (rewritten) {
-          rewrittenEntityLines.set(entityId, rewritten);
-        }
-      }
-    }
-
-    // Handle type-owned pset deletions with no replacement pset content
-    for (const [entityId, typeOwnedPsetNames] of typeOwnedPsetNamesByEntity) {
-      if (rewrittenEntityLines.has(entityId)) continue;
-      const rewritten = this.rewriteTypeEntityHasPropertySets(
-        entityId,
-        typeOwnedPsetIdsByEntity.get(entityId) ?? [],
-        typeOwnedPsetNames,
-        new Map()
-      );
-      if (rewritten) {
-        rewrittenEntityLines.set(entityId, rewritten);
-      }
-    }
-
-    // Generate new quantity entities for mutations
-    for (const { entityId, qsets } of newQuantitySets) {
-      const newEntities = this.generateQuantitySetEntities(entityId, qsets);
-      entities.push(...newEntities.lines);
-      newEntityCount += newEntities.count;
-    }
-
-    for (const rewrittenLine of rewrittenEntityLines.values()) {
-      entities.push(rewrittenLine);
-    }
-
-    // Add new georeferencing entities (IfcProjectedCRS, IfcMapConversion)
-    for (const line of newGeorefLines) {
-      entities.push(line);
-    }
-
-    // Add overlay-created entities (store.addEntity / mutationView.createEntity).
-    // Apply the same filters as the source-iteration pass so newly-created
-    // beams/slabs don't smuggle their geometry helpers (IfcCartesianPoint,
-    // IfcExtrudedAreaSolid, etc.) past `includeGeometry:false` /
-    // `exportPropertiesOnly()` modes.
-    if (
-      this.mutationView
-      && (options.applyMutations !== false)
-      && typeof this.mutationView.getNewEntities === 'function'
-    ) {
-      for (const entity of this.mutationView.getNewEntities()) {
-        // STEP requires UPPERCASE entity type tokens. `NewEntity.type` is
-        // stored in canonical PascalCase per the public API contract; the
-        // upper-case happens here at the file-format boundary.
-        const upperType = entity.type.toUpperCase();
-        if (options.includeGeometry === false && this.isGeometryEntity(upperType)) {
-          continue;
-        }
-        if (allowedEntityIds !== null && !allowedEntityIds.has(entity.expressId)) {
-          continue;
-        }
-        const line = `#${entity.expressId}=${upperType}(${serializeStepArgs(entity.attributes)});`;
-        if (converting) {
-          const converted = convertStepLine(line, sourceSchema, schema);
-          if (converted !== null) {
-            entities.push(converted);
-            newEntityCount++;
-          }
-        } else {
-          entities.push(line);
-          newEntityCount++;
-        }
-      }
-    }
-
-    // Assemble final file as Uint8Array chunks to avoid V8 string length limit
-    const content = assembleStepBytes(header, entities);
-
-    return {
-      content,
-      stats: {
-        entityCount: entities.length,
-        newEntityCount,
-        modifiedEntityCount,
-        fileSize: content.byteLength,
-      },
-    };
+    // Complete map metadata adaptation before optional Rust planning and assembly.
+    normalizeCoordinateMetadata(pass, options, () => allocatedExpressId(this.nextExpressId++));
+    this.nextExpressId = finishStepConversion(pass, this.nextExpressId, [
+      [generatedSetsStart, generatedSetsEnd], [appendedStart, pass.entities.length],
+    ]);
+    return { pass };
   }
 
   /**
@@ -671,22 +266,20 @@ export class StepExporter {
    * UI responsive during large exports. Calls onProgress with live stats.
    */
   async exportAsync(options: StepExportOptions): Promise<StepExportResult> {
-    const onProgress = options.onProgress;
+    const totalEntities = getCompleteEntityIndex(this.dataStore).size;
+    await reportStepExportProgress(options.onProgress, 'preparing', 0, totalEntities);
+    // Sync and async share the mutation-resolved pass. Optional Rust domain
+    // planning happens before the shared ledger/header assembly.
+    await reportStepExportProgress(options.onProgress, 'entities', 0.1, totalEntities);
 
-    // Report preparing phase
-    const totalEntities = this.dataStore.entityIndex.byId.size;
-    if (onProgress) onProgress({ phase: 'preparing', percent: 0, entitiesProcessed: 0, entitiesTotal: totalEntities });
-    await new Promise(r => setTimeout(r, 0));
+    const prepared = this.preparePass(options);
+    if ('pass' in prepared && options.normalizeMapGeometry) {
+      await normalizeMapGeometry(prepared.pass, id => { this.nextExpressId = Math.max(this.nextExpressId, id + 1); });
+    }
 
-    // The sync export does the heavy lifting — we can't easily break it into
-    // chunks without duplicating the entire method, so we report phases around it.
-    if (onProgress) onProgress({ phase: 'entities', percent: 0.1, entitiesProcessed: 0, entitiesTotal: totalEntities });
-    await new Promise(r => setTimeout(r, 0));
+    const result = 'result' in prepared ? prepared.result : assembleExportResult(prepared.pass);
 
-    const result = this.export(options);
-
-    if (onProgress) onProgress({ phase: 'assembling', percent: 0.95, entitiesProcessed: totalEntities, entitiesTotal: totalEntities });
-    await new Promise(r => setTimeout(r, 0));
+    await reportStepExportProgress(options.onProgress, 'assembling', 0.95, totalEntities);
 
     return result;
   }
@@ -703,561 +296,78 @@ export class StepExporter {
   }
 
   /**
-   * Generate STEP entities for property sets
-   */
-  private generatePropertySetEntities(
-    entityId: number,
-    psets: PropertySet[],
-    typeOwnedPsetNames?: Set<string>
-  ): { lines: string[]; count: number; generatedTypeOwnedPsetIds: Map<string, number> } {
-    const lines: string[] = [];
-    let count = 0;
-    const generatedTypeOwnedPsetIds = new Map<string, number>();
-
-    for (const pset of psets) {
-      const propertyIds: number[] = [];
-
-      // Create IfcPropertySingleValue for each property
-      for (const prop of pset.properties) {
-        const propId = this.nextExpressId++;
-        count++;
-
-        const valueStr = serializePropertyValue(prop.value, prop.type);
-        const unitId = prop.unit ? this.findUnitId(prop.unit) : null;
-        const unitStr = unitId !== null ? ref(unitId) : null;
-
-        // #ID=IFCPROPERTYSINGLEVALUE('Name',$,Value,Unit);
-        const line = `#${propId}=IFCPROPERTYSINGLEVALUE('${escapeStepString(prop.name)}',$,${valueStr},${unitStr ? serializeValue(unitStr) : '$'});`;
-        lines.push(line);
-        propertyIds.push(propId);
-      }
-
-      // Create IfcPropertySet
-      const psetId = this.nextExpressId++;
-      count++;
-
-      const propRefs = propertyIds.map(id => `#${id}`).join(',');
-      const globalId = this.generateGlobalId();
-
-      // #ID=IFCPROPERTYSET('GlobalId',$,'Name',$,(#props));
-      const psetLine = `#${psetId}=IFCPROPERTYSET('${globalId}',$,'${escapeStepString(pset.name)}',$,(${propRefs}));`;
-      lines.push(psetLine);
-
-      if (typeOwnedPsetNames?.has(pset.name)) {
-        generatedTypeOwnedPsetIds.set(pset.name, psetId);
-      } else {
-        // Create IfcRelDefinesByProperties to link pset to entity
-        const relId = this.nextExpressId++;
-        count++;
-
-        const relGlobalId = this.generateGlobalId();
-        // #ID=IFCRELDEFINESBYPROPERTIES('GlobalId',$,$,$,(#entity),#pset);
-        const relLine = `#${relId}=IFCRELDEFINESBYPROPERTIES('${relGlobalId}',$,$,$,(#${entityId}),#${psetId});`;
-        lines.push(relLine);
-      }
-    }
-
-    return { lines, count, generatedTypeOwnedPsetIds };
-  }
-
-  /**
-   * Generate STEP entities for quantity sets (IfcElementQuantity)
-   */
-  private generateQuantitySetEntities(
-    entityId: number,
-    qsets: QuantitySet[]
-  ): { lines: string[]; count: number } {
-    const lines: string[] = [];
-    let count = 0;
-
-    for (const qset of qsets) {
-      const quantityIds: number[] = [];
-
-      for (const q of qset.quantities) {
-        const qId = this.nextExpressId++;
-        count++;
-
-        const ifcType = quantityTypeToIfcType(q.type);
-        // #ID=IFCQUANTITYLENGTH('Name',$,$,Value,$);
-        const val = toStepReal(q.value);
-        const line = `#${qId}=${ifcType}('${escapeStepString(q.name)}',$,$,${val},$);`;
-        lines.push(line);
-        quantityIds.push(qId);
-      }
-
-      // Create IfcElementQuantity
-      const qsetId = this.nextExpressId++;
-      count++;
-
-      const quantRefs = quantityIds.map(id => `#${id}`).join(',');
-      const globalId = this.generateGlobalId();
-
-      // #ID=IFCELEMENTQUANTITY('GlobalId',$,'Name',$,$,(#quants));
-      const qsetLine = `#${qsetId}=IFCELEMENTQUANTITY('${globalId}',$,'${escapeStepString(qset.name)}',$,$,(${quantRefs}));`;
-      lines.push(qsetLine);
-
-      // Create IfcRelDefinesByProperties to link qset to entity
-      const relId = this.nextExpressId++;
-      count++;
-
-      const relGlobalId = this.generateGlobalId();
-      const relLine = `#${relId}=IFCRELDEFINESBYPROPERTIES('${relGlobalId}',$,$,$,(#${entityId}),#${qsetId});`;
-      lines.push(relLine);
-    }
-
-    return { lines, count };
-  }
-
-  /**
-   * Rewrite root IFC attributes directly on the original STEP entity line.
-   */
-  private applyAttributeMutations(
-    entityText: string,
-    entityType: string,
-    attributeMutations: Map<string, string>,
-  ): string {
-    const openParen = entityText.indexOf('(');
-    const closeParen = entityText.lastIndexOf(');');
-    if (openParen < 0 || closeParen < openParen) {
-      return entityText;
-    }
-
-    const attrNames = getAttributeNames(entityType);
-    if (attrNames.length === 0) {
-      return entityText;
-    }
-
-    const args = splitTopLevelArgs(entityText.slice(openParen + 1, closeParen));
-    let changed = false;
-
-    for (const [attrName, value] of attributeMutations) {
-      const index = attrNames.indexOf(attrName);
-      if (index < 0 || index >= args.length) continue;
-      args[index] = serializeAttributeValue(value, args[index]);
-      changed = true;
-    }
-
-    if (!changed) {
-      return entityText;
-    }
-
-    return `${entityText.slice(0, openParen + 1)}${args.join(',')}${entityText.slice(closeParen)}`;
-  }
-
-  /**
-   * Apply positional STEP argument overrides to an entity line.
-   * Used for non-IfcRoot edits (e.g. profile dimensions) where attributes
-   * have no symbolic names. Indexes that fall outside the existing arg list
-   * are silently ignored.
-   */
-  private applyPositionalMutations(
-    entityText: string,
-    positionals: Map<number, IfcAttributeValue>,
-  ): string {
-    const openParen = entityText.indexOf('(');
-    const closeParen = entityText.lastIndexOf(');');
-    if (openParen < 0 || closeParen < openParen) return entityText;
-
-    const args = splitTopLevelArgs(entityText.slice(openParen + 1, closeParen));
-    let changed = false;
-    for (const [index, value] of positionals) {
-      if (index < 0 || index >= args.length) continue;
-      args[index] = serializeStepValue(value);
-      changed = true;
-    }
-    if (!changed) return entityText;
-    return `${entityText.slice(0, openParen + 1)}${args.join(',')}${entityText.slice(closeParen)}`;
-  }
-
-  private resolveMapUnitReference(unitName: string, newGeorefLines: string[]): number {
-    const normalized = this.normalizeMapUnitName(unitName);
-    const existing = this.findLengthUnitReference(normalized);
-    if (existing !== null) {
-      return existing;
-    }
-
-    if (normalized === 'METRE') {
-      const unitId = this.nextExpressId++;
-      newGeorefLines.push(`#${unitId}=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);`);
-      return unitId;
-    }
-
-    if (normalized === 'FOOT' || normalized === 'US SURVEY FOOT') {
-      const dimId = this.nextExpressId++;
-      const siUnitId = this.nextExpressId++;
-      const measureId = this.nextExpressId++;
-      const convUnitId = this.nextExpressId++;
-      const factor = normalized === 'US SURVEY FOOT' ? 1200 / 3937 : 0.3048;
-      const name = normalized === 'US SURVEY FOOT' ? 'US SURVEY FOOT' : 'FOOT';
-      newGeorefLines.push(`#${dimId}=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);`);
-      newGeorefLines.push(`#${siUnitId}=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);`);
-      newGeorefLines.push(`#${measureId}=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(${toStepReal(factor)}),#${siUnitId});`);
-      newGeorefLines.push(`#${convUnitId}=IFCCONVERSIONBASEDUNIT(#${dimId},.LENGTHUNIT.,'${name}',#${measureId});`);
-      return convUnitId;
-    }
-
-    const fallbackId = this.nextExpressId++;
-    newGeorefLines.push(`#${fallbackId}=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);`);
-    return fallbackId;
-  }
-
-  private normalizeMapUnitName(unitName: string): string {
-    const normalized = unitName.trim().toUpperCase().replace(/\s+/g, ' ');
-    if (normalized.includes('US SURVEY FOOT')) return 'US SURVEY FOOT';
-    if (normalized.includes('METER') || normalized.includes('METRE')) return 'METRE';
-    if (normalized.includes('FOOT') || normalized.includes('FEET')) return 'FOOT';
-    return normalized;
-  }
-
-  private findLengthUnitReference(preferredUnitName: string): number | null {
-    if (!this.entityExtractor) return null;
-
-    const projectIds = this.dataStore.entityIndex.byType.get('IFCPROJECT') ?? [];
-    const projectRef = projectIds[0] ? this.dataStore.entityIndex.byId.get(projectIds[0]) : undefined;
-    const project = projectRef ? this.entityExtractor.extractEntity(projectRef) : null;
-    const unitAssignmentId = project?.attributes?.[8];
-    if (typeof unitAssignmentId !== 'number') return null;
-
-    const unitAssignmentRef = this.dataStore.entityIndex.byId.get(unitAssignmentId);
-    const unitAssignment = unitAssignmentRef ? this.entityExtractor.extractEntity(unitAssignmentRef) : null;
-    const units = unitAssignment?.attributes?.[0];
-    if (!Array.isArray(units)) return null;
-
-    for (const unitId of units) {
-      if (typeof unitId !== 'number') continue;
-      const unitRef = this.dataStore.entityIndex.byId.get(unitId);
-      const unit = unitRef ? this.entityExtractor.extractEntity(unitRef) : null;
-      if (!unit) continue;
-
-      const typeName = unit.type.toUpperCase();
-      const attrs = unit.attributes ?? [];
-      const unitType = typeof attrs[1] === 'string' ? attrs[1].replace(/\./g, '').toUpperCase() : '';
-      if (unitType !== 'LENGTHUNIT') continue;
-
-      if (typeName === 'IFCSIUNIT') {
-        const prefix = typeof attrs[2] === 'string' ? attrs[2].replace(/\./g, '').toUpperCase() : '';
-        const name = typeof attrs[3] === 'string' ? attrs[3].replace(/\./g, '').toUpperCase() : '';
-        const combined = prefix ? `${prefix}${name}` : name;
-        if (preferredUnitName === 'METRE' && (combined === 'METRE' || combined === 'METER')) {
-          return unitId;
-        }
-      }
-
-      if (typeName === 'IFCCONVERSIONBASEDUNIT') {
-        const name = typeof attrs[2] === 'string' ? this.normalizeMapUnitName(attrs[2]) : '';
-        if (name === preferredUnitName) {
-          return unitId;
-        }
-      }
-    }
-
-    return null;
-  }
-
-  private findPreferredGeometricRepresentationContextId(): number | null {
-    if (!this.entityExtractor) return null;
-
-    const contextIds = this.dataStore.entityIndex.byType.get('IFCGEOMETRICREPRESENTATIONCONTEXT') ?? [];
-    let first3dContext: number | null = null;
-
-    for (const contextId of contextIds) {
-      const contextRef = this.dataStore.entityIndex.byId.get(contextId);
-      const context = contextRef ? this.entityExtractor.extractEntity(contextRef) : null;
-      if (!context) continue;
-
-      const attrs = context.attributes ?? [];
-      const contextType = typeof attrs[1] === 'string' ? attrs[1].trim().toUpperCase() : '';
-      const dimension = typeof attrs[2] === 'number' ? attrs[2] : null;
-
-      if (dimension === 3 && first3dContext === null) {
-        first3dContext = contextId;
-      }
-
-      if (contextType === 'MODEL' && dimension === 3) {
-        return contextId;
-      }
-    }
-
-    return first3dContext ?? contextIds[0] ?? null;
-  }
-
-  /**
-   * Generate a new IFC GlobalId (22 character base64)
-   */
-  private generateGlobalId(): string {
-    return generateIfcGuid();
-  }
-
-  /**
    * Find the maximum EXPRESS ID in the data store
    */
   private findMaxExpressId(): number {
-    let max = 0;
-    for (const [id] of this.dataStore.entityIndex.byId) {
-      if (id > max) max = id;
-    }
-    return max;
+    // Span deferred property atoms too, so newly allocated ids can't collide
+    // with a deferred entity sitting at a higher express id than anything in byId.
+    return getMaxExpressId(getCompleteEntityIndex(this.dataStore));
   }
 
   /**
-   * Find a unit entity ID by name (simplified - returns null for now)
+   * The exporter state `step-georeferencing.ts` cannot read off the pass.
+   *
+   * `allocateExpressId` hands out ids from THIS exporter's `nextExpressId`,
+   * which the property-set and quantity-set generators in
+   * `step-property-set-generators.ts` increment at six further sites through the same
+   * callback — hoisting the counter onto the pass would change what it
+   * computes, not merely where it is named, so both phases get a callback
+   * instead (#2475 step 2a).
    */
-  private findUnitId(unitName: string): number | null {
-    return this.findLengthUnitReference(this.normalizeMapUnitName(unitName));
+  private georefContext(deltaOnly: boolean): GeorefContext {
+    return {
+      dataStore: this.dataStore,
+      entityExtractor: this.entityExtractor,
+      allocateExpressId: () => allocatedExpressId(this.nextExpressId++),
+      deltaOnly,
+    };
   }
 
   /**
-   * Check if an entity type is a geometry-related type
+   * The state the property-set phase cannot read off the pass (#2475 2b/2c).
+   *
+   * `allocateExpressId` is the same callback `georefContext` hands out, over
+   * the same counter, so the ids the two phases allocate stay in one sequence.
+   * `ownerHistory` is passed by reference — the object is this exporter's, and
+   * `export()` resets it. `isReadableSourceRef` is the instance predicate, not
+   * `pass.isReadableSourceRef`, because two consumers of that module
+   * (`buildRelDefinesByPropertiesIndex`, and `retainSharedAtoms` in
+   * `step-source-iteration.ts`) run with no pass in hand; both readers are
+   * built over the same source.
+   *
+   * Rebuilt per call, as `georefContext` is: every call site runs once per
+   * export bar `retainSharedAtoms`, which hoists it out of its loop — hence
+   * `buildSourceIterationContext` (`step-export-contexts.ts`) takes this as a
+   * thunk rather than a value.
    */
-  private isGeometryEntity(type: string): boolean {
-    const geometryTypes = new Set([
-      'IFCCARTESIANPOINT',
-      'IFCDIRECTION',
-      'IFCAXIS2PLACEMENT2D',
-      'IFCAXIS2PLACEMENT3D',
-      'IFCLOCALPLACEMENT',
-      'IFCSHAPEREPRESENTATION',
-      'IFCPRODUCTDEFINITIONSHAPE',
-      'IFCGEOMETRICREPRESENTATIONCONTEXT',
-      'IFCGEOMETRICREPRESENTATIONSUBCONTEXT',
-      'IFCEXTRUDEDAREASOLID',
-      'IFCFACETEDBREP',
-      'IFCPOLYLOOP',
-      'IFCFACE',
-      'IFCFACEOUTERBOUND',
-      'IFCCLOSEDSHELL',
-      'IFCRECTANGLEPROFILEDEF',
-      'IFCCIRCLEPROFILEDEF',
-      'IFCARBITRARYCLOSEDPROFILEDEF',
-      'IFCPOLYLINE',
-      'IFCTRIMMEDCURVE',
-      'IFCBSPLINECURVE',
-      'IFCBSPLINESURFACE',
-      'IFCTRIANGULATEDFACESET',
-      'IFCPOLYGONALFACE',
-      'IFCINDEXEDPOLYGONALFACE',
-      'IFCPOLYGONALFACESET',
-      'IFCSTYLEDITEM',
-      'IFCPRESENTATIONSTYLEASSIGNMENT',
-      'IFCSURFACESTYLE',
-      'IFCSURFACESTYLERENDERING',
-      'IFCCOLOURRGB',
-    ]);
-    return geometryTypes.has(type);
+  private propertySetContext(): PropertySetContext {
+    return {
+      dataStore: this.dataStore,
+      entityExtractor: this.entityExtractor,
+      mutationView: this.mutationView,
+      isReadableSourceRef: this.isReadableSourceRef,
+      allocateExpressId: () => allocatedExpressId(this.nextExpressId++),
+      ownerHistory: this.ownerHistory,
+      applySourceLineMutations: (expressId, entityText, recordType, attributeMutations, sourceSchema, overlayActive, onRejected) =>
+        applySourceLineMutations(this.mutationView, expressId, entityText, recordType, attributeMutations, sourceSchema, overlayActive, onRejected),
+    };
   }
 
   /**
-   * Build a one-shot reverse index of every IfcRelDefinesByProperties in
-   * the source: for each related entity, list the rels and property/quantity
-   * sets that reference it. Used by the export pre-pass so the per-entity
-   * "find owning rels" step is O(K) rather than O(N) per modified entity.
+   * The state `step-collection.ts` cannot read off the pass (#2475, the
+   * collection block). `propertySetContext` and `georefContext` are handed
+   * over as the SAME thunks {@link propertySetContext} and
+   * {@link georefContext} already are — this phase calls the first twice per
+   * export and the second once, and nothing here should change how often
+   * either is rebuilt.
    */
-  private buildRelDefinesByPropertiesIndex(): Map<number, Array<{ relId: number; psetId: number }>> {
-    const out = new Map<number, Array<{ relId: number; psetId: number }>>();
-    for (const [relId, relRef] of this.dataStore.entityIndex.byId) {
-      if (relRef.type.toUpperCase() !== 'IFCRELDEFINESBYPROPERTIES') continue;
-      const psetId = this.getRelatedPropertySet(relId);
-      if (!psetId) continue;
-      for (const entityId of this.getRelatedEntities(relId)) {
-        let bucket = out.get(entityId);
-        if (!bucket) {
-          bucket = [];
-          out.set(entityId, bucket);
-        }
-        bucket.push({ relId, psetId });
-      }
-    }
-    return out;
-  }
-
-  /**
-   * Get entity IDs related by IfcRelDefinesByProperties (the related objects)
-   */
-  private getRelatedEntities(relId: number): number[] {
-    const entityRef = this.dataStore.entityIndex.byId.get(relId);
-    if (!entityRef || !this.dataStore.source) return [];
-
-    const decoder = new TextDecoder();
-    const entityText = decoder.decode(
-      this.dataStore.source.subarray(entityRef.byteOffset, entityRef.byteOffset + entityRef.byteLength)
-    );
-
-    // Parse IfcRelDefinesByProperties: #ID=IFCRELDEFINESBYPROPERTIES('guid',$,$,$,(#objects),#pset);
-    // The 5th argument (index 4) is the list of related objects
-    const match = entityText.match(/\(([^)]+)\)\s*,\s*#(\d+)\s*\)\s*;/);
-    if (!match) return [];
-
-    const objectsList = match[1];
-    const refs: number[] = [];
-    const refMatches = objectsList.matchAll(/#(\d+)/g);
-    for (const m of refMatches) {
-      refs.push(parseInt(m[1], 10));
-    }
-    return refs;
-  }
-
-  /**
-   * Get the property set ID from IfcRelDefinesByProperties
-   */
-  private getRelatedPropertySet(relId: number): number | null {
-    const entityRef = this.dataStore.entityIndex.byId.get(relId);
-    if (!entityRef || !this.dataStore.source) return null;
-
-    const decoder = new TextDecoder();
-    const entityText = decoder.decode(
-      this.dataStore.source.subarray(entityRef.byteOffset, entityRef.byteOffset + entityRef.byteLength)
-    );
-
-    // Last #ID before the closing );
-    const match = entityText.match(/,\s*#(\d+)\s*\)\s*;$/);
-    if (!match) return null;
-    return parseInt(match[1], 10);
-  }
-
-  /**
-   * Get the name of a property set by parsing the entity
-   */
-  private getPropertySetName(psetId: number): string | null {
-    const entityRef = this.dataStore.entityIndex.byId.get(psetId);
-    if (!entityRef || !this.dataStore.source) return null;
-
-    const decoder = new TextDecoder();
-    const entityText = decoder.decode(
-      this.dataStore.source.subarray(entityRef.byteOffset, entityRef.byteOffset + entityRef.byteLength)
-    );
-
-    // Parse: IFCPROPERTYSET('guid',$,'Name',$,...) - Name is 3rd argument
-    const match = entityText.match(/IFCPROPERTYSET\s*\([^,]*,[^,]*,'([^']*)'/i);
-    if (!match) return null;
-    return match[1];
-  }
-
-  /**
-   * Get the name of an element quantity set by parsing the entity
-   */
-  private getElementQuantityName(entityId: number): string | null {
-    const entityRef = this.dataStore.entityIndex.byId.get(entityId);
-    if (!entityRef || !this.dataStore.source) return null;
-
-    const decoder = new TextDecoder();
-    const entityText = decoder.decode(
-      this.dataStore.source.subarray(entityRef.byteOffset, entityRef.byteOffset + entityRef.byteLength)
-    );
-
-    // Parse: IFCELEMENTQUANTITY('guid',$,'Name',...) - Name is 3rd argument
-    const match = entityText.match(/IFCELEMENTQUANTITY\s*\([^,]*,[^,]*,'([^']*)'/i);
-    if (!match) return null;
-    return match[1];
-  }
-
-  /**
-   * Get IDs of properties in a property set
-   */
-  private getPropertyIdsInSet(psetId: number): number[] {
-    const entityRef = this.dataStore.entityIndex.byId.get(psetId);
-    if (!entityRef || !this.dataStore.source) return [];
-
-    const decoder = new TextDecoder();
-    const entityText = decoder.decode(
-      this.dataStore.source.subarray(entityRef.byteOffset, entityRef.byteOffset + entityRef.byteLength)
-    );
-
-    // Parse: IFCPROPERTYSET(...,(#prop1,#prop2,...)); - Last argument is properties list
-    const match = entityText.match(/\(\s*(#[^)]+)\s*\)\s*\)\s*;$/);
-    if (!match) return [];
-
-    const propsList = match[1];
-    const ids: number[] = [];
-    const refMatches = propsList.matchAll(/#(\d+)/g);
-    for (const m of refMatches) {
-      ids.push(parseInt(m[1], 10));
-    }
-    return ids;
-  }
-
-  /**
-   * Check whether an entity is an IFC type object (e.g. IfcWallType).
-   */
-  private isTypeEntity(entityId: number): boolean {
-    const entityRef = this.dataStore.entityIndex.byId.get(entityId);
-    return entityRef?.type.toUpperCase().endsWith('TYPE') ?? false;
-  }
-
-  /**
-   * Get the full HasPropertySets ID list from a type entity.
-   * This preserves both property and quantity definitions already assigned there.
-   */
-  private getTypeOwnedHasPropertySetIds(entityId: number): number[] {
-    if (!this.entityExtractor) return [];
-    const entityRef = this.dataStore.entityIndex.byId.get(entityId);
-    if (!entityRef) return [];
-
-    const entity = this.entityExtractor.extractEntity(entityRef);
-    const hasPropertySets = entity?.attributes?.[5];
-    if (!Array.isArray(hasPropertySets)) return [];
-
-    return hasPropertySets.filter((value): value is number => typeof value === 'number');
-  }
-
-  /**
-   * Rewrite a type entity so its HasPropertySets attribute points to replacement psets.
-   */
-  private rewriteTypeEntityHasPropertySets(
-    entityId: number,
-    originalPsetIds: number[],
-    affectedPsetNames: Set<string>,
-    replacementPsetIds: Map<string, number>
-  ): string | null {
-    const rewrittenIds: number[] = [];
-    const usedReplacementNames = new Set<string>();
-
-    for (const psetId of originalPsetIds) {
-      const psetName = this.getPropertySetName(psetId);
-      if (psetName && affectedPsetNames.has(psetName)) {
-        const replacementId = replacementPsetIds.get(psetName);
-        if (replacementId !== undefined) {
-          rewrittenIds.push(replacementId);
-          usedReplacementNames.add(psetName);
-        }
-        continue;
-      }
-      rewrittenIds.push(psetId);
-    }
-
-    for (const [psetName, psetId] of replacementPsetIds) {
-      if (!usedReplacementNames.has(psetName)) {
-        rewrittenIds.push(psetId);
-      }
-    }
-
-    const attrValue = rewrittenIds.length > 0
-      ? `(${rewrittenIds.map(id => `#${id}`).join(',')})`
-      : '$';
-
-    return this.replaceEntityAttribute(entityId, 5, attrValue);
-  }
-
-  /**
-   * Replace a single top-level STEP attribute in an entity line.
-   */
-  private replaceEntityAttribute(entityId: number, attrIndex: number, replacement: string): string | null {
-    const entityRef = this.dataStore.entityIndex.byId.get(entityId);
-    if (!entityRef || !this.dataStore.source) return null;
-
-    const decoder = new TextDecoder();
-    const entityText = decoder.decode(
-      this.dataStore.source.subarray(entityRef.byteOffset, entityRef.byteOffset + entityRef.byteLength)
-    );
-
-    const match = entityText.match(/^(#\d+\s*=\s*\w+\()([\s\S]*)(\)\s*;)\s*$/);
-    if (!match) return null;
-
-    const [, prefix, attrsText, suffix] = match;
-    const attrs = splitTopLevelStepArguments(attrsText);
-    if (attrIndex >= attrs.length) return null;
-
-    attrs[attrIndex] = replacement;
-    return `${prefix}${attrs.join(',')}${suffix}`;
+  private collectionContext(): CollectionContext {
+    return {
+      dataStore: this.dataStore,
+      mutationView: this.mutationView,
+      propertySetContext: () => this.propertySetContext(),
+      georefContext: (deltaOnly) => this.georefContext(deltaOnly),
+    };
   }
 
 }
@@ -1273,47 +383,16 @@ export function exportToStep(
 ): string {
   const exporter = new StepExporter(dataStore);
   const result = exporter.export({
-    schema: 'IFC4',
+    // Default to the SOURCE schema, not a hardcoded 'IFC4'. A hardcoded
+    // default silently schema-CONVERTED every non-IFC4 file passed without an
+    // explicit `schema` (an IFC2X3 or IFC4X3 model re-emitted under a
+    // `FILE_SCHEMA(('IFC4'))` header — mislabeled, and invalid wherever the
+    // source used schema-specific entities). This matches `export()`'s own
+    // `options.schema || dataStore.schemaVersion || 'IFC4'` fallback and the
+    // `?? store.schemaVersion ?? 'IFC4'` every internal caller already spells
+    // out, so wrapper and class agree by construction.
+    schema: (dataStore.schemaVersion as IfcSchemaVersion) || 'IFC4',
     ...options,
   });
   return new TextDecoder().decode(result.content);
-}
-
-/**
- * Assemble a STEP file from header and entity lines as a Uint8Array.
- * Encodes each entity individually to avoid hitting V8's ~256 MB string length limit
- * when exporting large models.
- */
-function assembleStepBytes(header: string, entities: string[]): Uint8Array {
-  const encoder = new TextEncoder();
-
-  const headBytes = encoder.encode(`${header}DATA;\n`);
-  const tailBytes = encoder.encode('ENDSEC;\nEND-ISO-10303-21;\n');
-  const newline = encoder.encode('\n');
-
-  // Calculate total size
-  let totalSize = headBytes.byteLength + tailBytes.byteLength;
-  const entityBytes: Uint8Array[] = new Array(entities.length);
-  for (let i = 0; i < entities.length; i++) {
-    entityBytes[i] = encoder.encode(entities[i]);
-    totalSize += entityBytes[i].byteLength + newline.byteLength;
-  }
-
-  // Assemble into a single buffer
-  const result = new Uint8Array(totalSize);
-  let offset = 0;
-
-  result.set(headBytes, offset);
-  offset += headBytes.byteLength;
-
-  for (let i = 0; i < entityBytes.length; i++) {
-    result.set(entityBytes[i], offset);
-    offset += entityBytes[i].byteLength;
-    result.set(newline, offset);
-    offset += newline.byteLength;
-  }
-
-  result.set(tailBytes, offset);
-
-  return result;
 }

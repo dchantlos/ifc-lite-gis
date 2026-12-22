@@ -12,11 +12,11 @@
  * - useIfcFederation: Multi-model federation, addModel, ID offsets, RTC alignment, IFCX layers
  */
 
-import { useMemo, useRef } from 'react';
+import { useMemo, useRef, useEffect } from 'react';
+import { attachCoordinationModelAdder, attachCoordinationComposition } from '@/services/coordination-loader';
 import { useShallow } from 'zustand/react/shallow';
 import { useViewerStore } from '@/store';
 import { IfcQuery } from '@ifc-lite/query';
-import type { IfcDataStore } from '@ifc-lite/parser';
 
 // Sub-hooks
 import { useIfcLoader } from './useIfcLoader.js';
@@ -81,7 +81,10 @@ export function useIfc() {
     addIfcxOverlays,
     findModelForEntity,
     resolveGlobalId,
-  } = useIfcFederation();
+    realignFederation,
+  } = useIfcFederation(loadFile);
+  useEffect(() => attachCoordinationModelAdder(addModel), [addModel]);
+  useEffect(() => attachCoordinationComposition({ addIfcxOverlays, loadFederatedIfcx }), [addIfcxOverlays, loadFederatedIfcx]);
 
   // Memoize query to prevent recreation on every render
   // For single-model backward compatibility
@@ -130,5 +133,8 @@ export function useIfc() {
     findModelForEntity,  // Find model by globalId
     resolveGlobalId,     // Convert globalId -> (modelId, originalExpressId)
     toGlobalId,          // Convert (modelId, expressId) -> globalId
+
+    // Federation alignment (cross-CRS reprojection + anchor management)
+    realignFederation,   // Re-bake every model's geometry against the current anchor
   };
 }

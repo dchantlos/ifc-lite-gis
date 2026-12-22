@@ -7,20 +7,63 @@
  */
 
 import { writeFile } from 'node:fs/promises';
+import { format } from 'node:util';
+import { logger } from './logger.js';
 
-export type OutputFormat = 'json' | 'table' | 'csv';
+let consoleRoutedToStderr = false;
 
 /**
- * Write output to stdout or a file.
+ * Route console diagnostics (`console.log`/`info`/`debug`) to stderr for the
+ * rest of the process, so stdout stays reserved for the command's payload
+ * (JSON or the human summary). `console.warn`/`error` already write to stderr
+ * in Node and are left untouched.
+ *
+ * Deliberately NOT scoped/restored: the wasm geometry module captures its
+ * print bindings at init time, so a restore-in-finally wrapper leaks
+ * diagnostics back onto stdout whenever the module prints through a binding
+ * taken before or outside the scope. Call this before the first
+ * GeometryProcessor init; commands print their own output via
+ * `process.stdout.write`/`printJson`, which this does not touch.
  */
-export async function writeOutput(content: string, outPath?: string): Promise<void> {
+export function routeConsoleDiagnosticsToStderr(): void {
+  if (consoleRoutedToStderr) return;
+  consoleRoutedToStderr = true;
+  const toStderr = (...parts: unknown[]) => {
+    process.stderr.write(`${format(...parts)}\n`);
+  };
+  console.log = toStderr;
+  console.info = toStderr;
+  console.debug = toStderr;
+}
+
+/**
+ * Write output to stdout or a file. Bytes are written verbatim (no string
+ * round-trip, so output is not capped by the V8 max-string ceiling).
+ */
+export async function writeOutput(content: string | Uint8Array, outPath?: string): Promise<void> {
   if (outPath) {
-    await writeFile(outPath, content, 'utf-8');
-    process.stderr.write(`Written to ${outPath}\n`);
+    await writeFile(outPath, content);
+    logger.info(`Written to ${outPath}`);
   } else {
     process.stdout.write(content);
-    if (!content.endsWith('\n')) process.stdout.write('\n');
+    // Convenience newline for human-readable string output only; byte output
+    // stays verbatim so `--format step > out.ifc` matches the exporter bytes.
+    if (typeof content === 'string' && !content.endsWith('\n')) process.stdout.write('\n');
   }
+}
+
+/**
+ * A number for human-readable CLI text, grouped the en-US way (`2,500`) on
+ * every host.
+ *
+ * `toLocaleString()` with no argument follows the host's `LC_ALL` / `LANG`, so
+ * `ifc-lite info` printed `2 500` on a Swedish machine and `2.500` on a German
+ * one (#7027). The CLI's text is English and gets pasted into issues and
+ * diffed, so its numbers are en-US wherever it runs. `--json` output does not
+ * come through here: it carries plain numbers.
+ */
+export function formatCount(n: number): string {
+  return n.toLocaleString('en-US');
 }
 
 /**
@@ -63,11 +106,54 @@ export function printJson(data: unknown): void {
 }
 
 /**
+ * Parse an `--id` value as a STEP express ID: digits, optionally `#`-prefixed
+ * (`42`, `#42`). Anything else is `undefined`. `parseInt` read the leading
+ * digits of anything ("3WWqaXu9..." -> 3, "42abc" -> 42), so a GlobalId or a
+ * typo silently named a different, real entity.
+ */
+export function parseExpressId(raw: string): number | undefined {
+  const m = /^#?(\d+)$/.exec(raw.trim());
+  return m ? Number(m[1]) : undefined;
+}
+
+/**
  * Print an error to stderr and exit.
  */
 export function fatal(message: string): never {
   process.stderr.write(`Error: ${message}\n`);
   process.exit(1);
+}
+
+/**
+ * `--out=path` as the two tokens `--out path`, so every reader of `--out`
+ * (`getFlag`, the `--out` checks in `main()`) sees it. Without this
+ * `--out=x.csv` was not `--out` at all: the command wrote to stdout, created
+ * nothing and exited 0 (#12143). Only `--out`, which always takes a value: a
+ * general `--name=value` split would turn `--force=false` into `--force`.
+ * A bare `--` ends the flags; what follows it is passed through untouched.
+ */
+export function splitInlineOut(args: readonly string[]): string[] {
+  return splitInlineValues(args, ['--out']);
+}
+
+/**
+ * `--flag=value` as `--flag value` for each of `flags`, which must all take a
+ * value (see `splitInlineOut` for why not every `--name=value`). Splits at the
+ * first `=`, so the value keeps any later ones. Stops at a bare `--`.
+ */
+export function splitInlineValues(args: readonly string[], flags: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--') {
+      out.push(...args.slice(i));
+      break;
+    }
+    const eq = arg.indexOf('=');
+    if (eq > 0 && flags.includes(arg.slice(0, eq))) out.push(arg.slice(0, eq), arg.slice(eq + 1));
+    else out.push(arg);
+  }
+  return out;
 }
 
 /**
@@ -113,19 +199,63 @@ export function validateViewerPort(raw: string | undefined, flagName = '--viewer
 }
 
 /**
- * Get positional arguments (non-flag arguments).
+ * Parse a `--limit`-shaped flag into a non-negative integer. Calls fatal() on
+ * anything that isn't one (garbage, negative, fractional) instead of letting
+ * `parseInt` silently coerce it to `NaN` — `Array.prototype.slice(0, NaN)`
+ * quietly returns an empty array, which turns a typo'd limit into a
+ * zero-row/zero-entity result reported as success (#see export --limit).
  */
-export function getPositionalArgs(args: string[]): string[] {
-  const result: string[] = [];
+export function validateLimit(raw: string | undefined, flagName = '--limit'): number | undefined {
+  if (raw === undefined) return undefined;
+  // Reject blank/whitespace-only before Number(): Number('   ') is 0, so an
+  // untrimmed check would silently accept "  " as a deliberate --limit 0.
+  if (raw.trim() === '') {
+    fatal(`Invalid ${flagName}: "${raw}" (must be a non-negative integer)`);
+  }
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) {
+    fatal(`Invalid ${flagName}: "${raw}" (must be a non-negative integer)`);
+  }
+  return n;
+}
+
+/**
+ * A candidate string is absent for display/grouping purposes when it is
+ * undefined/null OR blank/whitespace-only (`IFCMATERIAL('',$,$)`,
+ * `IFCBUILDINGSTOREY('...','',...)`, or a whitespace-only source value — a
+ * real shape, see #3714). Chaining raw candidates with `??` only falls
+ * through on null/undefined, so a present-but-blank `Name` short-circuits
+ * the chain and is emitted verbatim (an empty-string JSON key, a blank
+ * label) where a placeholder belongs. Mirrors the shape introduced in
+ * `packages/mcp/src/material-naming.ts` for the same defect family.
+ */
+export function isBlank(value: string | undefined | null): boolean {
+  return value === undefined || value === null || value.trim() === '';
+}
+
+/** First candidate that is not blank per `isBlank`, or undefined if none. */
+export function firstNonBlank(...candidates: Array<string | undefined | null>): string | undefined {
+  for (const candidate of candidates) {
+    if (!isBlank(candidate)) return candidate ?? undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Positionals, skipping the value that follows each flag in `valueFlags`.
+ * Unlike `getPositionalArgs`, a boolean flag never swallows the next token,
+ * so a command that mixes boolean and value flags gets the right positionals
+ * whatever order the user writes them in.
+ */
+export function positionals(args: readonly string[], valueFlags: ReadonlySet<string>): string[] {
+  const out: string[] = [];
   for (let i = 0; i < args.length; i++) {
-    if (args[i].startsWith('-')) {
-      // Skip flag and its value
-      if (!args[i].startsWith('--no-') && i + 1 < args.length && !args[i + 1].startsWith('-')) {
-        i++;
-      }
+    const arg = args[i];
+    if (arg.startsWith('-')) {
+      if (valueFlags.has(arg)) i++;
       continue;
     }
-    result.push(args[i]);
+    out.push(arg);
   }
-  return result;
+  return out;
 }

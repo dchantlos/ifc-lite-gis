@@ -2,181 +2,47 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+import { overlayViewFor, type TreeOverlay } from './treeOverlay.js';
+import { effectiveSpatialProject } from './effectiveStoreyNodes.js';
+export { buildGroupTree, resolveMemberGeometry, type ResolvedMemberGeometry } from './groupTreeBuilder.js';
+// Re-exported so callers and tests keep importing these from here.
+export { GROUP_ENTITY_TYPES, groupMatchesSubFilter } from './groupEntityTypes.js';
+export type { GroupSubFilter } from './groupEntityTypes.js';
+export {
+  elevationKey,
+  compareStoreyEntries,
+  getNodeType,
+  buildUnifiedStoreys,
+  getUnifiedStoreyElements,
+  type GeorefMutationsByModel,
+} from './unifiedStoreys.js';
+export { buildTypeTree, buildIfcTypeTree, type AuthoredProduct } from './typeTreeBuilder.js';
+export { buildMaterialTree } from './materialTreeBuilder.js';
+export { filterNodes, splitNodes } from './treeProjection.js';
+
 import {
-  IfcTypeEnum,
-  EntityFlags,
-  RelationshipType,
   isSpaceLikeSpatialType,
-  isSpatialStructureType,
   isStoreyLikeSpatialType,
   type SpatialNode,
 } from '@ifc-lite/data';
 import type { IfcDataStore } from '@ifc-lite/parser';
-import { useViewerStore, type FederatedModel } from '@/store';
+import type { FederatedModel } from '@/store';
 import { toGlobalIdFromModels } from '@/store/globalId';
-import type { TreeNode, NodeType, StoreyData, UnifiedStorey } from './types';
-
-/** Helper to create elevation key (with 0.5m tolerance for matching) */
-export function elevationKey(elevation: number): string {
-  return (Math.round(elevation * 2) / 2).toFixed(2);
-}
-
-/** Convert IfcTypeEnum to NodeType string */
-export function getNodeType(ifcType: IfcTypeEnum): NodeType {
-  switch (ifcType) {
-    case IfcTypeEnum.IfcProject: return 'IfcProject';
-    case IfcTypeEnum.IfcSite: return 'IfcSite';
-    case IfcTypeEnum.IfcBuilding: return 'IfcBuilding';
-    case IfcTypeEnum.IfcFacility: return 'IfcFacility';
-    case IfcTypeEnum.IfcBridge: return 'IfcBridge';
-    case IfcTypeEnum.IfcRoad: return 'IfcRoad';
-    case IfcTypeEnum.IfcRailway: return 'IfcRailway';
-    case IfcTypeEnum.IfcMarineFacility: return 'IfcMarineFacility';
-    case IfcTypeEnum.IfcBuildingStorey: return 'IfcBuildingStorey';
-    case IfcTypeEnum.IfcFacilityPart: return 'IfcFacilityPart';
-    case IfcTypeEnum.IfcBridgePart: return 'IfcBridgePart';
-    case IfcTypeEnum.IfcRoadPart: return 'IfcRoadPart';
-    case IfcTypeEnum.IfcRailwayPart: return 'IfcRailwayPart';
-    case IfcTypeEnum.IfcSpace: return 'IfcSpace';
-    default: return 'element';
-  }
-}
-
-function resolveTreeGlobalId(
-  modelId: string,
-  expressId: number,
-  models: Map<string, FederatedModel>
-): number {
-  if (modelId === 'legacy' || !models.has(modelId)) {
-    return expressId;
-  }
-
-  return useViewerStore.getState().toGlobalId(modelId, expressId);
-}
-
-function collectDescendantSpaceElements(
-  spatialNode: SpatialNode,
-  hierarchy: IfcDataStore['spatialHierarchy'],
-  cache: Map<number, Set<number>>
-): Set<number> {
-  const cached = cache.get(spatialNode.expressId);
-  if (cached) return cached;
-
-  const elementIds = new Set<number>();
-
-  for (const child of spatialNode.children || []) {
-    if (getNodeType(child.type) === 'IfcSpace') {
-      for (const elementId of hierarchy?.bySpace.get(child.expressId) ?? []) {
-        elementIds.add(elementId);
-      }
-    }
-
-    for (const elementId of collectDescendantSpaceElements(child, hierarchy, cache)) {
-      elementIds.add(elementId);
-    }
-  }
-
-  cache.set(spatialNode.expressId, elementIds);
-  return elementIds;
-}
-
-function getSpatialNodeElements(
-  spatialNode: SpatialNode,
-  dataStore: IfcDataStore,
-  nodeType: NodeType,
-  descendantSpaceCache: Map<number, Set<number>>
-): number[] {
-  if (isSpaceLikeSpatialType(spatialNode.type)) {
-    return (dataStore.spatialHierarchy?.bySpace.get(spatialNode.expressId) as number[]) || [];
-  }
-
-  if (!isStoreyLikeSpatialType(spatialNode.type)) {
-    if (!isSpatialStructureType(spatialNode.type)) {
-      return [];
-    }
-    return spatialNode.elements || [];
-  }
-
-  if (nodeType !== 'IfcBuildingStorey') {
-    return [];
-  }
-
-  const storeyElements =
-    (dataStore.spatialHierarchy?.byStorey.get(spatialNode.expressId) as number[]) || [];
-  const descendantSpaceElements = collectDescendantSpaceElements(
-    spatialNode,
-    dataStore.spatialHierarchy,
-    descendantSpaceCache
-  );
-
-  return storeyElements.filter((elementId) => !descendantSpaceElements.has(elementId));
-}
-
-/** Build unified storey data for multi-model mode */
-export function buildUnifiedStoreys(models: Map<string, FederatedModel>): UnifiedStorey[] {
-  if (models.size <= 1) return [];
-
-  const storeysByElevation = new Map<string, UnifiedStorey>();
-
-  for (const [modelId, model] of models) {
-    const dataStore = model.ifcDataStore;
-    if (!dataStore?.spatialHierarchy) continue;
-
-    const hierarchy = dataStore.spatialHierarchy;
-    const { byStorey, storeyElevations } = hierarchy;
-
-    for (const [storeyId, elements] of byStorey.entries()) {
-      const elevation = storeyElevations.get(storeyId) ?? 0;
-      const name = dataStore.entities.getName(storeyId) || `Storey #${storeyId}`;
-      const key = elevationKey(elevation);
-
-      const storeyData: StoreyData = {
-        modelId,
-        storeyId,
-        name,
-        elevation,
-        elements: elements as number[],
-      };
-
-      if (storeysByElevation.has(key)) {
-        const unified = storeysByElevation.get(key)!;
-        unified.storeys.push(storeyData);
-        unified.totalElements += elements.length;
-        if (name.length < unified.name.length) {
-          unified.name = name;
-        }
-      } else {
-        storeysByElevation.set(key, {
-          key,
-          name,
-          elevation,
-          storeys: [storeyData],
-          totalElements: elements.length,
-        });
-      }
-    }
-  }
-
-  return Array.from(storeysByElevation.values())
-    .sort((a, b) => b.elevation - a.elevation);
-}
-
-/** Get all element IDs for a unified storey (as global IDs) - optimized to avoid spread operator */
-export function getUnifiedStoreyElements(
-  unifiedStorey: UnifiedStorey,
-  models: Map<string, FederatedModel>
-): number[] {
-  // Pre-calculate total length for single allocation
-  const totalLength = unifiedStorey.storeys.reduce((sum, s) => sum + s.elements.length, 0);
-  const allElements = new Array<number>(totalLength);
-  let idx = 0;
-  for (const storey of unifiedStorey.storeys) {
-    for (const id of storey.elements) {
-      allElements[idx++] = resolveTreeGlobalId(storey.modelId, id, models);
-    }
-  }
-  return allElements;
-}
+import { effectiveEntityCount } from '@/lib/effective-entity-count';
+import { summarizeObjects } from './objectCountSummary';
+import { elementRowType, emitElementsWithOtherBucket, makeShapeTest, type ElementRowView } from './elementSubtree';
+import { resolveTreeGlobalId } from './productTree';
+import type { TreeNode, UnifiedStorey, HierarchySortMode, ExpansionLookup } from './types';
+import { DEFAULT_HIERARCHY_SORT } from './types';
+import { getSpatialNodeElements } from './spatialElements';
+import {
+  compareStoreyEntries,
+  getNodeType,
+  isLevelLikeSpatialType,
+  storeyDisplayElevationFor,
+  type GeorefMutationsByModel,
+  type StoreyDisplayElevation,
+} from './unifiedStoreys.js';
 
 /** Recursively build spatial nodes (Project -> Site -> Building) */
 function buildSpatialNodes(
@@ -188,9 +54,13 @@ function buildSpatialNodes(
   parentNodeId: string,
   stopAtBuilding: boolean,
   idOffset: number,
-  expandedNodes: Set<string>,
+  expandedNodes: ExpansionLookup,
   nodes: TreeNode[],
-  descendantSpaceCache: Map<number, Set<number>>
+  descendantSpaceCache: Map<number, Set<number>>,
+  sortMode: HierarchySortMode,
+  hasShape: ((id: number) => boolean) | null = null,
+  displayElevationOf: StoreyDisplayElevation | null = null,
+  view: ElementRowView = null,
 ): void {
   const nodeId = `${parentNodeId}-${spatialNode.expressId}`;
   const nodeType = getNodeType(spatialNode.type);
@@ -201,8 +71,31 @@ function buildSpatialNodes(
     return;
   }
 
-  const elements = getSpatialNodeElements(spatialNode, dataStore, nodeType, descendantSpaceCache);
+  const elements = getSpatialNodeElements(spatialNode, dataStore, nodeType, descendantSpaceCache, view);
   const hasDirectElements = elements.length > 0;
+  // The badge answers "how many objects are on this storey"; the rows below
+  // still list everything it contains, so an annotation or a shapeless element
+  // stays selectable without being counted as an object. A space is a spatial
+  // element, so neither it nor its contents roll up here — the count is what
+  // the container directly holds.
+  const spaceChildren = (spatialNode.children ?? []).filter((c) => isSpaceLikeSpatialType(c.type));
+  const objects = summarizeObjects(
+    elements,
+    (id) => elementRowType(dataStore, view, id),
+    hasShape,
+    spaceChildren.length,
+  );
+
+  // Primary label: the entity Name, falling back to the type when absent
+  // ("unknown"). LongName rides alongside as a muted secondary so an ISO 19650
+  // code and its meaning read together, e.g. "01" + "Main Residence" (#1634).
+  const primaryName = (spatialNode.name && spatialNode.name.toLowerCase() !== 'unknown')
+    ? spatialNode.name
+    : nodeType;
+  const secondaryName =
+    spatialNode.longName && spatialNode.longName !== primaryName
+      ? spatialNode.longName
+      : undefined;
 
   // Check if has children
   // In stopAtBuilding mode, buildings have no children (storeys shown separately)
@@ -218,26 +111,37 @@ function buildSpatialNodes(
     expressIds: [spatialNode.expressId],
     globalIds: [resolveTreeGlobalId(modelId, spatialNode.expressId, models)],
     modelIds: [modelId],
-    name: (spatialNode.name && spatialNode.name.toLowerCase() !== 'unknown')
-      ? spatialNode.name
-      : nodeType,
+    modelId,
+    name: primaryName,
+    secondaryName,
     type: nodeType,
     depth,
     hasChildren,
     isExpanded: isNodeExpanded,
     isVisible: true, // Visibility computed lazily during render
-    elementCount: hasDirectElements ? elements.length : undefined,
-    storeyElevation: spatialNode.elevation,
+    elementCount: hasDirectElements ? objects.counted : undefined,
+    countSummary: hasDirectElements ? objects : undefined,
+    storeyDisplayElevation: spatialNode.elevation === undefined
+      ? undefined
+      : (displayElevationOf?.(spatialNode.expressId, spatialNode.elevation) ?? spatialNode.elevation),
     // Store idOffset for lazy visibility computation
     _idOffset: idOffset,
   });
 
   if (isNodeExpanded) {
-    // Sort storeys by elevation descending
-    const shouldSortByElevation = (spatialNode.children || []).some((child) => isStoreyLikeSpatialType(child.type));
-    const sortedChildren = shouldSortByElevation
-      ? [...(spatialNode.children || [])].sort((a, b) => (b.elevation || 0) - (a.elevation || 0))
-      : spatialNode.children || [];
+    // Reorder the level-like children (storeys + facility parts) by the chosen
+    // browser sort mode (#1296), sorting only those rows IN PLACE so non-level
+    // siblings (Site, Building, Space) keep their document position.
+    const children = spatialNode.children || [];
+    const levelChildren = children.filter((child) => isLevelLikeSpatialType(child.type));
+    let sortedChildren = children;
+    if (levelChildren.length > 1) {
+      const sortedLevels = [...levelChildren].sort((a, b) => compareStoreyEntries(a, b, sortMode));
+      let li = 0;
+      sortedChildren = children.map((child) =>
+        isLevelLikeSpatialType(child.type) ? sortedLevels[li++] : child,
+      );
+    }
 
     for (const child of sortedChildren) {
       buildSpatialNodes(
@@ -251,31 +155,32 @@ function buildSpatialNodes(
         idOffset,
         expandedNodes,
         nodes,
-        descendantSpaceCache
+        descendantSpaceCache,
+        sortMode,
+        hasShape,
+        displayElevationOf,
+        view,
       );
     }
 
-    // Add direct spatial children elements for expanded nodes.
+    // Add direct spatial children elements for expanded nodes — each may itself
+    // decompose into nested parts via IfcRelAggregates (issue #1133). Order them
+    // by the active name sort so it reaches inside the storey/space, not just the
+    // storey rows (issue #1476).
     if (hasDirectElements) {
-      for (const elementId of elements) {
-        const globalId = resolveTreeGlobalId(modelId, elementId, models);
-        const entityType = dataStore.entities?.getTypeName(elementId) || 'Unknown';
-        const entityName = dataStore.entities?.getName(elementId) || `${entityType} #${elementId}`;
-
-        nodes.push({
-          id: `element-${modelId}-${elementId}`,
-          expressIds: [elementId],
-          globalIds: [globalId],
-          modelIds: [modelId],
-          name: entityName,
-          type: 'element',
-          ifcType: entityType,
-          depth: depth + 1,
-          hasChildren: false,
-          isExpanded: false,
-          isVisible: true, // Computed lazily during render
-        });
-      }
+      emitElementsWithOtherBucket(
+        elements,
+        modelId,
+        models,
+        dataStore,
+        view,
+        depth + 1,
+        expandedNodes,
+        nodes,
+        sortMode,
+        hasShape,
+        `${nodeId}-other`,
+      );
     }
   }
 }
@@ -284,9 +189,14 @@ function buildSpatialNodes(
 export function buildTreeData(
   models: Map<string, FederatedModel>,
   ifcDataStore: IfcDataStore | null | undefined,
-  expandedNodes: Set<string>,
+  expandedNodes: ExpansionLookup,
   isMultiModel: boolean,
-  unifiedStoreys: UnifiedStorey[]
+  unifiedStoreys: UnifiedStorey[],
+  sortMode: HierarchySortMode = DEFAULT_HIERARCHY_SORT,
+  geometricIds?: ReadonlySet<number>,
+  geometryReadyModelIds?: ReadonlySet<string>,
+  georefMutations?: GeorefMutationsByModel,
+  overlay?: TreeOverlay,
 ): TreeNode[] {
   const nodes: TreeNode[] = [];
 
@@ -309,8 +219,9 @@ export function buildTreeData(
         hasChildren: unified.totalElements > 0,
         isExpanded,
         isVisible: true, // Computed lazily during render
-        elementCount: unified.totalElements,
-        storeyElevation: unified.elevation,
+        elementCount: unified.objects.counted,
+        countSummary: unified.objects,
+        storeyDisplayElevation: unified.displayElevation,
       });
 
       // If expanded, show elements grouped by model
@@ -329,38 +240,48 @@ export function buildTreeData(
             expressIds: [storey.storeyId],
             globalIds: [resolveTreeGlobalId(storey.modelId, storey.storeyId, models)],
             modelIds: [storey.modelId],
+            modelId: storey.modelId,
             name: modelName,
             type: 'model-header',
             depth: 1,
             hasChildren: storey.elements.length > 0,
             isExpanded: contribExpanded,
             isVisible: true, // Computed lazily during render
-            elementCount: storey.elements.length,
+            elementCount: storey.objects.counted,
+            countSummary: storey.objects,
+            // Federated models can sit at different absolute heights even when
+            // their relative elevations group them together; label each one.
+            storeyDisplayElevation: unified.displayElevation === undefined
+              ? storey.displayElevation
+              : undefined,
             _idOffset: offset,
           });
 
-          // If contribution expanded, show elements
-          if (contribExpanded) {
-            const dataStore = model?.ifcDataStore;
-            for (const elementId of storey.elements) {
-              const globalId = resolveTreeGlobalId(storey.modelId, elementId, models);
-              const entityType = dataStore?.entities?.getTypeName(elementId) || 'Unknown';
-              const entityName = dataStore?.entities?.getName(elementId) || `${entityType} #${elementId}`;
-
-              nodes.push({
-                id: `element-${storey.modelId}-${elementId}`,
-                expressIds: [elementId],
-                globalIds: [globalId],
-                modelIds: [storey.modelId],
-                name: entityName,
-                type: 'element',
-                ifcType: entityType,
-                depth: 2,
-                hasChildren: false,
-                isExpanded: false,
-                isVisible: true, // Computed lazily during render
-              });
-            }
+          // If contribution expanded, show elements (assemblies nest their
+          // IfcRelAggregates parts — issue #1133), ordered by the active name
+          // sort so it reaches inside the storey (issue #1476).
+          if (contribExpanded && model?.ifcDataStore) {
+            const view = overlayViewFor(overlay, storey.modelId);
+            emitElementsWithOtherBucket(
+              storey.elements,
+              storey.modelId,
+              models,
+              model.ifcDataStore,
+              view,
+              2,
+              expandedNodes,
+              nodes,
+              sortMode,
+              makeShapeTest(
+                model.ifcDataStore,
+                view,
+                storey.modelId,
+                models,
+                geometricIds,
+                geometryReadyModelIds?.has(storey.modelId),
+              ),
+              `${contribNodeId}-other`,
+            );
           }
         }
       }
@@ -391,20 +312,22 @@ export function buildTreeData(
         expressIds: [],
         globalIds: [],
         modelIds: [modelId],
+        modelId,
         name: model.name,
         type: 'model-header',
         depth: 0,
         hasChildren: hasSpatialHierarchy,
         isExpanded: isModelExpanded,
         isVisible: model.visible,
-        elementCount: model.ifcDataStore?.entityCount,
+        elementCount: effectiveEntityCount(model.ifcDataStore, overlayViewFor(overlay, modelId)),
       });
 
       // If expanded, show Project -> Site -> Building (stop at building, no storeys)
       if (isModelExpanded && model.ifcDataStore?.spatialHierarchy?.project) {
         const descendantSpaceCache = new Map<number, Set<number>>();
+        const view = overlayViewFor(overlay, modelId);
         buildSpatialNodes(
-          model.ifcDataStore.spatialHierarchy.project,
+          effectiveSpatialProject(model.ifcDataStore, view) ?? model.ifcDataStore.spatialHierarchy.project,
           modelId,
           models,
           model.ifcDataStore,
@@ -414,7 +337,11 @@ export function buildTreeData(
           model.idOffset ?? 0,
           expandedNodes,
           nodes,
-          descendantSpaceCache
+          descendantSpaceCache,
+          sortMode,
+          makeShapeTest(model.ifcDataStore, view, modelId, models, geometricIds, geometryReadyModelIds?.has(modelId)),
+          storeyDisplayElevationFor(modelId, model.ifcDataStore, model, georefMutations),
+          view,
         );
       }
     }
@@ -423,8 +350,9 @@ export function buildTreeData(
     const [modelId, model] = Array.from(models.entries())[0];
     if (model.ifcDataStore?.spatialHierarchy?.project) {
       const descendantSpaceCache = new Map<number, Set<number>>();
+      const view = overlayViewFor(overlay, modelId);
       buildSpatialNodes(
-        model.ifcDataStore.spatialHierarchy.project,
+        effectiveSpatialProject(model.ifcDataStore, view) ?? model.ifcDataStore.spatialHierarchy.project,
         modelId,
         models,
         model.ifcDataStore,
@@ -434,14 +362,19 @@ export function buildTreeData(
         model.idOffset ?? 0,
         expandedNodes,
         nodes,
-        descendantSpaceCache
+        descendantSpaceCache,
+        sortMode,
+        makeShapeTest(model.ifcDataStore, view, modelId, models, geometricIds, geometryReadyModelIds?.has(modelId)),
+        storeyDisplayElevationFor(modelId, model.ifcDataStore, model, georefMutations),
+        view,
       );
     }
   } else if (ifcDataStore?.spatialHierarchy?.project) {
     // Legacy single-model mode (no offset)
     const descendantSpaceCache = new Map<number, Set<number>>();
+    const view = overlayViewFor(overlay, 'legacy');
     buildSpatialNodes(
-      ifcDataStore.spatialHierarchy.project,
+      effectiveSpatialProject(ifcDataStore, view) ?? ifcDataStore.spatialHierarchy.project,
       'legacy',
       models,
       ifcDataStore,
@@ -451,295 +384,13 @@ export function buildTreeData(
       0,
       expandedNodes,
       nodes,
-      descendantSpaceCache
+      descendantSpaceCache,
+      sortMode,
+      makeShapeTest(ifcDataStore, view, 'legacy', models, geometricIds, geometryReadyModelIds?.has('legacy')),
+      storeyDisplayElevationFor('legacy', ifcDataStore, undefined, georefMutations),
+      view,
     );
   }
 
   return nodes;
-}
-
-/** Build tree data grouped by IFC class instead of spatial hierarchy.
- *  Only includes entities that have geometry (visible in the 3D viewer).
- *  @param geometricIds Pre-computed set of global IDs with geometry (memoized by caller). */
-export function buildTypeTree(
-  models: Map<string, FederatedModel>,
-  ifcDataStore: IfcDataStore | null | undefined,
-  expandedNodes: Set<string>,
-  isMultiModel: boolean,
-  geometricIds?: Set<number>,
-): TreeNode[] {
-  // Collect entities grouped by IFC class across all models
-  const typeGroups = new Map<string, Array<{ expressId: number; globalId: number; name: string; modelId: string }>>();
-
-  const processDataStore = (dataStore: IfcDataStore, modelId: string) => {
-    for (let i = 0; i < dataStore.entities.count; i++) {
-      const expressId = dataStore.entities.expressId[i];
-      const globalId = resolveTreeGlobalId(modelId, expressId, models);
-
-      // Only include entities that have geometry
-      if (geometricIds && geometricIds.size > 0 && !geometricIds.has(globalId)) continue;
-
-      const typeName = dataStore.entities.getTypeName(expressId) || 'Unknown';
-      const entityName = dataStore.entities.getName(expressId) || `${typeName} #${expressId}`;
-
-      if (!typeGroups.has(typeName)) {
-        typeGroups.set(typeName, []);
-      }
-      typeGroups.get(typeName)!.push({ expressId, globalId, name: entityName, modelId });
-    }
-  };
-
-  // Process all models
-  if (models.size > 0) {
-    for (const [modelId, model] of models) {
-      if (model.ifcDataStore) {
-        processDataStore(model.ifcDataStore, modelId);
-      }
-    }
-  } else if (ifcDataStore) {
-    processDataStore(ifcDataStore, 'legacy');
-  }
-
-  // Sort types alphabetically
-  const sortedTypes = Array.from(typeGroups.keys()).sort();
-
-  const nodes: TreeNode[] = [];
-  for (const typeName of sortedTypes) {
-    const entities = typeGroups.get(typeName)!;
-    const groupNodeId = `type-${typeName}`;
-    const isExpanded = expandedNodes.has(groupNodeId);
-
-    // Store all globalIds on the group node so getNodeElements is O(1),
-    // avoiding a full entity scan when the group is collapsed.
-    const groupGlobalIds = entities.map(e => e.globalId);
-
-    nodes.push({
-      id: groupNodeId,
-      expressIds: entities.map((e) => e.expressId),
-      globalIds: groupGlobalIds,
-      modelIds: [],
-      name: typeName,
-      type: 'type-group',
-      ifcType: typeName,
-      depth: 0,
-      hasChildren: entities.length > 0,
-      isExpanded,
-      isVisible: true,
-      elementCount: entities.length,
-    });
-
-    if (isExpanded) {
-      // Sort elements by name within type group
-      entities.sort((a, b) => a.name.localeCompare(b.name));
-      for (const entity of entities) {
-        const suffix = isMultiModel ? ` [${models.get(entity.modelId)?.name || entity.modelId}]` : '';
-        nodes.push({
-          id: `element-${entity.modelId}-${entity.expressId}`,
-          expressIds: [entity.expressId],
-          globalIds: [entity.globalId],
-          modelIds: [entity.modelId],
-          name: entity.name + suffix,
-          type: 'element',
-          ifcType: typeName,
-          depth: 1,
-          hasChildren: false,
-          isExpanded: false,
-          isVisible: true,
-        });
-      }
-    }
-  }
-
-  return nodes;
-}
-
-/** Build tree data grouped by IFC type entities (IfcWallType, IfcDoorType, etc.).
- *  Shows each type entity as a parent node with its typed instances (occurrences) as children.
- *  Uses IfcRelDefinesByType relationships to find type→occurrence mappings.
- *  Entities without a type are grouped under an "Untyped" section per IFC class. */
-export function buildIfcTypeTree(
-  models: Map<string, FederatedModel>,
-  ifcDataStore: IfcDataStore | null | undefined,
-  expandedNodes: Set<string>,
-  isMultiModel: boolean,
-  geometricIds?: Set<number>,
-): TreeNode[] {
-  // Collect type entities and their typed instances
-  interface TypeEntry {
-    typeExpressId: number;
-    typeName: string;      // e.g. "W01"
-    typeClassName: string;  // e.g. "IfcWallType"
-    modelId: string;
-    globalId: number;
-    instances: Array<{ expressId: number; globalId: number; name: string; modelId: string; ifcType: string }>;
-  }
-
-  // Group by type class name (e.g. "IfcWallType") → individual types
-  const typeClassGroups = new Map<string, TypeEntry[]>();
-
-  const processDataStore = (dataStore: IfcDataStore, modelId: string) => {
-    if (!dataStore.relationships) return;
-
-    // Find all type entities (entities with IS_TYPE flag)
-    for (let i = 0; i < dataStore.entities.count; i++) {
-      const flags = dataStore.entities.flags[i];
-      if (!(flags & EntityFlags.IS_TYPE)) continue;
-
-      const expressId = dataStore.entities.expressId[i];
-      const typeClassName = dataStore.entities.getTypeName(expressId);
-
-      // Skip relationship entities and non-product types
-      if (typeClassName.startsWith('IfcRel') || typeClassName === 'Unknown') continue;
-      const typeName = dataStore.entities.getName(expressId) || `#${expressId}`;
-
-      // Get instances via DefinesByType (forward: type → occurrences)
-      const instanceIds = dataStore.relationships.getRelated(expressId, RelationshipType.DefinesByType, 'forward');
-      const instances: TypeEntry['instances'] = [];
-
-      for (const instId of instanceIds) {
-        const instGlobalId = resolveTreeGlobalId(modelId, instId, models);
-        if (geometricIds && geometricIds.size > 0 && !geometricIds.has(instGlobalId)) continue;
-        const instName = dataStore.entities.getName(instId) || `#${instId}`;
-        const instIfcType = dataStore.entities.getTypeName(instId) || 'Unknown';
-        instances.push({ expressId: instId, globalId: instGlobalId, name: instName, modelId, ifcType: instIfcType });
-      }
-
-      const entry: TypeEntry = {
-        typeExpressId: expressId,
-        typeName,
-        typeClassName,
-        modelId,
-        globalId: resolveTreeGlobalId(modelId, expressId, models),
-        instances,
-      };
-
-      if (!typeClassGroups.has(typeClassName)) {
-        typeClassGroups.set(typeClassName, []);
-      }
-      typeClassGroups.get(typeClassName)!.push(entry);
-    }
-  };
-
-  if (models.size > 0) {
-    for (const [modelId, model] of models) {
-      if (model.ifcDataStore) {
-        processDataStore(model.ifcDataStore, modelId);
-      }
-    }
-  } else if (ifcDataStore) {
-    processDataStore(ifcDataStore, 'legacy');
-  }
-
-  const nodes: TreeNode[] = [];
-
-  // Sort type class groups alphabetically
-  const sortedClassNames = Array.from(typeClassGroups.keys()).sort();
-
-  for (const className of sortedClassNames) {
-    const types = typeClassGroups.get(className)!;
-    const classNodeId = `typeclass-${className}`;
-    const isClassExpanded = expandedNodes.has(classNodeId);
-
-    // Total instances across all types in this class
-    const totalInstances = types.reduce((sum, t) => sum + t.instances.length, 0);
-    // Collect all instance globalIds for visibility/isolation
-    const allInstanceGlobalIds = types.flatMap(t => t.instances.map(i => i.globalId));
-
-    nodes.push({
-      id: classNodeId,
-      expressIds: types.flatMap(t => t.instances.map(i => i.expressId)),
-      globalIds: allInstanceGlobalIds,
-      modelIds: [],
-      name: className,
-      type: 'type-group',
-      ifcType: className,
-      depth: 0,
-      hasChildren: types.length > 0,
-      isExpanded: isClassExpanded,
-      isVisible: true,
-      elementCount: totalInstances,
-    });
-
-    if (isClassExpanded) {
-      // Sort types by name
-      types.sort((a, b) => a.typeName.localeCompare(b.typeName));
-
-      for (const typeEntry of types) {
-        const typeNodeId = `ifctype-${typeEntry.modelId}-${typeEntry.typeExpressId}`;
-        const isTypeExpanded = expandedNodes.has(typeNodeId);
-        const instanceGlobalIds = typeEntry.instances.map(i => i.globalId);
-        const suffix = isMultiModel ? ` [${models.get(typeEntry.modelId)?.name || typeEntry.modelId}]` : '';
-
-        nodes.push({
-          id: typeNodeId,
-          expressIds: typeEntry.instances.map(i => i.expressId),
-          globalIds: instanceGlobalIds,
-          entityExpressId: typeEntry.typeExpressId,
-          modelIds: [typeEntry.modelId],
-          name: `${typeEntry.typeName}${suffix}`,
-          type: 'ifc-type',
-          ifcType: typeEntry.typeClassName,
-          depth: 1,
-          hasChildren: typeEntry.instances.length > 0,
-          isExpanded: isTypeExpanded,
-          isVisible: true,
-          elementCount: typeEntry.instances.length,
-        });
-
-        if (isTypeExpanded) {
-          typeEntry.instances.sort((a, b) => a.name.localeCompare(b.name));
-          for (const inst of typeEntry.instances) {
-            const instSuffix = isMultiModel ? ` [${models.get(inst.modelId)?.name || inst.modelId}]` : '';
-            nodes.push({
-              id: `element-${inst.modelId}-${inst.expressId}`,
-              expressIds: [inst.expressId],
-              globalIds: [inst.globalId],
-              modelIds: [inst.modelId],
-              name: inst.name + instSuffix,
-              type: 'element',
-              ifcType: inst.ifcType,
-              depth: 2,
-              hasChildren: false,
-              isExpanded: false,
-              isVisible: true,
-            });
-          }
-        }
-      }
-    }
-  }
-
-  return nodes;
-}
-
-/** Filter nodes based on search query */
-export function filterNodes(nodes: TreeNode[], searchQuery: string): TreeNode[] {
-  if (!searchQuery.trim()) return nodes;
-  const query = searchQuery.toLowerCase();
-  return nodes.filter(node =>
-    node.name.toLowerCase().includes(query) ||
-    node.type.toLowerCase().includes(query)
-  );
-}
-
-/** Split filtered nodes into storeys and models sections (for multi-model mode) */
-export function splitNodes(
-  filteredNodes: TreeNode[],
-  isMultiModel: boolean
-): { storeysNodes: TreeNode[]; modelsNodes: TreeNode[] } {
-  if (!isMultiModel) {
-    // Single model mode - all nodes go in storeys section (which is the full hierarchy)
-    return { storeysNodes: filteredNodes, modelsNodes: [] };
-  }
-
-  // Find the models-header index to split
-  const modelsHeaderIdx = filteredNodes.findIndex(n => n.id === 'models-header');
-  if (modelsHeaderIdx === -1) {
-    return { storeysNodes: filteredNodes, modelsNodes: [] };
-  }
-
-  return {
-    storeysNodes: filteredNodes.slice(0, modelsHeaderIdx),
-    modelsNodes: filteredNodes.slice(modelsHeaderIdx + 1), // Skip the models-header itself
-  };
 }

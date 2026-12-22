@@ -26,19 +26,57 @@
  */
 
 import proj4 from 'proj4';
+import { isGeographicProj4, projectedDefinitionInMetres } from '@ifc-lite/geo/proj4';
+export { computeGridConvergence } from '@ifc-lite/geo/proj4';
 import type { MapConversion, ProjectedCRS } from '@ifc-lite/parser';
 import type { CoordinateInfo } from '@ifc-lite/geometry';
-import { resolveProjection } from './reproject';
+import { effectiveMapConversionForGeometry, resolveProjection } from './reproject';
+import {
+  resolveTerrainElevationDetailed,
+  type ResolveTerrainElevationOptions,
+  type TerrainElevationSample,
+} from './terrain-elevation';
+import { resolveMapUnitToMetreScale } from './geo-scale';
+import { viewerToEnuRotation, type ViewerToEnuRotation } from './viewer-enu-rotation';
+import { ecefCameraFrame } from './ecef-camera-frame';
+import { viewBasis } from '@ifc-lite/renderer';
+import { ifcToViewerAxes } from './coordinate-frame';
+import { resolveMapAxisDirection } from './map-axis-direction';
+import { buildViewerToEcefMatrix } from './cesium-viewer-frame';
+import { loadCesium } from '@/components/viewer/cesium/cesium-module';
+import { createBridgeGlobe, createExactCameraFrame } from './bridge-globe';
+import type { GeoMapping } from './geo-warp';
+import type { GlobePlacementMode, GlobePlacementPlan } from './globe-placement';
+import {
+  computeCesiumModelOrigin,
+  type CesiumModelOriginInfo,
+  type GeodesicPosition,
+} from './cesium-model-origin';
 
-export interface GeodesicPosition {
-  longitude: number;
-  latitude: number;
-  height: number;
-}
+// Re-exported so existing importers keep resolving it from the bridge; the
+// definitions now live in the dependency-free `viewer-enu-rotation`,
+// `ecef-camera-frame`, and `cesium-model-origin` modules.
+export { viewerToEnuRotation, type ViewerToEnuRotation } from './viewer-enu-rotation';
+export { ecefCameraFrame, type EcefCameraFrame } from './ecef-camera-frame';
+export {
+  computeCesiumModelOrigin,
+  type CesiumModelOriginInfo,
+  type GeodesicPosition,
+};
 
 export interface CesiumBridge {
   modelOrigin: GeodesicPosition;
   rotationAngle: number;
+  /**
+   * The convergence-corrected viewer-to-ENU rotation this bridge computed once
+   * at creation. Exposed so the model-placement matrix reuses the exact same
+   * rotation as the camera frame (a pure consumer) instead of re-deriving a
+   * grid-only one; they must not drift, else the 3D model sits rotated by the
+   * meridian convergence off the true-north basemap. See #1408.
+   */
+  viewerRotation: ViewerToEnuRotation;
+  /** Effective FactorZ/Scale coefficient for viewer Y-up deltas. */
+  viewerUpScale: number;
 
   /**
    * Sync the Cesium camera using lookAtTransform with a viewer→ECEF matrix.
@@ -59,139 +97,139 @@ export interface CesiumBridge {
   queryTerrainHeight(
     Cesium: typeof import('cesium'),
     viewer: InstanceType<typeof import('cesium').Viewer>,
-  ): Promise<number | null>;
+    options?: ResolveTerrainElevationOptions,
+  ): Promise<TerrainElevationSample | null>;
 
+  /**
+   * WGS84 XY with physical IFC-authored orthometric height (no geoid/placement
+   * override). In Exact placement a projected CRS goes through `geoMapping`,
+   * the mapping the model was baked with; in Anchor placement it keeps the
+   * anchor's map formula. Either way the pick is where the model is drawn.
+   */
   viewerToGeodetic(vx: number, vy: number, vz: number): GeodesicPosition | null;
+  /** Per-vertex mapping for a projected CRS (`geo-warp.ts`); null for a geographic one. */
+  geoMapping: GeoMapping | null;
+  /** Anchor or Exact, with the anchor-error estimate behind an Auto decision. */
+  placement: GlobePlacementPlan;
 }
 
-const TERRAIN_QUERY_RETRY_DELAY_MS = 3000;
 
 export async function createCesiumBridge(
   mapConversion: MapConversion,
   projectedCRS: ProjectedCRS,
   coordinateInfo?: CoordinateInfo,
   lengthUnitScale = 1,
+  /**
+   * If provided, replaces the IFC-derived origin altitude (mapConversion's
+   * OrthogonalHeight + viewer-space Z) for the enuToEcef origin used by both
+   * the camera frame and the model matrix. Pass the terrain-clamped placement
+   * here to bake "model on terrain" into the bridge from creation, so the
+   * model never has to be moved after loading into Cesium.
+   */
+  placementHeightOverride?: number,
+  /**
+   * When true, the authored `OrthogonalHeight` is treated as already
+   * ellipsoidal and the geoid undulation N is NOT added (forwarded to
+   * `computeCesiumModelOrigin`). Default applies the correction. (#1355)
+   */
+  heightsAreEllipsoidal?: boolean,
+  /** Globe placement setting (`globe-placement.ts`); Anchor when omitted. */
+  placementMode: GlobePlacementMode = 'anchor',
 ): Promise<CesiumBridge | null> {
   const projDef = await resolveProjection(projectedCRS);
   if (!projDef) return null;
 
-  const hScale = mapConversion.scale ?? 1.0;
-  const absc = mapConversion.xAxisAbscissa ?? 1.0;
-  const ordi = mapConversion.xAxisOrdinate ?? 0.0;
+  // Map-absolute geometry (#2526): the Helmert rotation below must use the
+  // same neutralised conversion as `computeCesiumModelOrigin`, or the model
+  // spins by the double-applied XAxis rotation around a correct origin.
+  const geographic = isGeographicProj4(projDef);
+  // `computeCesiumModelOrigin` needs the AUTHORED conversion: it detects
+  // map-absolute geometry from the authored anchor (a neutralised copy has
+  // zero offsets, so the grid-to-ground scale never applied in the bridge).
+  const authoredConversion = mapConversion;
+  if (!geographic) mapConversion = effectiveMapConversionForGeometry(
+    mapConversion,
+    resolveMapUnitToMetreScale(projectedCRS.mapUnitScale, lengthUnitScale),
+    coordinateInfo,
+  );
+  const axis = resolveMapAxisDirection(mapConversion.xAxisAbscissa, mapConversion.xAxisOrdinate);
+  if (!axis) return null;
+  const { a: absc, b: ordi } = axis; // scalars: narrowing is lost inside `viewerToGeodetic`
   const rotAngle = Math.atan2(ordi, absc);
 
   const shift = coordinateInfo?.originShift ?? { x: 0, y: 0, z: 0 };
-  const rtc = coordinateInfo?.wasmRtcOffset;
-  const rtcYup = rtc
-    ? { x: rtc.x, y: rtc.z, z: -rtc.y }
-    : { x: 0, y: 0, z: 0 };
-
-  const bounds = coordinateInfo?.originalBounds;
-  const modelVX = bounds ? (bounds.min.x + bounds.max.x) / 2 : 0;
-  const modelVY = bounds ? (bounds.min.y + bounds.max.y) / 2 : 0;
-  const modelVZ = bounds ? (bounds.min.z + bounds.max.z) / 2 : 0;
-
-  // ── Compute model origin in WGS84 ──
-  const owx = modelVX + shift.x + rtcYup.x;
-  const owy = modelVY + shift.y + rtcYup.y;
-  const owz = modelVZ + shift.z + rtcYup.z;
-  // Viewer Y-up → IFC Z-up
-  const oIfcX = owx;
-  const oIfcY = -owz;
-  const oIfcZ = owy;
-  // Geometry coordinates (oIfcX/Y/Z) are already in metres (the geometry engine
-  // converts from the IFC file's native unit during extraction). MapConversion
-  // values use the unit from IfcProjectedCRS.MapUnit; fall back to project unit.
-  const mapScale = projectedCRS.mapUnitScale ?? lengthUnitScale;
-  const oEasting = mapConversion.eastings * mapScale + hScale * (absc * oIfcX - ordi * oIfcY);
-  const oNorthing = mapConversion.northings * mapScale + hScale * (ordi * oIfcX + absc * oIfcY);
-  const oHeight = mapConversion.orthogonalHeight * mapScale + oIfcZ;
-
-  let originLon: number, originLat: number;
-  try {
-    const [lon, lat] = proj4(projDef, 'WGS84', [oEasting, oNorthing]);
-    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
-    originLon = lon;
-    originLat = lat;
-  } catch {
-    return null;
-  }
-
+  const rtcYup = ifcToViewerAxes(coordinateInfo?.wasmRtcOffset ?? { x: 0, y: 0, z: 0 });
+  const origin = await computeCesiumModelOrigin(
+    authoredConversion,
+    projectedCRS,
+    coordinateInfo,
+    lengthUnitScale,
+    placementHeightOverride,
+    heightsAreEllipsoidal,
+  );
+  if (!origin) return null;
   const modelOrigin: GeodesicPosition = {
-    longitude: originLon,
-    latitude: originLat,
-    height: oHeight,
+    longitude: origin.longitude,
+    latitude: origin.latitude,
+    height: origin.height,
   };
+  const mapScale = resolveMapUnitToMetreScale(projectedCRS.mapUnitScale, lengthUnitScale);
+  // Scalars, because TypeScript does not keep `origin`'s narrowing inside the callbacks.
+  const { height: oHeight, longitude: originLon, latitude: originLat } = origin;
+  const { scaleX: originScaleX, scaleY: originScaleY, scaleZ: originScaleZ } = origin;
 
-  // ── Build the viewer→ENU 3x3 rotation matrix ──
-  // This converts a DELTA vector from viewer space to ENU.
-  // Step 1: viewer Y-up → IFC Z-up: (vx, vy, vz) → (vx, -vz, vy)
-  // Step 2: Helmert rotation: (ifcX, ifcY) → (east, north) with scale
-  //
-  // Combined as a 3x3 matrix M where [east, north, up] = M * [vx, vy, vz]:
-  //   east  = hScale * (absc * vx - ordi * (-vz))  = hScale * (absc*vx + ordi*vz)
-  //   north = hScale * (ordi * vx + absc * (-vz))   = hScale * (ordi*vx - absc*vz)
-  //   up    = vy  (ifcZ = vy, vertical is viewer Y)
-  //
-  // So M = [hScale*absc,   0,  hScale*ordi ]
-  //        [hScale*ordi,   0, -hScale*absc ]
-  //        [0,             1,  0           ]
-  // Viewer-space deltas are already in metres (geometry engine converts during
-  // extraction), so no lengthUnitScale needed here.
-  const m00 = hScale * absc;   // east  from vx
-  const m01 = 0;               // east  from vy
-  const m02 = hScale * ordi;   // east  from vz
-  const m10 = hScale * ordi;   // north from vx
-  const m11 = 0;               // north from vy
-  const m12 = -hScale * absc;  // north from vz
-  const m20 = 0;               // up    from vx
-  const m21 = 1;               // up    from vy (vertical = viewer Y, already metres)
-  const m22 = 0;               // up    from vz
-
+  // Build the viewer-to-ENU 3x3 rotation matrix (converts a delta vector from
+  // viewer space to ENU). Viewer Y-up maps to IFC Z-up ((vx,vy,vz) -> (vx,-vz,
+  // vy)), then the Helmert grid alignment, then the meridian convergence
+  // R(gamma) into true-north ENU; `viewerToEnuRotation` composes all three
+  // (up = vy). The model-placement matrix reuses the very same `rot` via
+  // `bridge.viewerRotation` so the two never drift. Viewer deltas are metres.
+  // Grid-coordinate sources are drawn at ground length (`groundScale` = 1/k_c);
+  // `viewerToGeodetic` keeps the unscaled map formula, which is exact for them.
+  const rot = viewerToEnuRotation(
+    originScaleX * origin.groundScale, absc, ordi, origin.gamma, originScaleY * origin.groundScale,
+  );
+  // A geographic CRS is a topocentric frame: the anchor placement is its exact meaning.
+  const globe = geographic ? null : createBridgeGlobe({
+    projDef, mapConversion: authoredConversion, projectedCRS, lengthUnitScale, origin, coordinateInfo,
+    heightsAreEllipsoidal, requested: placementMode,
+  });
+  const placement: GlobePlacementPlan = globe?.plan
+    ?? { requested: placementMode, mode: 'anchor', estimate: null, prescribed: null, key: '' };
+  const exactMapping = globe && placement.mode === 'exact' ? globe.mapping : null;
+  const exactCameraFrame = exactMapping ? createExactCameraFrame(exactMapping, modelOrigin) : null;
   // ── Cache for ECEF objects ──
   let viewerToEcefMatrix: InstanceType<typeof import('cesium').Matrix4> | null = null;
-  let modelOriginCartesian: InstanceType<typeof import('cesium').Cartesian3> | null = null;
   let cachedClampUp: number | null = null;
 
   function ensureEcefCache(Cesium: typeof import('cesium'), clampUp: number) {
     if (cachedClampUp === clampUp && viewerToEcefMatrix !== null) return;
     cachedClampUp = clampUp;
 
-    const originWithClamp = Cesium.Cartesian3.fromDegrees(
-      originLon, originLat, oHeight + clampUp,
-    );
-    modelOriginCartesian = originWithClamp;
-
-    // Get ENU→ECEF 4x4 matrix at model origin
-    const enuToEcef = Cesium.Transforms.eastNorthUpToFixedFrame(originWithClamp);
-
-    // Build viewer→ECEF = enuToEcef * viewerToENU
-    // viewerToENU is: translate(-modelCenter) then rotate by M
-    // As a 4x4: columns are the ENU directions of viewer axes, translation is -modelCenter in ENU
-    //
-    // viewerToENU_4x4 = [ m00  m01  m02  tx ]
-    //                    [ m10  m11  m12  ty ]
-    //                    [ m20  m21  m22  tz ]
-    //                    [ 0    0    0    1  ]
-    // where (tx, ty, tz) = M * (-modelVX, -modelVY, -modelVZ)
-    const tx = m00 * (-modelVX) + m01 * (-modelVY) + m02 * (-modelVZ);
-    const ty = m10 * (-modelVX) + m11 * (-modelVY) + m12 * (-modelVZ);
-    const tz = m20 * (-modelVX) + m21 * (-modelVY) + m22 * (-modelVZ);
-
-    // Cesium Matrix4 is column-major
-    const viewerToEnu = new Cesium.Matrix4(
-      m00, m01, m02, tx,
-      m10, m11, m12, ty,
-      m20, m21, m22, tz,
-      0,   0,   0,   1,
-    );
-
-    // Compose: viewerToEcef = enuToEcef * viewerToEnu
-    viewerToEcefMatrix = Cesium.Matrix4.multiply(
-      enuToEcef, viewerToEnu, new Cesium.Matrix4(),
+    viewerToEcefMatrix = buildViewerToEcefMatrix(
+      Cesium,
+      { longitude: originLon, latitude: originLat, height: oHeight + clampUp },
+      rot,
+      originScaleZ,
+      coordinateInfo,
     );
   }
 
+  /**
+   * Sync the Cesium camera from the IFC viewer's camera state.
+   *
+   * Best practice for an externally-driven camera: keep Cesium's screen-space
+   * controller fully disabled (Effect 1) and write camera state directly in
+   * ECEF coordinates. We previously called `lookAtTransform` so we could set
+   * position/direction/up in viewer-space, but that locks Cesium's reference
+   * frame and constrains certain operations (rotate, tilt, zoom) to the local
+   * frame — which manifested as "can't orbit upward, camera stuck to terrain"
+   * even though our overlay is supposed to be input-passive.
+   *
+   * Instead, transform the IFC camera's viewer-space pose to ECEF here and
+   * write it. Cesium handles RTC for primitives (Models, 3D Tilesets, terrain)
+   * internally so we don't need a local-frame trick for shader precision.
+   */
   function syncCamera(
     Cesium: typeof import('cesium'),
     viewer: InstanceType<typeof import('cesium').Viewer>,
@@ -202,51 +240,79 @@ export async function createCesiumBridge(
     terrainClampOffset?: number,
   ): void {
     const clampUp = terrainClampOffset ?? 0;
-    ensureEcefCache(Cesium, clampUp);
-    if (!viewerToEcefMatrix) return;
+    // Exact: the baked model's frame, linearised at the target (`bridge-globe.ts`).
+    const exactMatrix = exactCameraFrame?.(Cesium, camTarget, clampUp) ?? null;
+    if (!exactMatrix) ensureEcefCache(Cesium, clampUp);
+    const frameMatrix = exactMatrix ?? viewerToEcefMatrix;
+    if (!frameMatrix) return;
 
-    // Set the camera's reference frame to our viewer→ECEF transform.
-    // After this call, all camera properties (position, direction, up)
-    // are interpreted in IFC VIEWER coordinates, not ECEF.
-    viewer.camera.lookAtTransform(viewerToEcefMatrix);
+    // Make sure no prior lookAtTransform is still in effect — if the
+    // overlay was activated from a previous bridge that called it, the
+    // camera could still be locked to that frame.
+    viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
 
-    // Now set camera in VIEWER coordinates — Cesium applies the transform
-    viewer.camera.position = new Cesium.Cartesian3(camPos.x, camPos.y, camPos.z);
-
-    const dirX = camTarget.x - camPos.x;
-    const dirY = camTarget.y - camPos.y;
-    const dirZ = camTarget.z - camPos.z;
-    const dirLen = Math.sqrt(dirX * dirX + dirY * dirY + dirZ * dirZ);
-    if (dirLen > 1e-8) {
-      viewer.camera.direction = new Cesium.Cartesian3(
-        dirX / dirLen, dirY / dirLen, dirZ / dirLen,
-      );
-    }
-
-    viewer.camera.up = new Cesium.Cartesian3(camUp.x, camUp.y, camUp.z);
-
-    // Recompute right = direction × up (maintain orthonormality)
-    const right = Cesium.Cartesian3.cross(
-      viewer.camera.direction, viewer.camera.up, new Cesium.Cartesian3(),
+    // Transform IFC viewer-space pose → ECEF.
+    // Position uses full matrix (rotation + translation).
+    const posECEF = Cesium.Matrix4.multiplyByPoint(
+      frameMatrix,
+      new Cesium.Cartesian3(camPos.x, camPos.y, camPos.z),
+      new Cesium.Cartesian3(),
     );
-    Cesium.Cartesian3.normalize(right, right);
-    viewer.camera.right = right;
+    const targetECEF = Cesium.Matrix4.multiplyByPoint(
+      frameMatrix,
+      new Cesium.Cartesian3(camTarget.x, camTarget.y, camTarget.z),
+      new Cesium.Cartesian3(),
+    );
 
-    // Sync FOV — CRITICAL for preventing model drift.
-    // IFC renderer uses `fov` as VERTICAL FOV always.
-    // Cesium's PerspectiveFrustum.fov is HORIZONTAL when aspect > 1 (landscape).
-    // If we set Cesium's fov = IFC's vertical fov, Cesium treats it as horizontal,
-    // producing a completely different projection — the model slides during orbit.
-    // Fix: convert vertical FOV → horizontal FOV.
+    // Up: rotate the viewer-space up vector to ECEF (rotation only, no
+    // translation — multiplyByPointAsVector ignores the translation column).
+    //
+    // Resolved through the renderer's own `viewBasis` first, rather than sent
+    // raw. `camera.getUp()` is deliberately unsanitised mutable state, and in
+    // a straight-down plan view it is PARALLEL to the view direction, so the
+    // frame has to come from somewhere else — and the renderer has already
+    // decided where, because that same substitution is what the IFC image on
+    // screen was drawn with. Rotating the renderer's answer into ECEF keeps
+    // the Cesium background and the model in one orientation; letting
+    // `ecefCameraFrame` pick its own Earth-fixed substitute instead would
+    // leave the basemap rotated against the model by `viewerRotation`'s grid
+    // convergence exactly in the view the overlay is most used in, and the
+    // viewer-space roll is gone by the time the helper sees the pose.
+    //
+    // It also removes the whole class of near-parallel numerical residue at
+    // source: `viewBasis.up` is exactly orthogonal to the viewer-space view
+    // direction, and the viewer→ECEF transform is a rigid rotation.
+    const resolvedUp = viewBasis(camPos, camTarget, camUp).up;
+    const upECEF = Cesium.Matrix4.multiplyByPointAsVector(
+      frameMatrix,
+      new Cesium.Cartesian3(resolvedUp.x, resolvedUp.y, resolvedUp.z),
+      new Cesium.Cartesian3(),
+    );
+
+    // Direction / up / right in one orthonormalising derivation — recomputed
+    // fresh each frame so the basis stays clean. (The "drift" the original
+    // implementation worried about only matters if we read Cesium's camera
+    // state back into our calculations; we always recompute from the IFC
+    // source of truth.) `null` = the pose carries no view direction at all
+    // (target ≡ position, or a non-finite coordinate): leave the Cesium
+    // camera where it is rather than writing NaN into it (#2495).
+    const frame = ecefCameraFrame(posECEF, targetECEF, upECEF);
+    if (!frame) return;
+
+    viewer.camera.position = posECEF;
+    viewer.camera.direction = new Cesium.Cartesian3(...frame.direction);
+    viewer.camera.up = new Cesium.Cartesian3(...frame.up);
+    viewer.camera.right = new Cesium.Cartesian3(...frame.right);
+
+    // Sync FOV — IFC renderer reports VERTICAL FOV; Cesium's
+    // PerspectiveFrustum.fov is HORIZONTAL when aspect > 1 (landscape).
+    // Convert vertical → horizontal so the projection matches.
     const frustum = viewer.camera.frustum;
     if (frustum instanceof Cesium.PerspectiveFrustum) {
       const aspect = frustum.aspectRatio || (viewer.canvas.width / viewer.canvas.height);
       if (aspect > 1) {
-        // Landscape: Cesium expects horizontal FOV
-        // horizontal_fov = 2 * atan(aspect * tan(vertical_fov / 2))
         frustum.fov = 2 * Math.atan(aspect * Math.tan(fov / 2));
       } else {
-        // Portrait: Cesium uses fov as vertical — pass through
         frustum.fov = fov;
       }
     }
@@ -254,53 +320,53 @@ export async function createCesiumBridge(
     viewer.scene.requestRender();
   }
 
-  async function queryTerrainHeight(
+  /** Resolve terrain elevation at the model origin via the shared pipeline. */
+  function queryTerrainHeight(
     Cesium: typeof import('cesium'),
     viewer: InstanceType<typeof import('cesium').Viewer>,
-  ): Promise<number | null> {
-    const position = Cesium.Cartographic.fromDegrees(originLon, originLat);
-
-    try {
-      const globeHeight = viewer.scene.globe.getHeight(position);
-      if (globeHeight !== undefined && Number.isFinite(globeHeight)) {
-        return globeHeight;
-      }
-    } catch { /* not available yet */ }
-
-    try {
-      const terrainProvider = viewer.terrainProvider;
-      if (terrainProvider) {
-        const results = await Cesium.sampleTerrainMostDetailed(terrainProvider, [position]);
-        if (results && results.length > 0 && Number.isFinite(results[0].height)) {
-          return results[0].height;
-        }
-      }
-    } catch { /* terrain sampling failed */ }
-
-    await new Promise(r => setTimeout(r, TERRAIN_QUERY_RETRY_DELAY_MS));
-    try {
-      const globeHeight = viewer.scene.globe.getHeight(position);
-      if (globeHeight !== undefined && Number.isFinite(globeHeight)) {
-        return globeHeight;
-      }
-    } catch { /* still not available */ }
-
-    return null;
+    options: ResolveTerrainElevationOptions = {},
+  ): Promise<TerrainElevationSample | null> {
+    return resolveTerrainElevationDetailed(Cesium, viewer, originLat, originLon, options);
   }
 
+  // Geographic XY uses the exact rendered ENU/ECEF geometry. Heights retain
+  // the authored IFC contract shared with projected picks, before geoid/override.
+  const geographicCesium = geographic ? await loadCesium() : null;
+  // Model picks keep an immutable frame; syncCamera's terrain clamp changes
+  // only its camera cache, never the model's base-origin placement.
+  const geographicModelFrame = geographicCesium
+    ? buildViewerToEcefMatrix(geographicCesium, modelOrigin, rot, originScaleZ, coordinateInfo)
+    : null;
   function viewerToGeodetic(vx: number, vy: number, vz: number): GeodesicPosition | null {
+    if (![vx, vy, vz].every(Number.isFinite)) return null;
     const wx = vx + shift.x + rtcYup.x;
     const wy = vy + shift.y + rtcYup.y;
     const wz = vz + shift.z + rtcYup.z;
     const ifcX = wx;
     const ifcY = -wz;
     const ifcZ = wy;
+    const height = mapConversion.orthogonalHeight * mapScale + originScaleZ * ifcZ;
+    if (geographicCesium && geographicModelFrame) {
+      const ecef = geographicCesium.Matrix4.multiplyByPoint(geographicModelFrame,
+        new geographicCesium.Cartesian3(vx, vy, vz), new geographicCesium.Cartesian3());
+      const point = geographicCesium.Cartographic.fromCartesian(ecef);
+      if (!point) return null;
+      return { longitude: geographicCesium.Math.toDegrees(point.longitude),
+        latitude: geographicCesium.Math.toDegrees(point.latitude), height };
+    }
+    // Exact: the pick is where the baked model drew the point (`geo-warp.ts`).
+    // Anchor keeps the anchor formula below, which is where it drew it.
+    if (exactMapping) {
+      const point = exactMapping.toGeodetic(vx, vy, vz);
+      return point ? { longitude: point.longitude, latitude: point.latitude, height } : null;
+    }
     // Viewer coords (ifcX/Y/Z) are already in metres; only MapConversion values need scaling
-    const easting = mapConversion.eastings * mapScale + hScale * (absc * ifcX - ordi * ifcY);
-    const northing = mapConversion.northings * mapScale + hScale * (ordi * ifcX + absc * ifcY);
-    const height = mapConversion.orthogonalHeight * mapScale + ifcZ;
+    const easting = mapConversion.eastings * mapScale
+      + absc * originScaleX * ifcX - ordi * originScaleY * ifcY;
+    const northing = mapConversion.northings * mapScale
+      + ordi * originScaleX * ifcX + absc * originScaleY * ifcY;
     try {
-      const [lon, lat] = proj4(projDef!, 'WGS84', [easting, northing]);
+      const [lon, lat] = proj4(projectedDefinitionInMetres(projDef!), 'WGS84', [easting, northing]);
       if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
       return { longitude: lon, latitude: lat, height };
     } catch {
@@ -311,8 +377,12 @@ export async function createCesiumBridge(
   return {
     modelOrigin,
     rotationAngle: rotAngle,
+    viewerRotation: rot,
+    viewerUpScale: originScaleZ,
     syncCamera,
     queryTerrainHeight,
     viewerToGeodetic,
+    geoMapping: globe?.mapping ?? null,
+    placement,
   };
 }

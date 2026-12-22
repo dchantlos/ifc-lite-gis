@@ -92,14 +92,14 @@ export function createAddLayerPanel(view: SceneView): HTMLElement {
           portalItem: new PortalItem({ id: value }),
         });
       }
+      if (!view.map) throw new Error('The scene is no longer available.');
       view.map.add(layer);
       setStatus(`Added: ${layer.title || layer.id}`);
       input.value = '';
       // Zoom to the new layer if it has an extent.
       try {
         await layer.when();
-        const extent = (layer as unknown as { fullExtent?: __esri.Extent }).fullExtent;
-        if (extent) view.goTo(extent).catch(() => { /* ignore */ });
+        if (layer.fullExtent) await view.goTo(layer.fullExtent);
       } catch (err) {
         console.warn('[AddLayerPanel] zoom-to-layer failed', err);
       }

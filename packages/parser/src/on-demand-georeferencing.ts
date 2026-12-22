@@ -1,0 +1,306 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+/**
+ * The georeferencing member of the `extract*OnDemand` family. Split out of
+ * on-demand-extractors.ts to keep that module under its size ratchet; the
+ * behaviour is unchanged and on-demand-extractors.ts re-exports the entry
+ * point, so every existing import keeps resolving.
+ */
+
+import { EntityExtractor } from './entity-extractor.js';
+import { CompactEntityIndex } from './compact-entity-index.js';
+import { LazyByTypeMap } from './lazy-by-type-map.js';
+import type { IfcDataStore } from './columnar-parser.js';
+import {
+    extractIfc4Georeferencing,
+    withGeoreferenceFallbacks,
+    type GeoreferenceInfo,
+} from './georef-extractor.js';
+import { extractGeoreferenceCandidates, type GeoreferenceCandidates } from './georef-candidates.js';
+import { oncePerStore } from './on-demand-cache.js';
+import { georefPsetKey, type GeorefPsetKey } from './georef-epset.js';
+import { getString } from './attribute-helpers.js';
+
+/**
+ * Extract georeferencing info from on-demand store (source buffer + entityIndex).
+ * Bridges to the entity-based georef extractor by resolving entities lazily.
+ *
+ * Memoized per store. When IfcMapConversion/IfcProjectedCRS claim no georeference
+ * (e.g. IFC2x3 files that carry CRS in ePSet_MapConversion) the underlying
+ * scan considers every IfcPropertySet to match by name. A conservative resident
+ * byte filter skips ordinary names without decoding their property lists.
+ * The viewer calls this on the load/render path (ViewportContainer's Cesium-availability check), which
+ * re-runs on every streamed geometry batch, so without caching the cost is
+ * O(batches x propertySets) and can turn a multi-second load into minutes.
+ * Caching collapses it to a single scan per store. Safe because the result is a
+ * pure function of the immutable source + entityIndex; georef *edits* are layered
+ * on top later in getEffectiveGeoreference(), not here.
+ */
+export function extractGeoreferencingOnDemand(store: IfcDataStore): GeoreferenceInfo | null {
+    if (store.georeferencing !== undefined) return store.georeferencing;
+    // Don't cache a not-yet-loaded store — it may gain source/entityIndex later.
+    if (!store.source?.length || !store.entityIndex) return null;
+    return oncePerStore(store, 'georef', () => computeGeoreferencingOnDemand(store));
+}
+
+/**
+ * Every georeferencing source the store's file carries, losers included (see
+ * {@link extractGeoreferenceCandidates}). Unlike
+ * {@link extractGeoreferencingOnDemand} this always scans the property sets
+ * for the IFC2x3 ePSets, because a diagnosis wants them even when the IFC4
+ * entities win; so it is not memoized and does not belong on a render path.
+ * Null when the store has no STEP source to read.
+ */
+export function extractGeoreferenceCandidatesOnDemand(store: IfcDataStore): GeoreferenceCandidates | null {
+    const loaded = loadGeorefEntities(store);
+    if (!loaded) return null;
+    loadGeorefPropertySets(store, loaded);
+    return extractGeoreferenceCandidates(loaded.entities, loaded.typeMap);
+}
+
+function computeGeoreferencingOnDemand(store: IfcDataStore): GeoreferenceInfo | null {
+    const loaded = loadGeorefEntities(store);
+    if (!loaded) return null;
+
+    // IFC2x3 fallback: models without IfcMapConversion store georeferencing in
+    // ePSet_MapConversion / ePSet_ProjectedCRS property sets. Those aren't
+    // loaded by loadGeorefEntities, so the ePSet fallback had nothing to read and the model fell
+    // back to the legacy IfcSite EPSG:4326 (wrong CRS). Only scan property sets
+    // when the IFC4 result claims nothing, the extractor's own fallback rule: a
+    // refused IfcMapConversion beside a nameless CRS takes the fallbacks too, and
+    // gating on the conversion's presence reported the site there instead of the
+    // ePSet (#4695). Only the georef ePSets + their values are pulled in.
+    const ifc4 = extractIfc4Georeferencing(loaded.entities, loaded.typeMap);
+    if (!ifc4.hasGeoreference) loadGeorefPropertySets(store, loaded);
+
+    if (loaded.entities.size === 0) return null;
+
+    return withGeoreferenceFallbacks(ifc4, loaded.entities, loaded.typeMap);
+}
+
+interface LoadedGeorefEntities {
+    extractor: EntityExtractor;
+    entities: Parameters<typeof extractIfc4Georeferencing>[0];
+    typeMap: Map<string, number[]>;
+    /** Pull an entity and what it references (to `depth` hops) into `entities`. */
+    include: (id: number | null, depth: number) => void;
+}
+
+/** The georef entity types and what they reference, keyed the way the georef extractor reads them. */
+function loadGeorefEntities(store: IfcDataStore): LoadedGeorefEntities | null {
+    if (!store.source?.length || !store.entityIndex) return null;
+
+    const source = store.source;
+    const extractor = new EntityExtractor(source);
+    const { byId, byType } = store.entityIndex;
+
+    // Build a lightweight entity map for just the georef-related types
+    const entityMap = new Map<number, { expressId: number; attributes: unknown[] }>();
+    const typeMap = new Map<string, number[]>();
+
+    // `byType` is keyed by the RAW STEP type name, so asking for a supertype
+    // alone misses every file written with a concrete subtype spelling.
+    // IFC4X3's IfcMapConversionScaled is such a subtype: without it a file
+    // georeferenced that way produced no mapConversion at all — and therefore
+    // no transformMatrix — and was placed at its local origin. Both spellings
+    // fold onto the same mixed-case key the georef extractor reads.
+    const GEOREF_TYPES: ReadonlyArray<readonly [string, string]> = [
+        ['IFCMAPCONVERSION', 'IfcMapConversion'],
+        ['IFCMAPCONVERSIONSCALED', 'IfcMapConversion'],
+        ['IFCPROJECTEDCRS', 'IfcProjectedCRS'],
+        ['IFCRIGIDOPERATION', 'IfcRigidOperation'],
+        ['IFCGEOGRAPHICCRS', 'IfcGeographicCRS'],
+        ['IFCWELLKNOWNTEXT', 'IfcWellKnownText'],
+        ['IFCSITE', 'IfcSite'],
+    ];
+    /** Pull an entity and what it references (to `depth` hops) into the map. */
+    const include = (id: number | null, depth: number): void => {
+        if (id === null || depth < 0) return;
+        let entity = entityMap.get(id);
+        if (!entity) {
+            const ref = byId.get(id);
+            const extracted = ref ? extractor.extractEntity(ref) : null;
+            if (!extracted) return;
+            entity = extracted;
+            entityMap.set(id, entity);
+        }
+        const visit = (value: unknown): void => {
+            if (typeof value === 'number' && Number.isInteger(value)) include(value, depth - 1);
+            else if (Array.isArray(value)) value.forEach(visit);
+        };
+        if (depth > 0) entity.attributes?.forEach(visit);
+    };
+    for (const [typeName, displayName] of GEOREF_TYPES) {
+        const ids = byType.get(typeName);
+        if (!ids?.length) continue;
+
+        const existing = typeMap.get(displayName);
+        typeMap.set(displayName, existing ? [...existing, ...ids] : ids);
+
+        for (const id of ids) {
+            const ref = byId.get(id);
+            if (!ref) continue;
+            const entity = extractor.extractEntity(ref);
+            if (entity) {
+                entityMap.set(id, entity);
+
+                // A geographic CRS's AngleUnit/HeightUnit chain (unit →
+                // IfcMeasureWithUnit → its SI unit) reads a plane-angle
+                // IfcRigidOperation; a rigid operation's TargetCRS may be either CRS.
+                if (typeName === 'IFCGEOGRAPHICCRS' && entity.attributes) {
+                    for (const slot of [4, 5]) {
+                        const unitAttr = entity.attributes[slot];
+                        include(typeof unitAttr === 'number' ? unitAttr : null, 3);
+                    }
+                }
+                if (typeName === 'IFCRIGIDOPERATION' && entity.attributes) {
+                    const targetAttr = entity.attributes[1];
+                    include(typeof targetAttr === 'number' ? targetAttr : null, 0);
+                }
+
+                // For IfcProjectedCRS, also resolve the MapUnit reference (attribute [6])
+                // so the georef extractor can determine the actual unit scale.
+                // Two hops past the unit: an IfcConversionBasedUnit carries its
+                // scale in IfcMeasureWithUnit -> IfcSIUnit. Pulling in only the
+                // unit itself left `resolveMeasureWithUnit` nothing to read, so a
+                // conversion-based unit outside the name table (ifc-lite's own
+                // `US SURVEY FOOT`) read back as the METRE default: a silent
+                // 3.28x error in the map position.
+                if (typeName === 'IFCPROJECTEDCRS' && entity.attributes) {
+                    const mapUnitAttr = entity.attributes[6];
+                    include(typeof mapUnitAttr === 'number' ? mapUnitAttr : null, 2);
+                }
+            }
+        }
+    }
+
+    const loaded: LoadedGeorefEntities = {
+        extractor,
+        entities: entityMap as LoadedGeorefEntities['entities'], // same shape as IfcEntity
+        typeMap,
+        include,
+    };
+    if (typeMap.has('IfcRigidOperation') && typeMap.has('IfcGeographicCRS')) loadProjectPlaneAngleUnit(store, loaded);
+    return loaded;
+}
+
+/**
+ * A plane-angle rigid operation against a geographic CRS without its own
+ * AngleUnit is in the project's plane-angle unit: IfcProject →
+ * IfcUnitAssignment → unit → IfcMeasureWithUnit → SI unit.
+ */
+function loadProjectPlaneAngleUnit(store: IfcDataStore, loaded: LoadedGeorefEntities): void {
+    // @raw-entity-enumeration-ok the on-demand georef reading is of the immutable source, like loadGeorefEntities
+    const projectIds = store.entityIndex?.byType.get('IFCPROJECT') ?? [];
+    if (!projectIds.length || loaded.typeMap.has('IfcProject')) return;
+    loaded.typeMap.set('IfcProject', projectIds);
+    loaded.include(projectIds[0], 0);
+    const unitsAttr = loaded.entities.get(projectIds[0])?.attributes?.[8];
+    loaded.include(typeof unitsAttr === 'number' ? unitsAttr : null, 4);
+}
+
+/** Pull the georeferencing property sets (`GEOREF_PSET_NAMES`) and their values into `loaded`. */
+function loadGeorefPropertySets(store: IfcDataStore, loaded: LoadedGeorefEntities): void {
+    const source = store.source;
+    if (!source?.length || !store.entityIndex) return;
+    const { byId, byType } = store.entityIndex;
+    const { extractor, entities: entityMap, typeMap } = loaded;
+    const psetIds = byType.get('IFCPROPERTYSET');
+    if (!psetIds?.length) return;
+    const matchedGeoref: Array<{ order: number; id: number }> = [];
+    const names = new Set<GeorefPsetKey>();
+    const childIds = new Set<number>();
+    const compactById = byId instanceof CompactEntityIndex ? byId : null;
+    // An out-of-core load (lazy type index over a block-compressed source) byte-filters
+    // every pset too; every other load, compacted sources included, scans as before.
+    const outOfCore = !source.isResident && byType instanceof LazyByTypeMap;
+    // Order out-of-core scans by byte offset when expressIds are out of file order
+    // so BlockStore walks each 64 KiB block once; retain original psetIds index so
+    // first-wins precedence stays identical.
+    const scanOrder = (() => {
+        if (!outOfCore || psetIds.length <= 64) return null;
+        let monotonic = true;
+        let prev = -1;
+        const offsets = new Uint32Array(psetIds.length);
+        for (let i = 0; i < psetIds.length; i++) {
+            const range = compactById ? compactById.getByteRange(psetIds[i]) : byId.get(psetIds[i]);
+            const off = range ? range.byteOffset : 0;
+            offsets[i] = off;
+            if (off < prev) monotonic = false;
+            prev = off;
+        }
+        if (monotonic) return null;
+        const order = new Int32Array(psetIds.length);
+        for (let i = 0; i < psetIds.length; i++) order[i] = i;
+        order.sort((a, b) => offsets[a] - offsets[b]);
+        return order;
+    })();
+    for (let step = 0; step < psetIds.length; step++) {
+        const origIdx = scanOrder ? scanOrder[step] : step;
+        const id = psetIds[origIdx];
+        // Every other load does main's one lookup; out of core, only the byte range comes first (most psets fail the filter).
+        const ref = outOfCore ? undefined : byId.get(id);
+        const range = ref ?? (outOfCore && compactById ? compactById.getByteRange(id) : byId.get(id));
+        if (!range) continue;
+        // On non-matching psets (99.99%+ of models) the pre-filter skips decodeUtf8 and
+        // full STEP parsing; out of core, matching psets hit BlockStore's hot block.
+        const byteFilter = source.isResident || outOfCore;
+        if (byteFilter && !mayContainGeorefName(source.slice(range.byteOffset, range.byteOffset + range.byteLength))) continue;
+        const entityRef = ref ?? byId.get(id);
+        if (!entityRef) continue;
+        const entity = extractor.extractEntity(entityRef);
+        if (!entity?.attributes) continue;
+        // IfcPropertySet: Name (2), HasProperties (4)
+        const key = georefPsetKey(getString(entity.attributes[2]));
+        if (key === undefined) continue;
+        names.add(key);
+        entityMap.set(id, entity);
+        matchedGeoref.push({ order: origIdx, id });
+        const props = entity.attributes[4];
+        if (Array.isArray(props)) {
+            for (const propRef of props) {
+                const propId = typeof propRef === 'number' ? propRef : null;
+                if (propId === null || childIds.has(propId)) continue;
+                // Property atoms may be deferred on huge files (not in
+                // the primary byId index) — fall back like refFromStore.
+                const childRef = byId.get(propId) ?? store.deferredEntityIndex?.get(propId);
+                if (!childRef) continue;
+                const child = extractor.extractEntity(childRef);
+                if (child) {
+                    entityMap.set(propId, child);
+                    childIds.add(propId);
+                }
+            }
+        }
+    }
+    if (matchedGeoref.length) {
+        if (scanOrder && matchedGeoref.length > 1) matchedGeoref.sort((a, b) => a.order - b.order);
+        typeMap.set('IfcPropertySet', matchedGeoref.map((entry) => entry.id));
+    }
+    // A plane-angle ePSet_RigidOperation may be in the project's unit.
+    if (names.has('rigidOperation') && names.has('geographicCRS')) {
+        loadProjectPlaneAngleUnit(store, loaded);
+    }
+}
+
+/**
+ * Negative filter only: every supported name contains ASCII `ePSet_`. Any STEP
+ * escape may encode part of that prefix, so a backslash always keeps the full
+ * decoder. Matches anywhere (including comments/other attributes) also keep it;
+ * only the canonical decoder decides whether Name actually identifies an ePSet.
+ * Runs on resident sources and out-of-core block-compressed ones, so non-matching
+ * property sets skip UTF-8 decoding and full STEP parsing.
+ */
+function mayContainGeorefName(bytes: Uint8Array): boolean {
+    for (let i = 0; i < bytes.length; i++) {
+        const byte = bytes[i];
+        if (byte === 0x5c) return true;
+        if ((byte | 0x20) === 0x65 && i + 5 < bytes.length
+            && (bytes[i + 1] | 0x20) === 0x70 && (bytes[i + 2] | 0x20) === 0x73
+            && (bytes[i + 3] | 0x20) === 0x65 && (bytes[i + 4] | 0x20) === 0x74
+            && bytes[i + 5] === 0x5f) return true;
+    }
+    return false;
+}

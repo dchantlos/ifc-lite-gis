@@ -24,28 +24,7 @@ describe('SelectionSlice', () => {
     state = createSelectionSlice(setState, () => state, {} as any);
   });
 
-  describe('initial state', () => {
-    it('should have null selectedEntity', () => {
-      assert.strictEqual(state.selectedEntity, null);
-    });
-
-    it('should have empty selectedEntitiesSet', () => {
-      assert.strictEqual(state.selectedEntitiesSet.size, 0);
-    });
-
-    it('should have null selectedEntityId (legacy)', () => {
-      assert.strictEqual(state.selectedEntityId, null);
-    });
-  });
-
   describe('multi-model selection: setSelectedEntity', () => {
-    it('should set primary selection with model context', () => {
-      const ref: EntityRef = { modelId: 'model-1', expressId: 123 };
-      state.setSelectedEntity(ref);
-
-      assert.deepStrictEqual(state.selectedEntity, ref);
-    });
-
     it('should NOT update selectedEntityId (caller must use setSelectedEntityId for global ID)', () => {
       // NOTE: selectedEntityId holds the GLOBAL ID for renderer highlighting,
       // while selectedEntity.expressId holds the ORIGINAL express ID for property lookup.
@@ -54,15 +33,6 @@ describe('SelectionSlice', () => {
       state.setSelectedEntity(ref);
 
       // selectedEntityId should remain null - caller must set it separately with globalId
-      assert.strictEqual(state.selectedEntityId, null);
-    });
-
-    it('should allow clearing selection with null', () => {
-      const ref: EntityRef = { modelId: 'model-1', expressId: 123 };
-      state.setSelectedEntity(ref);
-      state.setSelectedEntity(null);
-
-      assert.strictEqual(state.selectedEntity, null);
       assert.strictEqual(state.selectedEntityId, null);
     });
   });
@@ -174,6 +144,19 @@ describe('SelectionSlice', () => {
       assert.ok(state.selectedEntitiesSet.has('model-1:123'));
     });
 
+    it('increments provenance when a non-final entity is removed (#4832)', () => {
+      const first: EntityRef = { modelId: 'model-1', expressId: 123 };
+      const second: EntityRef = { modelId: 'model-2', expressId: 456 };
+      state.addEntityToSelection(first);
+      state.addEntityToSelection(second);
+      const before = state.selectionRevision;
+
+      state.removeEntityFromSelection(first);
+
+      assert.equal(state.selectionRevision, before + 1);
+      assert.deepEqual([...state.selectedEntitiesSet], ['model-2:456']);
+    });
+
     it('should clear primary when removing last entity', () => {
       const ref: EntityRef = { modelId: 'model-1', expressId: 123 };
       state.addEntityToSelection(ref);
@@ -181,6 +164,23 @@ describe('SelectionSlice', () => {
 
       assert.strictEqual(state.selectedEntity, null);
       assert.strictEqual(state.selectedEntityId, null);
+    });
+
+    it('does not treat the primary as removed when only expressId matches but modelId differs', () => {
+      // The primary-match guard requires BOTH modelId and expressId to agree.
+      // A ref from a different model that happens to share the same expressId
+      // must NOT be mistaken for the primary and trigger a primary recompute.
+      const other: EntityRef = { modelId: 'model-1', expressId: 456 };
+      state.addEntityToSelection(other);
+      // Force a primary that is not a member of the set (independent field,
+      // legitimate per setSelectedEntity's decoupling from selectedEntitiesSet).
+      setState({ selectedEntity: { modelId: 'model-1', expressId: 123 } });
+
+      // Removing a ref from a DIFFERENT model with the SAME expressId (123)
+      // as the (non-member) primary must be a pure no-op on primary.
+      state.removeEntityFromSelection({ modelId: 'model-2', expressId: 123 });
+
+      assert.deepStrictEqual(state.selectedEntity, { modelId: 'model-1', expressId: 123 });
     });
   });
 
@@ -213,7 +213,23 @@ describe('SelectionSlice', () => {
 
       state.toggleEntitySelection(ref2);
       // After removing ref2, primary should go back to ref1
-      assert.ok(state.selectedEntity?.expressId === 123 || state.selectedEntity === null);
+      assert.deepStrictEqual(state.selectedEntity, ref1);
+    });
+
+    it('does not treat the primary as removed when only expressId matches but modelId differs', () => {
+      // Same guard bug class as removeEntityFromSelection: toggling OFF a ref
+      // whose expressId coincidentally equals the primary's expressId, but
+      // whose modelId differs, must not trigger a primary recompute.
+      const decoy: EntityRef = { modelId: 'model-3', expressId: 789 };
+      const toggled: EntityRef = { modelId: 'model-2', expressId: 123 };
+      state.addEntityToSelection(decoy);
+      state.addEntityToSelection(toggled);
+      // Force a primary that is not a member of the set (independent field).
+      setState({ selectedEntity: { modelId: 'model-1', expressId: 123 } });
+
+      state.toggleEntitySelection(toggled); // toggles OFF (was a member)
+
+      assert.deepStrictEqual(state.selectedEntity, { modelId: 'model-1', expressId: 123 });
     });
   });
 
@@ -233,6 +249,21 @@ describe('SelectionSlice', () => {
       state.clearEntitySelection();
 
       assert.strictEqual(state.selectedEntityIds.size, 0);
+    });
+
+    it('should clear the selectedEntities array and selectedModelId too', () => {
+      // setSelectedEntities and setSelectedModelId each clear the other field,
+      // so drive both fields non-empty directly to isolate what
+      // clearEntitySelection itself is responsible for resetting.
+      const refs: EntityRef[] = [
+        { modelId: 'model-1', expressId: 1 },
+        { modelId: 'model-1', expressId: 2 },
+      ];
+      setState({ selectedEntities: refs, selectedModelId: 'model-1' });
+      state.clearEntitySelection();
+
+      assert.deepStrictEqual(state.selectedEntities, []);
+      assert.strictEqual(state.selectedModelId, null);
     });
   });
 
@@ -285,16 +316,138 @@ describe('SelectionSlice', () => {
     });
   });
 
-  describe('legacy selection: setSelectedEntityId', () => {
-    it('should set legacy selectedEntityId', () => {
-      state.setSelectedEntityId(123);
-      assert.strictEqual(state.selectedEntityId, 123);
+  describe('legacy selection: primary-id bookkeeping', () => {
+    // `selectedEntityId` is the GLOBAL id the renderer highlights. Every
+    // legacy multi-select action has to keep it pointing at the MOST RECENT
+    // survivor of `selectedEntityIds`, otherwise the highlight box jumps to
+    // an element the user did not touch last (or lingers after the last
+    // element was deselected). None of that was pinned before.
+
+    it('addToSelection makes the added id primary', () => {
+      state.addToSelection(10);
+      state.addToSelection(20);
+      assert.deepStrictEqual([...state.selectedEntityIds].sort((a, b) => a - b), [10, 20]);
+      assert.strictEqual(state.selectedEntityId, 20);
     });
 
-    it('should allow clearing with null', () => {
-      state.setSelectedEntityId(123);
-      state.setSelectedEntityId(null);
+    it('removeFromSelection promotes the LAST remaining id, not the first', () => {
+      state.setSelectedEntityIds([10, 20, 30]);
+      state.removeFromSelection(30);
+
+      assert.deepStrictEqual([...state.selectedEntityIds].sort((a, b) => a - b), [10, 20]);
+      // Insertion order is preserved by Set, so the last survivor is 20.
+      assert.strictEqual(state.selectedEntityId, 20);
+    });
+
+    it('removeFromSelection clears the primary id when the set empties', () => {
+      state.setSelectedEntityIds([10]);
+      state.removeFromSelection(10);
+      assert.strictEqual(state.selectedEntityIds.size, 0);
       assert.strictEqual(state.selectedEntityId, null);
+    });
+
+    it('toggleSelection adds then removes, keeping the primary id in step', () => {
+      state.setSelectedEntityIds([10]);
+      state.toggleSelection(20);
+      assert.strictEqual(state.selectedEntityId, 20);
+
+      state.toggleSelection(20);
+      assert.deepStrictEqual([...state.selectedEntityIds], [10]);
+      assert.strictEqual(state.selectedEntityId, 10);
+    });
+
+    it('setSelectedEntityIds makes the LAST id primary, and [] clears it', () => {
+      state.setSelectedEntityIds([10, 20, 30]);
+      assert.strictEqual(state.selectedEntityId, 30);
+
+      state.setSelectedEntityIds([]);
+      assert.strictEqual(state.selectedEntityIds.size, 0);
+      assert.strictEqual(state.selectedEntityId, null);
+    });
+
+    it('clearSelection empties the set and the primary id', () => {
+      state.setSelectedEntityIds([10, 20]);
+      state.clearSelection();
+      assert.strictEqual(state.selectedEntityIds.size, 0);
+      assert.strictEqual(state.selectedEntityId, null);
+    });
+  });
+
+  describe('entity vs model selection are mutually exclusive', () => {
+    it('setSelectedEntityId clears selectedModelId when an entity is picked', () => {
+      state.setSelectedModelId('model-1');
+      state.setSelectedEntityId(42);
+      // Otherwise the properties panel shows model metadata AND an element
+      // at the same time — the panel binds to whichever it checks first.
+      assert.strictEqual(state.selectedModelId, null);
+      assert.strictEqual(state.selectedEntityId, 42);
+    });
+
+    it('setSelectedEntityId(null) does NOT clear selectedModelId', () => {
+      // Opposite direction: clearing the entity highlight (e.g. an empty
+      // canvas click while a model row is selected in the hierarchy) must
+      // leave the model selection alone.
+      state.setSelectedModelId('model-1');
+      state.setSelectedEntityId(null);
+      assert.strictEqual(state.selectedModelId, 'model-1');
+    });
+
+    it('setSelectedEntityId(null) clears a stale LandXML source selection (#5042)', () => {
+      state.setSelectedLandXmlSource({ modelId: 'terrain', sourceId: 'landxml:surface:1' });
+      state.setSelectedEntityId(null);
+      assert.strictEqual(state.selectedLandXmlSource, null);
+    });
+
+    it('setSelectedModelId clears the multi-model entity channels and the primary id', () => {
+      state.setSelectedEntity({ modelId: 'model-1', expressId: 7 });
+      state.setSelectedEntities([
+        { modelId: 'model-1', expressId: 7 },
+        { modelId: 'model-1', expressId: 8 },
+      ]);
+      state.setSelectedEntityIds([7, 8]);
+
+      state.setSelectedModelId('model-1');
+
+      assert.strictEqual(state.selectedModelId, 'model-1');
+      assert.strictEqual(state.selectedEntity, null);
+      assert.deepStrictEqual(state.selectedEntities, []);
+      assert.strictEqual(state.selectedEntityId, null);
+    });
+
+    it('setSelectedModelId clears the legacy selectedEntityIds set', () => {
+      // `setSelectedModelId` (selectionSlice.ts:292) clears `selectedEntity`,
+      // `selectedEntities` and `selectedEntityId`, and must also clear the
+      // legacy global-id set, matching its own comment: "Clear other
+      // selection when selecting a model". Otherwise the set survives and
+      // the Elements ribbon selection group keeps reporting the stale count,
+      // and useAnimationLoop.ts:244 keeps painting the stale
+      // highlight, while the properties panel has already switched to the
+      // model.
+      state.setSelectedEntityIds([7, 8]);
+
+      state.setSelectedModelId('model-1');
+
+      assert.deepStrictEqual([...state.selectedEntityIds], []);
+    });
+
+    it('setSelectedEntities makes the FIRST ref primary and clears the model selection', () => {
+      const refs: EntityRef[] = [
+        { modelId: 'model-1', expressId: 7 },
+        { modelId: 'model-2', expressId: 8 },
+      ];
+      state.setSelectedModelId('model-1');
+      state.setSelectedEntities(refs);
+
+      assert.deepStrictEqual(state.selectedEntities, refs);
+      // Unified-storey display drives the property panel from the FIRST ref.
+      assert.deepStrictEqual(state.selectedEntity, refs[0]);
+      assert.strictEqual(state.selectedModelId, null);
+    });
+
+    it('setSelectedEntities([]) clears the primary entity', () => {
+      state.setSelectedEntity({ modelId: 'model-1', expressId: 7 });
+      state.setSelectedEntities([]);
+      assert.strictEqual(state.selectedEntity, null);
     });
   });
 
@@ -327,6 +480,35 @@ describe('SelectionSlice', () => {
       state.clearStoreySelection();
 
       assert.strictEqual(state.selectedStoreys.size, 0);
+    });
+  });
+
+  describe('shared active storey', () => {
+    it('defaults to null', () => {
+      assert.strictEqual(state.activeStorey, null);
+    });
+
+    it('sets a model-aware active storey', () => {
+      const ref: EntityRef = { modelId: 'model-1', expressId: 42 };
+      state.setActiveStorey(ref);
+      assert.deepStrictEqual(state.activeStorey, ref);
+    });
+
+    it('clears the active storey with null', () => {
+      state.setActiveStorey({ modelId: 'model-1', expressId: 42 });
+      state.setActiveStorey(null);
+      assert.strictEqual(state.activeStorey, null);
+    });
+
+    it('is independent of the selectedStoreys renderer filter', () => {
+      // The active storey is the single, model-aware focus; selectedStoreys
+      // is the multi-select isolation filter. Writing one must not mutate the
+      // other (the hierarchy sets both deliberately on a single-storey click).
+      state.setActiveStorey({ modelId: 'model-1', expressId: 7 });
+      assert.strictEqual(state.selectedStoreys.size, 0);
+
+      state.setStoreysSelection([7, 8]);
+      assert.deepStrictEqual(state.activeStorey, { modelId: 'model-1', expressId: 7 });
     });
   });
 });

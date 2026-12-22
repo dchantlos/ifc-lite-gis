@@ -6,24 +6,14 @@
  * Context menu for entity interactions
  */
 
-import { useCallback, useEffect, useRef, useMemo } from 'react';
-import {
-  Equal,
-  Plus,
-  Minus,
-  EyeOff,
-  Eye,
-  Layers,
-  Copy,
-  Maximize2,
-  Building2,
-  Save,
-  Trash2,
-  CopyPlus,
-} from 'lucide-react';
-import { useViewerStore, resolveEntityRef } from '@/store';
+import { Fragment, useCallback, useLayoutEffect, useRef, useMemo, useState } from 'react';
+import { useViewerStore, resolveEntityRef, toGlobalIdFromModels } from '@/store';
+import { hasUnboundedStreamingModel, UNBOUNDED_READ_ONLY_REASON } from '@/store/unboundedStreaming';
 import type { DuplicateDirection } from '@/store/slices/mutationSlice';
-import { resetVisibilityForHomeFromStore } from '@/store/homeView';
+import { useContextMutationAccess } from './useContextMutationAccess';
+import { effectiveTreeEntityName } from './hierarchy/effectiveTypeEntities';
+import { showAllFromStore } from '@/store/homeView';
+import { hideFromContextMenuFromStore } from '@/store/hideSelection';
 import {
   executeBasketSet,
   executeBasketAdd,
@@ -32,24 +22,51 @@ import {
 } from '@/store/basket/basketCommands';
 import { useIfc } from '@/hooks/useIfc';
 import { toast } from '@/components/ui/toast';
+import { useTranslation } from '@/i18n';
+import { useCopyGlobalId } from './properties/useCopyValue';
+import {
+  ContextMenu, ContextMenuContent, ContextMenuSeparator, ContextMenuSub, ContextMenuSubContent, ContextMenuSubTrigger, ContextMenuTrigger,
+} from '@/components/ui/context-menu';
+import { Blend, ChevronRight } from 'lucide-react';
+import {
+  ELEMENT_OPACITY_PERCENTS, resetElementOpacityFromStore, setElementOpacityFromStore, toggleElementTransparencyFromStore,
+} from '@/store/elementOpacity';
+import { CommandMenuItem, DuplicateItems, ExtensionContextItems } from './EntityContextMenuItems';
+import type { MutablePropertyView } from '@ifc-lite/mutations';
+import { effectiveContextType, sameEffectiveTypeIds } from './EntityContextMenu.effective-selection';
+import { sameEffectiveStoreyIds } from './EntityContextMenu.effective-storey';
+import { surfaceCommand, type SurfaceCommandId } from './surface-command-registry';
+import { runSurfaceCommand } from './surface-command-run';
 
 export function EntityContextMenu() {
+  const { t } = useTranslation();
+  const copyGlobalId = useCopyGlobalId();
   const contextMenu = useViewerStore((s) => s.contextMenu);
   const closeContextMenu = useViewerStore((s) => s.closeContextMenu);
   const hideEntity = useViewerStore((s) => s.hideEntity);
   const setSelectedEntityId = useViewerStore((s) => s.setSelectedEntityId);
   const setSelectedEntityIds = useViewerStore((s) => s.setSelectedEntityIds);
+  const setAnonymizedExportRequested = useViewerStore((s) => s.setAnonymizedExportRequested);
   const cameraCallbacks = useViewerStore((s) => s.cameraCallbacks);
   // Store-level mutations
   const removeEntity = useViewerStore((s) => s.removeEntity);
   const duplicateEntity = useViewerStore((s) => s.duplicateEntity);
+  const triggerRef = useRef<HTMLSpanElement>(null);
+  const focusReturnRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const [radixOpen, setRadixOpen] = useState(false);
+  if (!contextMenu.isOpen && radixOpen) setRadixOpen(false);
   const getMutationView = useViewerStore((s) => s.getMutationView);
-  // Basket actions
-  const menuRef = useRef<HTMLDivElement>(null);
+  const mutationViewFor = useCallback((modelId: string): MutablePropertyView | null => {
+    const view = getMutationView(modelId);
+    return modelId === 'legacy'
+      ? view ?? getMutationView('__legacy__') ?? getMutationView('default')
+      : view;
+  }, [getMutationView]);
   const { ifcDataStore, models } = useIfc();
+  const unboundedStreaming = hasUnboundedStreamingModel(models);
 
-  // Resolve contextMenu.entityId (globalId) to original expressId and model
-  // This is needed because IfcDataStore uses original expressIds, not globalIds
+  // Resolve contextMenu.entityId (globalId) to original expressId/model (IfcDataStore uses original expressIds, not globalIds).
   const { resolvedExpressId, activeDataStore, contextEntityRef } = useMemo(() => {
     if (!contextMenu.entityId) {
       return { resolvedExpressId: null, activeDataStore: ifcDataStore, contextEntityRef: null };
@@ -73,43 +90,40 @@ export function EntityContextMenu() {
     };
   }, [contextMenu.entityId, models, ifcDataStore]);
 
-  // Close menu when clicking outside
-  useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        closeContextMenu();
-      }
-    };
-
-    if (contextMenu.isOpen) {
-      document.addEventListener('mousedown', handleClickOutside);
-      return () => document.removeEventListener('mousedown', handleClickOutside);
+  // The viewport owns picking and opens the store menu after identifying the
+  // right-clicked entity. Dispatch that same pointer position through Radix's
+  // Trigger so its virtual anchor, focus management, and collision handling
+  // remain authoritative. Root stays mounted for its close/focus lifecycle.
+  // The store can publish a close and same-point reopen together during an
+  // edit hold. Each new menu request must still rearm the Radix trigger.
+  useLayoutEffect(() => {
+    if (!contextMenu.isOpen) {
+      wasOpenRef.current = false;
+      return;
     }
-  }, [contextMenu.isOpen, closeContextMenu]);
-
-  // Close on escape
-  useEffect(() => {
-    const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        closeContextMenu();
-      }
-    };
-
-    if (contextMenu.isOpen) {
-      document.addEventListener('keydown', handleEscape);
-      return () => document.removeEventListener('keydown', handleEscape);
+    if (!wasOpenRef.current) {
+      focusReturnRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     }
-  }, [contextMenu.isOpen, closeContextMenu]);
+    wasOpenRef.current = true;
+    triggerRef.current?.dispatchEvent(new MouseEvent('contextmenu', {
+      bubbles: true,
+      cancelable: true,
+      clientX: contextMenu.screenX,
+      clientY: contextMenu.screenY,
+    }));
+  }, [contextMenu]);
 
-  const handleZoomTo = useCallback(() => {
+  // Frame like F/search do (#5597): drop the multi-selection `frameSelection` prefers; defer so Viewport's refs catch up.
+  const handleFrameSelection = useCallback(() => {
     if (contextMenu.entityId) {
+      setSelectedEntityIds([]);
       setSelectedEntityId(contextMenu.entityId);
-      cameraCallbacks.fitAll?.();
+      if (cameraCallbacks.frameSelection) window.setTimeout(() => cameraCallbacks.frameSelection?.(), 50);
     }
     closeContextMenu();
-  }, [contextMenu.entityId, setSelectedEntityId, cameraCallbacks, closeContextMenu]);
+  }, [contextMenu.entityId, setSelectedEntityIds, setSelectedEntityId, cameraCallbacks, closeContextMenu]);
 
-  // Basket: = Set basket to this entity
+  // Basket: Set basket to this entity
   const handleSetBasket = useCallback(() => {
     executeBasketSet(contextEntityRef);
     closeContextMenu();
@@ -140,14 +154,12 @@ export function EntityContextMenu() {
   }, [closeContextMenu]);
 
   const handleHide = useCallback(() => {
-    if (contextMenu.entityId) {
-      hideEntity(contextMenu.entityId);
-    }
+    if (contextMenu.entityId) hideFromContextMenuFromStore(contextMenu.entityId);
     closeContextMenu();
-  }, [contextMenu.entityId, hideEntity, closeContextMenu]);
+  }, [contextMenu.entityId, closeContextMenu]);
 
   const handleShowAll = useCallback(() => {
-    resetVisibilityForHomeFromStore();
+    showAllFromStore('show_all');
     closeContextMenu();
   }, [closeContextMenu]);
 
@@ -158,74 +170,73 @@ export function EntityContextMenu() {
       return;
     }
 
-    // Get the type of the selected entity
-    const entity = activeDataStore.entities;
-    let entityType: string | null = null;
-
-    for (let i = 0; i < entity.count; i++) {
-      if (entity.expressId[i] === resolvedExpressId) {
-        entityType = entity.getTypeName(resolvedExpressId);
-        break;
+    if (contextEntityRef) {
+      const view = mutationViewFor(contextEntityRef.modelId);
+      const localIds = sameEffectiveTypeIds(activeDataStore, view, resolvedExpressId);
+      if (localIds.length === 0) {
+        closeContextMenu();
+        return;
       }
-    }
-
-    if (entityType) {
-      // Select all entities of the same type
-      // NOTE: These are original expressIds - for multi-model, should transform to globalIds
-      const sameTypeIds: number[] = [];
-      for (let i = 0; i < entity.count; i++) {
-        if (entity.getTypeName(entity.expressId[i]) === entityType) {
-          sameTypeIds.push(entity.expressId[i]);
-        }
-      }
+      // Effective ids are model-space — resolve through the model offset
+      // before they reach `selectedEntityIds` (renderer-space).
+      const sameTypeIds = localIds.map(id => toGlobalIdFromModels(models, contextEntityRef.modelId, id));
       setSelectedEntityIds(sameTypeIds);
     }
 
     closeContextMenu();
-  }, [resolvedExpressId, activeDataStore, setSelectedEntityIds, closeContextMenu]);
+  }, [resolvedExpressId, activeDataStore, contextEntityRef, mutationViewFor, models, setSelectedEntityIds, closeContextMenu]);
 
   const handleSelectSameStorey = useCallback(() => {
-    // Use resolvedExpressId (original ID) for IfcDataStore lookups
-    if (!resolvedExpressId || !activeDataStore?.spatialHierarchy) {
+    if (!resolvedExpressId || !activeDataStore || !contextEntityRef) {
       closeContextMenu();
       return;
     }
-
-    const storeyId = activeDataStore.spatialHierarchy.elementToStorey.get(resolvedExpressId);
-    if (storeyId) {
-      const storeyElements = activeDataStore.spatialHierarchy.byStorey.get(storeyId);
-      if (storeyElements) {
-        // NOTE: These are original expressIds - for multi-model, should transform to globalIds
-        setSelectedEntityIds(Array.from(storeyElements));
-      }
-    }
-
+    const view = mutationViewFor(contextEntityRef.modelId);
+    const ids = sameEffectiveStoreyIds(activeDataStore, view, resolvedExpressId);
+    setSelectedEntityIds(ids.map((id) => toGlobalIdFromModels(models, contextEntityRef.modelId, id)));
     closeContextMenu();
-  }, [resolvedExpressId, activeDataStore, setSelectedEntityIds, closeContextMenu]);
+  }, [resolvedExpressId, activeDataStore, contextEntityRef, mutationViewFor, models, setSelectedEntityIds, closeContextMenu]);
+
+  // "Export anonymized…" (#2934): seed `AnonymizedExportDialog` — whose
+  // `useAnonymizedExportSet` reads `selectedEntityIds`, the multi-select
+  // GLOBAL-id set, not the scalar (AGENTS.md "Selection has two channels") —
+  // then flip the store flag the dialog (mounted trigger-less in
+  // ViewerLayout.tsx) watches. Right-clicking inside an existing
+  // multi-selection keeps it as the seed set (like `handleSetBasket`);
+  // outside it, replace the selection with just this entity, as a left-click would.
+  const handleExportAnonymized = useCallback(() => {
+    if (hasUnboundedStreamingModel(useViewerStore.getState().models)) {
+      closeContextMenu();
+      return;
+    }
+    const id = contextMenu.entityId;
+    if (id !== null && !useViewerStore.getState().selectedEntityIds.has(id)) {
+      setSelectedEntityIds([id]);
+    }
+    setAnonymizedExportRequested(true);
+    closeContextMenu();
+  }, [contextMenu.entityId, setSelectedEntityIds, setAnonymizedExportRequested, closeContextMenu]);
 
   const handleCopyId = useCallback(() => {
-    // Use resolvedExpressId (original ID) for IfcDataStore lookups
-    if (resolvedExpressId && activeDataStore) {
-      const globalId = activeDataStore.entities.getGlobalId(resolvedExpressId);
-      if (globalId) {
-        navigator.clipboard.writeText(globalId);
-      }
+    if (contextMenu.entityId !== null) {
+      copyGlobalId(contextMenu.entityId);
     }
     closeContextMenu();
-  }, [resolvedExpressId, activeDataStore, closeContextMenu]);
+  }, [contextMenu.entityId, closeContextMenu, copyGlobalId]);
 
-  // Right-clicked entity's type — used in the toast message.
-  const contextEntityType = useMemo(() => {
-    if (!resolvedExpressId || !activeDataStore) return '';
-    return activeDataStore.entities.getTypeName(resolvedExpressId) || '';
-  }, [resolvedExpressId, activeDataStore]);
+  // Right-clicked entity's name and class for the header and toasts, read
+  // through the session's mutation view so an element authored this session
+  // shows its own name and class, not the parsed table's 'Unknown' (#6233).
+  let entityName = '';
+  let entityType = '';
+  if (resolvedExpressId && activeDataStore) {
+    const view = contextEntityRef ? mutationViewFor(contextEntityRef.modelId) : null;
+    entityName = effectiveTreeEntityName(activeDataStore, view, resolvedExpressId, '');
+    entityType = effectiveContextType(activeDataStore, view, resolvedExpressId);
+  }
 
-  // Mutation view is required to drive bim.store.* — native-metadata-only
-  // models don't have one, so the Delete option stays hidden there.
-  const canEdit = useMemo(() => {
-    if (!contextEntityRef) return false;
-    return getMutationView(contextEntityRef.modelId) !== null;
-  }, [contextEntityRef, getMutationView]);
+  const { canEdit, editReasonKey, showMutationActions } = useContextMutationAccess(contextEntityRef, contextMenu.isOpen);
+  const editReason = editReasonKey ? t(editReasonKey) : undefined;
 
   const handleDuplicate = useCallback(
     (direction: DuplicateDirection = '+X') => {
@@ -237,9 +248,8 @@ export function EntityContextMenu() {
       if ('error' in result) {
         toast.error(`Couldn't duplicate: ${result.error}`);
       } else {
-        // Move selection onto the new entity so the property panel
-        // refreshes and the user can keep iterating (Cmd+D again
-        // duplicates the duplicate, like a stamp tool).
+        // Move selection onto the new entity so the property panel refreshes
+        // and the user can keep iterating (Cmd+D again duplicates the duplicate, like a stamp tool).
         setSelectedEntityId(result.globalId);
         toast.success(`Duplicated as #${result.expressId} (${direction}) — undo to remove`);
       }
@@ -255,44 +265,51 @@ export function EntityContextMenu() {
     }
     const ok = removeEntity(contextEntityRef.modelId, contextEntityRef.expressId);
     if (ok) {
-      // Tombstoning only affects export — the rendered mesh is still
-      // in the GPU buffers. Hide it via the existing visibility system
-      // so the entity disappears from the scene and stops being
-      // pickable. `Show all` from the empty-space menu restores it
-      // (along with re-running undo to bring back the overlay).
+      // Tombstoning only affects export — the mesh is still in the GPU buffers.
+      // Hide it via the existing visibility system so it disappears from the scene
+      // and stops being pickable. `Show all` (empty-space menu) restores it, with undo bringing back the overlay.
       hideEntity(contextMenu.entityId);
-      // Drop the selection so the right panel doesn't cling to a
-      // tombstoned id.
+      // Drop the selection so the right panel doesn't cling to a tombstoned id.
       setSelectedEntityId(null);
-      toast.success(`${contextEntityType || 'Entity'} #${contextEntityRef.expressId} deleted — undo to restore`);
+      toast.success(`${entityType || 'Entity'} #${contextEntityRef.expressId} deleted — undo to restore`);
     } else {
       toast.error('Delete failed — entity not found in store overlay');
     }
     closeContextMenu();
-  }, [contextEntityRef, canEdit, contextEntityType, contextMenu.entityId, removeEntity, hideEntity, setSelectedEntityId, closeContextMenu]);
+  }, [contextEntityRef, canEdit, entityType, contextMenu.entityId, removeEntity, hideEntity, setSelectedEntityId, closeContextMenu]);
 
-  if (!contextMenu.isOpen) {
-    return null;
-  }
-
-  // Get entity info for display
-  // Use resolvedExpressId (original ID) for IfcDataStore lookups
-  let entityName = '';
-  let entityType = '';
-  if (resolvedExpressId && activeDataStore) {
-    entityName = activeDataStore.entities.getName(resolvedExpressId) || '';
-    entityType = activeDataStore.entities.getTypeName(resolvedExpressId) || '';
-  }
+  const contextItem = (id: SurfaceCommandId, action: () => void, options: {
+    disabled?: boolean; title?: string; tone?: 'default' | 'destructive';
+  } = {}) => {
+    const command = surfaceCommand(id, 'context');
+    const state = { canEditInSession: canEdit, contextEntityType: entityType };
+    return <CommandMenuItem commandId={id} commandState={state}
+      onClick={() => runSurfaceCommand(command, { surface: 'context', contextAction: action })}
+      {...options} disabled={Boolean(options.disabled) || !command.enabled(state)} />;
+  };
 
   return (
-    <div
-      ref={menuRef}
-      className="fixed z-50 bg-popover border rounded-lg shadow-lg py-1 min-w-48"
-      style={{
-        left: contextMenu.screenX,
-        top: contextMenu.screenY,
+    <ContextMenu
+      open={contextMenu.isOpen && radixOpen}
+      modal={false}
+      onOpenChange={(open) => {
+        setRadixOpen(open);
+        if (!open) closeContextMenu();
       }}
     >
+      <ContextMenuTrigger
+        ref={triggerRef}
+        aria-hidden="true"
+        className="pointer-events-none fixed h-px w-px"
+        style={{ left: -1, top: -1 }}
+      />
+      <ContextMenuContent
+        aria-label={contextMenu.entityId == null ? t('entityContextMenu.canvasActions') : t('entityContextMenu.entityActions')}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          focusReturnRef.current?.focus();
+        }}
+      >
       {contextMenu.entityId && (
         <>
           {/* Entity Header */}
@@ -303,152 +320,69 @@ export function EntityContextMenu() {
             <div className="text-xs text-muted-foreground">{entityType}</div>
           </div>
 
-          <MenuItem icon={Maximize2} label="Zoom to" onClick={handleZoomTo} />
-          <MenuItem icon={EyeOff} label="Hide" onClick={handleHide} />
+          {contextItem('view:frame', handleFrameSelection)}
+          {contextItem('vis:hide', handleHide)}
+          {/* #13179: inside the selection these act on all of it, else on this entity. */}
+          {contextItem('vis:transparent', () => { toggleElementTransparencyFromStore(contextMenu.entityId); closeContextMenu(); })}
+          <ContextMenuSub>
+            <ContextMenuSubTrigger data-command-disclosure="vis:opacity">
+              <Blend className="mr-2 h-4 w-4 text-muted-foreground" />
+              <span className="flex-1">{t('entityContextMenu.opacity')}</span>
+              <ChevronRight className="h-4 w-4" />
+            </ContextMenuSubTrigger>
+            <ContextMenuSubContent>
+              {ELEMENT_OPACITY_PERCENTS.map((percent) => <Fragment key={percent}>
+                {contextItem(`vis:opacity-${percent}`, () => { setElementOpacityFromStore(percent / 100, contextMenu.entityId); closeContextMenu(); })}
+              </Fragment>)}
+              <ContextMenuSeparator />
+              {contextItem('vis:reset-transparency', () => { resetElementOpacityFromStore(); closeContextMenu(); })}
+            </ContextMenuSubContent>
+          </ContextMenuSub>
 
-          <div className="h-px bg-border my-1" />
+          <ContextMenuSeparator />
 
           {/* Basket operations */}
-          <MenuItem icon={Equal} label="Set Basket (=)" onClick={handleSetBasket} />
-          <MenuItem icon={Plus} label="Add to Basket (+)" onClick={handleAddToBasket} />
-          <MenuItem icon={Minus} label="Remove from Basket (−)" onClick={handleRemoveFromBasket} />
-          <MenuItem icon={Save} label="Save Basket View (B)" onClick={handleSaveBasketView} />
+          {contextItem('vis:set-iso', handleSetBasket)}
+          {contextItem('vis:add-iso', handleAddToBasket)}
+          {contextItem('vis:remove-iso', handleRemoveFromBasket)}
+          {contextItem('vis:save-view', handleSaveBasketView)}
 
-          <div className="h-px bg-border my-1" />
+          <ContextMenuSeparator />
 
-          <MenuItem icon={Layers} label={`Select all ${entityType}`} onClick={handleSelectSimilar} />
-          <MenuItem icon={Building2} label="Select same storey" onClick={handleSelectSameStorey} />
+          {contextItem('context:select-all-type', handleSelectSimilar)}
+          {contextItem('context:select-same-storey', handleSelectSameStorey)}
 
-          <div className="h-px bg-border my-1" />
+          <ContextMenuSeparator />
 
-          <MenuItem icon={Copy} label="Copy GlobalId" onClick={handleCopyId} />
+          {contextItem('context:copy-global-id', handleCopyId)}
+          {contextItem('context:export-anonymized', handleExportAnonymized, {
+            disabled: unboundedStreaming,
+            title: unboundedStreaming ? t(UNBOUNDED_READ_ONLY_REASON) : undefined,
+          })}
 
-          {/* Store-level mutations (bim.store.*). Only surfaced when there's
-              a live mutation view on the model — otherwise these would
-              silently no-op and confuse users. */}
-          {canEdit && (
+          {/* Keep denied actions visible with their reason; an editable view
+              is created on demand when the menu opens in Edit mode. */}
+          {showMutationActions && (
             <>
-              <div className="h-px bg-border my-1" />
-              <DuplicateRow onDuplicate={handleDuplicate} />
-              <MenuItem
-                icon={Trash2}
-                label="Delete entity"
-                tone="destructive"
-                onClick={handleDeleteEntity}
-              />
+              <ContextMenuSeparator />
+              <DuplicateItems onDuplicate={handleDuplicate} canEdit={canEdit} reason={editReason} />
+              {contextItem('context:delete', handleDeleteEntity, {
+                tone: 'destructive', title: editReason,
+              })}
             </>
           )}
         </>
       )}
 
       {!contextMenu.entityId && (
-        <>
-          <MenuItem icon={Eye} label="Show all" onClick={handleShowAll} />
-        </>
+        contextItem('vis:show', handleShowAll)
       )}
-    </div>
-  );
-}
 
-type MenuItemTone = 'default' | 'destructive';
-
-interface MenuItemProps {
-  icon: React.ComponentType<{ className?: string }>;
-  label: string;
-  onClick: () => void;
-  disabled?: boolean;
-  /** Right-aligned keyboard hint (e.g. `'⌘D'`). */
-  shortcut?: string;
-  /**
-   * Visual tone:
-   * - `default`     muted icon, neutral hover
-   * - `destructive` red-toned icon and red-tinted hover (Delete entity)
-   */
-  tone?: MenuItemTone;
-}
-
-/**
- * Inline directional duplicate row — primary label on the left
- * (clickable, fires the default +X duplicate), six axis chips on
- * the right for explicit direction control. Mirrors the column
- * placement axes the user already sees on the Raw STEP tab.
- *
- * Why six chips and not a sub-menu: a flyout for six options is
- * wasted real estate, and the chip arrows let the user "see and
- * pick" in one motion.
- */
-function DuplicateRow({ onDuplicate }: { onDuplicate: (dir: DuplicateDirection) => void }) {
-  return (
-    <div className="px-3 py-1.5 flex items-center gap-2 hover:bg-muted/40">
-      <button
-        type="button"
-        onClick={() => onDuplicate('+X')}
-        className="flex items-center gap-2 text-sm text-left flex-1 min-w-0 hover:text-foreground"
-        title="Duplicate one bbox-width along +X (default)"
-      >
-        <CopyPlus className="h-4 w-4 text-muted-foreground" />
-        <span>Duplicate</span>
-        <span className="ml-auto text-[10px] font-mono text-muted-foreground/70">⌘D</span>
-      </button>
-      <div className="flex items-center gap-0.5 shrink-0 border-l border-border/60 pl-2">
-        <DirectionChip dir="+X" label="→" tooltip="Duplicate +X (east)" onClick={() => onDuplicate('+X')} />
-        <DirectionChip dir="-X" label="←" tooltip="Duplicate −X (west)" onClick={() => onDuplicate('-X')} />
-        <DirectionChip dir="+Y" label="↗" tooltip="Duplicate +Y (north)" onClick={() => onDuplicate('+Y')} />
-        <DirectionChip dir="-Y" label="↙" tooltip="Duplicate −Y (south)" onClick={() => onDuplicate('-Y')} />
-        <DirectionChip dir="+Z" label="↑" tooltip="Duplicate +Z (up)" onClick={() => onDuplicate('+Z')} />
-        <DirectionChip dir="-Z" label="↓" tooltip="Duplicate −Z (down)" onClick={() => onDuplicate('-Z')} />
-      </div>
-    </div>
-  );
-}
-
-function DirectionChip({
-  dir,
-  label,
-  tooltip,
-  onClick,
-}: {
-  dir: DuplicateDirection;
-  label: string;
-  tooltip: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      title={tooltip}
-      aria-label={tooltip}
-      className="h-5 w-5 flex items-center justify-center rounded text-[11px] font-mono leading-none text-muted-foreground hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-foreground transition-colors"
-      data-direction={dir}
-    >
-      {label}
-    </button>
-  );
-}
-
-function MenuItem({ icon: Icon, label, onClick, disabled, shortcut, tone = 'default' }: MenuItemProps) {
-  const iconClass =
-    tone === 'destructive'
-      ? 'h-4 w-4 text-red-500 dark:text-red-400'
-      : 'h-4 w-4 text-muted-foreground';
-  const hoverClass =
-    tone === 'destructive'
-      ? 'hover:bg-red-50 dark:hover:bg-red-950/40 hover:text-red-700 dark:hover:text-red-300'
-      : 'hover:bg-muted';
-  return (
-    <button
-      className={`w-full px-3 py-1.5 text-sm text-left flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed ${hoverClass}`}
-      onClick={onClick}
-      disabled={disabled}
-    >
-      <Icon className={iconClass} />
-      <span className="flex-1 min-w-0">{label}</span>
-      {shortcut && (
-        <span className="text-[10px] font-mono text-muted-foreground/70 shrink-0">
-          {shortcut}
-        </span>
-      )}
-    </button>
+      <ExtensionContextItems
+        slot={contextMenu.entityId != null ? 'contextMenu.entity' : 'contextMenu.canvas'}
+        hasEntity={contextMenu.entityId != null}
+      />
+      </ContextMenuContent>
+    </ContextMenu>
   );
 }

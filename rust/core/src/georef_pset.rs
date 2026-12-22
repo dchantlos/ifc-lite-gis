@@ -1,0 +1,301 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Property-set georeferencing fallback for `georef.rs`'s
+//! [`GeoRefExtractor`]: the IFC2x3 guide's `ePSet_MapConversion` /
+//! `ePSet_ProjectedCRS`, and the IFC4X3 entities carried the same way —
+//! `ePSet_MapConversionScaled`, `ePSet_RigidOperation`,
+//! `ePSet_GeographicCRS` (Jaud, Max), with the entity attribute names as
+//! property names. Twin of `packages/parser/src/georef-epset.ts`.
+//!
+//! Split out of `georef.rs` to keep that module inside its module-size
+//! ratchet budget (the same split as `georef_parse.rs`): these functions are
+//! the whole property-set path and are only ever reached from
+//! `GeoRefExtractor::extract` when no `IfcMapConversion` is present.
+
+use std::collections::HashMap;
+
+use super::georef_operation::{
+    apply_rigid_translation, plane_angle_label_to_degrees, project_plane_angle_unit_to_degrees, typed_measure,
+    RigidTarget,
+};
+use super::{GeoRefExtractor, GeoRefSource, GeoReference};
+use crate::decoder::EntityDecoder;
+use crate::error::Result;
+use crate::generated::IfcType;
+use crate::schema_gen::DecodedEntity;
+use crate::slot;
+
+/// Read an `IfcPropertySingleValue.NominalValue` (index 2) as a string,
+/// seeing through the typed-value wrapper `IFCLABEL('…')` / `IFCIDENTIFIER('…')`.
+/// Property values in the IFC2x3 ePSets are always typed, so without this the
+/// CRS `Name`/`TargetCRS` labels came back empty. An empty label reads as
+/// absent, as the TS twin's `asString` reads it; a number reads as its text.
+fn pset_value_string(prop: &DecodedEntity) -> Option<String> {
+    let nominal = slot::IfcPropertySingleValue::NOMINAL_VALUE;
+    match prop.string_at(nominal) {
+        Some(value) => (!value.is_empty()).then(|| value.to_owned()),
+        None => prop.real_at(nominal).map(|value| value.to_string()),
+    }
+}
+
+/// Whether a property copy has a value that counts: a number or a non-empty
+/// label, the copies the TS twin's `scalarValues` keeps.
+fn pset_value_present(prop: &DecodedEntity) -> bool {
+    let nominal = slot::IfcPropertySingleValue::NOMINAL_VALUE;
+    match prop.string_at(nominal) {
+        Some(value) => !value.is_empty(),
+        None => prop.real_at(nominal).is_some(),
+    }
+}
+
+/// The members that place the model, mirroring the TS twin's
+/// `EPSET_TRANSFORM_PROPERTIES` (`packages/parser/src/georef-epset.ts`).
+const EPSET_PLACEMENT_FIELDS: [&str; 9] = [
+    "Eastings", "Northings", "OrthogonalHeight", "XAxisAbscissa", "XAxisOrdinate", "Scale",
+    "FactorX", "FactorY", "FactorZ",
+];
+
+/// What a CRS property set says beyond the georef's CRS fields.
+#[derive(Default)]
+struct PsetCrs {
+    /// `ePSet_GeographicCRS.AngleUnit`.
+    angle_unit: Option<String>,
+    map_unit_resolved: Option<bool>,
+}
+
+/// The first property set of each georeferencing name, and the project.
+#[derive(Default)]
+struct GeorefPsets {
+    map_conversion: Option<u32>,
+    map_conversion_scaled: Option<u32>,
+    rigid_operation: Option<u32>,
+    projected_crs: Option<u32>,
+    geographic_crs: Option<u32>,
+    project: Option<u32>,
+}
+
+impl GeoRefExtractor {
+    /// Extract from georeferencing property sets (fallback). Returns the
+    /// placement and whether an `ePSet_ProjectedCRS.MapUnit` label resolved
+    /// (`None` when none is authored).
+    pub(super) fn extract_from_pset(
+        decoder: &mut EntityDecoder,
+        entity_types: &[(u32, IfcType)],
+        well_known_text: &mut Option<String>,
+    ) -> Result<Option<(GeoReference, Option<bool>)>> {
+        // The match is case-insensitive: the buildingSMART geo-referencing
+        // guide spells these `ePSet_…` (capital S), but real authoring tools
+        // (e.g. the `ifc-georeferencer` post-processor) write `ePset_…`
+        // (lowercase), and an exact match silently dropped those models to
+        // the legacy IfcSite/EPSG:4326 fallback so they displayed the wrong
+        // CRS. IfcPropertySet.Name is attribute 2 (attribute 0 is GlobalId);
+        // reading attribute 0 here never matched the ePSet at all (issue #900
+        // review).
+        let mut found = GeorefPsets::default();
+        for (id, ifc_type) in entity_types {
+            match ifc_type {
+                IfcType::IfcProject => {
+                    found.project.get_or_insert(*id);
+                    continue;
+                }
+                IfcType::IfcPropertySet => {}
+                _ => continue,
+            }
+            let Some(name) = decoder.decode_string_by_id_transient(*id, 2)? else {
+                continue;
+            };
+            let first = match name.to_ascii_lowercase().as_str() {
+                "epset_mapconversion" => &mut found.map_conversion,
+                "epset_mapconversionscaled" => &mut found.map_conversion_scaled,
+                "epset_rigidoperation" => &mut found.rigid_operation,
+                "epset_projectedcrs" => &mut found.projected_crs,
+                "epset_geographiccrs" => &mut found.geographic_crs,
+                _ => continue,
+            };
+            first.get_or_insert(*id);
+        }
+
+        // ePSet_MapConversion and/or ePSet_MapConversionScaled, else
+        // ePSet_RigidOperation. Scaled is read first so ePSet_MapConversion
+        // wins where both name a property (TS parity). With none, an
+        // ePSet_ProjectedCRS still declares its CRS, placing nothing, as an
+        // IfcProjectedCRS without an IfcMapConversion does (#12665).
+        let (operation_psets, rigid) = match (found.map_conversion, found.map_conversion_scaled, found.rigid_operation) {
+            (None, None, None) if found.projected_crs.is_none() => return Ok(None),
+            (None, None, None) => (Vec::new(), false),
+            (None, None, Some(rigid)) => (vec![rigid], true),
+            (conversion, scaled, _) => (scaled.into_iter().chain(conversion).collect(), false),
+        };
+        let (props, placement_refused) = Self::read_operation_psets(decoder, &operation_psets)?;
+
+        let mut georef = GeoReference::new();
+        // `ePSet_ProjectedCRS`, else `ePSet_GeographicCRS` for a rigid operation only: a geographic set is
+        // lon/lat and never places a conversion set (TS `georefPsetsInUse`).
+        let geographic_crs = found.geographic_crs.filter(|_| rigid && found.projected_crs.is_none());
+        let geographic = geographic_crs.is_some();
+        let mut crs = PsetCrs::default();
+        if let Some(crs_id) = found.projected_crs.or(geographic_crs) {
+            let crs_entity = decoder.decode_by_id(crs_id)?;
+            crs = Self::parse_pset_crs(decoder, &crs_entity, geographic, &mut georef);
+        }
+
+        let nominal = slot::IfcPropertySingleValue::NOMINAL_VALUE;
+        let real = |name: &str| props.get(name).and_then(|prop| prop.real_at(nominal));
+        let placed = !operation_psets.is_empty()
+            && !placement_refused
+            && if rigid {
+                let target = RigidTarget {
+                    geographic,
+                    angle_unit_to_degrees: match (geographic, crs.angle_unit) {
+                        (false, _) => None,
+                        (true, Some(label)) => plane_angle_label_to_degrees(&label),
+                        (true, None) => project_plane_angle_unit_to_degrees(decoder, found.project),
+                    },
+                };
+                let measure = |name: &str| props.get(name).and_then(|prop| typed_measure(prop.attr(nominal)));
+                apply_rigid_translation(
+                    measure("FirstCoordinate"),
+                    measure("SecondCoordinate"),
+                    real("Height"),
+                    &target,
+                    &mut georef,
+                )
+            } else {
+                for (name, field) in [
+                    ("Eastings", &mut georef.eastings),
+                    ("Northings", &mut georef.northings),
+                    ("OrthogonalHeight", &mut georef.orthogonal_height),
+                    ("Scale", &mut georef.scale),
+                    ("FactorX", &mut georef.factor_x),
+                    ("FactorY", &mut georef.factor_y),
+                    ("FactorZ", &mut georef.factor_z),
+                ] {
+                    if let Some(v) = real(name) {
+                        *field = v;
+                    }
+                }
+                // A direction only as a pair, as on the IfcMapConversion path
+                // and in the TS twin (`computeTransformMatrix`): one component
+                // alone is no rotation, never a turn against a defaulted other
+                // (#14048).
+                if let (Some(xa), Some(xo)) = (real("XAxisAbscissa"), real("XAxisOrdinate")) {
+                    (georef.x_axis_abscissa, georef.x_axis_ordinate) = (xa, xo);
+                }
+                true
+            };
+        // Every property-set placement reports the ePSet source (TS parity):
+        // its offsets are in the project length unit. A refused placement
+        // keeps the CRS claim with no source, as TS answers
+        // `{ hasGeoreference: true, projectedCRS }`, or nothing when the file
+        // names no CRS (the IfcSite fallback then runs).
+        georef.source = placed.then_some(GeoRefSource::EPSetMapConversion);
+
+        // Only the projected set's own Name opts into the WKT convention.
+        match georef.crs_name.as_deref().map(str::trim) {
+            Some("WKT") if !geographic => {
+                if let Some(text) = georef.crs_description.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+                    *well_known_text = Some(text.to_owned());
+                }
+            }
+            None | Some("") => {
+                georef.crs_name = props.get("TargetCRS").and_then(pset_value_string)
+                    .filter(|name| !name.trim().is_empty());
+            }
+            _ => {}
+        }
+
+        georef.sanitize_transform();
+        Ok(georef.has_georef().then_some((georef, crs.map_unit_resolved)))
+    }
+
+    /// The operation sets' members by name, a later copy winning (the TS twin's `scalarValues`), and whether the
+    /// placement is refused: a placement component the double range cannot hold (`IFCLENGTHMEASURE(1.E400)`)
+    /// refuses it whole, the rule the IfcMapConversion path and the TS twin (`extractEPSetMapConversion`,
+    /// `EPSET_TRANSFORM_PROPERTIES`) apply; it used to be assigned straight in as an infinite offset (#7678,
+    /// CORE-14). Checked per property, so a set naming a member twice is refused when either is. Only the
+    /// placement fields count, as in TS: an unrepresentable `TargetCRS` or other member does not.
+    fn read_operation_psets(
+        decoder: &mut EntityDecoder,
+        operation_psets: &[u32],
+    ) -> Result<(HashMap<String, DecodedEntity>, bool)> {
+        let nominal = slot::IfcPropertySingleValue::NOMINAL_VALUE;
+        let mut props: HashMap<String, DecodedEntity> = HashMap::new();
+        let mut placement_refused = false;
+        for &pset_id in operation_psets {
+            let pset = decoder.decode_by_id(pset_id)?;
+            let Some(list) = pset.attr(slot::IfcPropertySet::HAS_PROPERTIES).and_then(|attr| attr.as_list()) else {
+                continue;
+            };
+            for prop_id in list.iter().filter_map(|attr| attr.as_entity_ref()) {
+                // Lossless, so the refusal sees the component's value.
+                let prop = decoder.decode_by_id_lossless(prop_id)?;
+                if let Some(name) = prop.string_at(slot::IfcPropertySingleValue::NAME) {
+                    placement_refused |= EPSET_PLACEMENT_FIELDS.contains(&name)
+                        && prop.real_at(nominal).is_some_and(|v| !v.is_finite());
+                    // A copy with no value (nor an empty label) does not hide an earlier one: the
+                    // copies that count are the TS twin's `scalarValues`, a number or a label.
+                    if pset_value_present(&prop) {
+                        props.insert(name.to_owned(), prop);
+                    }
+                }
+            }
+        }
+        Ok((props, placement_refused))
+    }
+
+    /// Parse an `ePSet_ProjectedCRS` or `ePSet_GeographicCRS` property set
+    /// into the georef's CRS fields. A geographic CRS is lon/lat degrees, as
+    /// `parse_geographic_crs` reads `IfcGeographicCRS`.
+    fn parse_pset_crs(
+        decoder: &mut EntityDecoder,
+        pset: &DecodedEntity,
+        geographic: bool,
+        georef: &mut GeoReference,
+    ) -> PsetCrs {
+        let mut out = PsetCrs::default();
+        if geographic {
+            georef.map_unit = Some("DEGREE".to_string());
+        }
+        let Some(props_list) = pset.attr(slot::IfcPropertySet::HAS_PROPERTIES).and_then(|attr| attr.as_list()) else {
+            return out;
+        };
+        for prop_attr in props_list {
+            let Some(prop_id) = prop_attr.as_entity_ref() else {
+                continue;
+            };
+            let Ok(prop) = decoder.decode_by_id(prop_id) else {
+                continue;
+            };
+            let Some(name) = prop.string_at(slot::IfcPropertySingleValue::NAME) else {
+                continue;
+            };
+            let value = pset_value_string(&prop);
+            // A copy with no value (or an empty label) does not erase an earlier one (TS `scalarValues`).
+            if value.is_none() {
+                continue;
+            }
+            match (name, geographic) {
+                ("Name", _) => georef.crs_name = value,
+                ("Description", _) => georef.crs_description = value,
+                ("GeodeticDatum", _) => georef.geodetic_datum = value,
+                ("AngleUnit", true) => out.angle_unit = value,
+                ("VerticalDatum", false) => georef.vertical_datum = value,
+                ("MapProjection", false) => georef.map_projection = value,
+                ("MapZone", false) => georef.map_zone = value,
+                ("MapUnit", false) => {
+                    // Parity with the native IfcProjectedCRS path: derive the
+                    // metre scale from the unit label so consumers don't default
+                    // explicit non-metre ePSet offsets to metres. An ePSet
+                    // MapUnit is a label: resolved when the label table knows it.
+                    georef.map_unit_scale = value.as_deref().and_then(crate::unit_labels::infer_map_unit_scale);
+                    out.map_unit_resolved = value.as_ref().map(|_| georef.map_unit_scale.is_some());
+                    georef.map_unit = value;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}

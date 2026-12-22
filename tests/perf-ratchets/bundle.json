@@ -1,0 +1,67 @@
+{
+  "family": "bundle",
+  "description": "Transfer and boot size of what the viewer ships, measured by scripts/perf-ratchet/measure-bundle.mjs from the build job's artifacts: raw bytes of the engine WASM, of the viewer's main entry chunk, of every JS file dist/index.html loads eagerly (eager bytes are the blocking ceiling, #7002) and of the parser worker's own chunk, which every cold load fetches, compiles and evaluates before it can parse. Everything is gated raw because brotli-11 does not track its input smoothly: the viewer JS jumps by ~0.5% on a same-length timestamp change (#7007), and edits that left the engine WASM's raw size unchanged moved its brotli size by more than a PR's typical growth (scripts/perf/README.md). Brotli sizes, the engine WASM's among them, are reported, not gated. Raising a ceiling is a human PR with a justification (docs/guide/performance.md, 'Perf ratchet ceilings'); lowering is the daily perf-ratchet-lower.yml job.",
+  "entries": [
+    {
+      "id": "engine-wasm-bytes",
+      "metric": "raw-bytes",
+      "unit": "bytes",
+      "description": "raw size of packages/wasm/pkg/ifc-lite_bg.wasm, the single-thread engine bundle; its brotli size is reported, not gated",
+      "ceiling": 5218587,
+      "headroom": 0.01,
+      "tolerance": {
+        "kind": "relative",
+        "value": 0.001
+      },
+      "provenance": {
+        "commit": "cbfe45be89e98e43999725e90d5267a32cb94abd",
+        "measuredAt": "2026-12-15T22:30:34.323Z"
+      }
+    },
+    {
+      "id": "viewer-entry-js-bytes",
+      "metric": "raw-bytes",
+      "unit": "bytes",
+      "description": "raw size of the single <script type=\"module\" src> chunk of apps/viewer/dist/index.html",
+      "ceiling": 91,
+      "tolerance": {
+        "kind": "relative",
+        "value": 0.001
+      },
+      "provenance": {
+        "commit": "0687fbf6ef6539b14749fad903d96f2db33a866c",
+        "measuredAt": "2026-12-11T18:57:45.751Z"
+      }
+    },
+    {
+      "id": "viewer-eager-js-bytes",
+      "metric": "raw-bytes",
+      "unit": "bytes",
+      "description": "summed raw size of every JS file dist/index.html loads eagerly: the module <script src> plus <link rel=modulepreload>",
+      "ceiling": 5370812,
+      "tolerance": {
+        "kind": "relative",
+        "value": 0.001
+      },
+      "provenance": {
+        "commit": "cbfe45be89e98e43999725e90d5267a32cb94abd",
+        "measuredAt": "2026-12-15T22:30:34.323Z"
+      }
+    },
+    {
+      "id": "viewer-parser-worker-js-bytes",
+      "metric": "raw-bytes",
+      "unit": "bytes",
+      "description": "raw size of apps/viewer/dist/assets/parser.worker-*.js, the parser worker's own chunk (chunks it imports on demand are not counted)",
+      "ceiling": 1357807,
+      "tolerance": {
+        "kind": "relative",
+        "value": 0.001
+      },
+      "provenance": {
+        "commit": "cbfe45be89e98e43999725e90d5267a32cb94abd",
+        "measuredAt": "2026-12-15T22:30:34.323Z"
+      }
+    }
+  ]
+}

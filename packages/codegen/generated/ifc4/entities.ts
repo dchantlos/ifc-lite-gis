@@ -6,136 +6,40 @@
  */
 
 import type {
-  IfcAbsorbedDoseMeasure,
-  IfcAccelerationMeasure,
-  IfcAmountOfSubstanceMeasure,
-  IfcAngularVelocityMeasure,
-  IfcArcIndex,
-  IfcAreaDensityMeasure,
-  IfcAreaMeasure,
   IfcBinary,
   IfcBoolean,
   IfcBoxAlignment,
   IfcCardinalPointReference,
-  IfcComplexNumber,
-  IfcCompoundPlaneAngleMeasure,
-  IfcContextDependentMeasure,
-  IfcCountMeasure,
-  IfcCurvatureMeasure,
   IfcDate,
   IfcDateTime,
   IfcDayInMonthNumber,
   IfcDayInWeekNumber,
-  IfcDescriptiveMeasure,
   IfcDimensionCount,
-  IfcDoseEquivalentMeasure,
   IfcDuration,
-  IfcDynamicViscosityMeasure,
-  IfcElectricCapacitanceMeasure,
-  IfcElectricChargeMeasure,
-  IfcElectricConductanceMeasure,
-  IfcElectricCurrentMeasure,
-  IfcElectricResistanceMeasure,
-  IfcElectricVoltageMeasure,
-  IfcEnergyMeasure,
   IfcFontStyle,
   IfcFontVariant,
   IfcFontWeight,
-  IfcForceMeasure,
-  IfcFrequencyMeasure,
   IfcGloballyUniqueId,
-  IfcHeatFluxDensityMeasure,
-  IfcHeatingValueMeasure,
   IfcIdentifier,
-  IfcIlluminanceMeasure,
-  IfcInductanceMeasure,
   IfcInteger,
-  IfcIntegerCountRateMeasure,
-  IfcIonConcentrationMeasure,
-  IfcIsothermalMoistureCapacityMeasure,
-  IfcKinematicViscosityMeasure,
   IfcLabel,
   IfcLanguageId,
   IfcLengthMeasure,
-  IfcLineIndex,
-  IfcLinearForceMeasure,
-  IfcLinearMomentMeasure,
-  IfcLinearStiffnessMeasure,
-  IfcLinearVelocityMeasure,
   IfcLogical,
-  IfcLuminousFluxMeasure,
-  IfcLuminousIntensityDistributionMeasure,
-  IfcLuminousIntensityMeasure,
-  IfcMagneticFluxDensityMeasure,
-  IfcMagneticFluxMeasure,
-  IfcMassDensityMeasure,
-  IfcMassFlowRateMeasure,
-  IfcMassMeasure,
-  IfcMassPerLengthMeasure,
-  IfcModulusOfElasticityMeasure,
-  IfcModulusOfLinearSubgradeReactionMeasure,
-  IfcModulusOfRotationalSubgradeReactionMeasure,
-  IfcModulusOfSubgradeReactionMeasure,
-  IfcMoistureDiffusivityMeasure,
-  IfcMolecularWeightMeasure,
-  IfcMomentOfInertiaMeasure,
-  IfcMonetaryMeasure,
   IfcMonthInYearNumber,
-  IfcNonNegativeLengthMeasure,
   IfcNormalisedRatioMeasure,
-  IfcNumericMeasure,
-  IfcPHMeasure,
   IfcParameterValue,
-  IfcPlanarForceMeasure,
-  IfcPlaneAngleMeasure,
   IfcPositiveInteger,
-  IfcPositiveLengthMeasure,
-  IfcPositivePlaneAngleMeasure,
-  IfcPositiveRatioMeasure,
-  IfcPowerMeasure,
   IfcPresentableText,
-  IfcPressureMeasure,
-  IfcPropertySetDefinitionSet,
-  IfcRadioActivityMeasure,
-  IfcRatioMeasure,
   IfcReal,
-  IfcRotationalFrequencyMeasure,
-  IfcRotationalMassMeasure,
-  IfcRotationalStiffnessMeasure,
-  IfcSectionModulusMeasure,
-  IfcSectionalAreaIntegralMeasure,
-  IfcShearModulusMeasure,
-  IfcSolidAngleMeasure,
-  IfcSoundPowerLevelMeasure,
-  IfcSoundPowerMeasure,
-  IfcSoundPressureLevelMeasure,
-  IfcSoundPressureMeasure,
-  IfcSpecificHeatCapacityMeasure,
-  IfcSpecularExponent,
-  IfcSpecularRoughness,
-  IfcTemperatureGradientMeasure,
-  IfcTemperatureRateOfChangeMeasure,
   IfcText,
   IfcTextAlignment,
   IfcTextDecoration,
   IfcTextFontName,
   IfcTextTransformation,
-  IfcThermalAdmittanceMeasure,
-  IfcThermalConductivityMeasure,
-  IfcThermalExpansionCoefficientMeasure,
-  IfcThermalResistanceMeasure,
-  IfcThermalTransmittanceMeasure,
-  IfcThermodynamicTemperatureMeasure,
   IfcTime,
-  IfcTimeMeasure,
   IfcTimeStamp,
-  IfcTorqueMeasure,
   IfcURIReference,
-  IfcVaporPermeabilityMeasure,
-  IfcVolumeMeasure,
-  IfcVolumetricFlowRateMeasure,
-  IfcWarpingConstantMeasure,
-  IfcWarpingMomentMeasure,
 } from './types.js';
 
 import type {
@@ -255,7 +159,6 @@ import type {
   IfcMedicalDeviceTypeEnum,
   IfcMemberTypeEnum,
   IfcMotorConnectionTypeEnum,
-  IfcNullStyle,
   IfcObjectTypeEnum,
   IfcObjectiveEnum,
   IfcOccupantTypeEnum,
@@ -361,11 +264,9 @@ import type {
   IfcCoordinateReferenceSystemSelect,
   IfcCsgSelect,
   IfcCurveFontOrScaledCurveFontSelect,
-  IfcCurveOnSurface,
   IfcCurveOrEdgeCurve,
   IfcCurveStyleFontSelect,
   IfcDefinitionSelect,
-  IfcDerivedMeasureValue,
   IfcDocumentSelect,
   IfcFillStyleSelect,
   IfcGeometricSetSelect,
@@ -375,7 +276,6 @@ import type {
   IfcLibrarySelect,
   IfcLightDistributionDataSourceSelect,
   IfcMaterialSelect,
-  IfcMeasureValue,
   IfcMetricValueSelect,
   IfcModulusOfRotationalSubgradeReactionSelect,
   IfcModulusOfSubgradeReactionSelect,
@@ -392,7 +292,6 @@ import type {
   IfcRotationalStiffnessSelect,
   IfcSegmentIndexSelect,
   IfcShell,
-  IfcSimpleValue,
   IfcSizeSelect,
   IfcSolidOrShell,
   IfcSpaceBoundarySelect,
@@ -407,7 +306,6 @@ import type {
   IfcTrimmingSelect,
   IfcUnit,
   IfcValue,
-  IfcVectorOrDirection,
   IfcWarpingStiffnessSelect,
 } from './selects.js';
 
@@ -530,7 +428,7 @@ export interface IfcTypeObject extends IfcObjectDefinition {
  * @extends IfcTypeObject
  */
 export interface IfcTypeProduct extends IfcTypeObject {
-  RepresentationMaps?: UNIQUE IfcRepresentationMap[];
+  RepresentationMaps?: IfcRepresentationMap[];
   Tag?: IfcLabel;
 }
 
@@ -3492,9 +3390,9 @@ export interface IfcGeometricRepresentationSubContext extends IfcGeometricRepres
  * @extends IfcProduct
  */
 export interface IfcGrid extends IfcProduct {
-  UAxes: UNIQUE IfcGridAxis[];
-  VAxes: UNIQUE IfcGridAxis[];
-  WAxes?: UNIQUE IfcGridAxis[];
+  UAxes: IfcGridAxis[];
+  VAxes: IfcGridAxis[];
+  WAxes?: IfcGridAxis[];
   PredefinedType?: IfcGridTypeEnum;
 }
 
@@ -3619,7 +3517,7 @@ export interface IfcIndexedPolygonalFace extends IfcTessellatedItem {
  * @extends IfcIndexedPolygonalFace
  */
 export interface IfcIndexedPolygonalFaceWithVoids extends IfcIndexedPolygonalFace {
-  InnerCoordIndices: UNIQUE IfcPositiveInteger[][];
+  InnerCoordIndices: IfcPositiveInteger[][];
 }
 
 /**
@@ -4389,7 +4287,7 @@ export interface IfcOwnerHistory {
  * @extends IfcTopologicalRepresentationItem
  */
 export interface IfcPath extends IfcTopologicalRepresentationItem {
-  EdgeList: UNIQUE IfcOrientedEdge[];
+  EdgeList: IfcOrientedEdge[];
 }
 
 /**
@@ -4615,7 +4513,7 @@ export interface IfcPointOnSurface extends IfcPoint {
  * @extends IfcLoop
  */
 export interface IfcPolyLoop extends IfcLoop {
-  Polygon: UNIQUE IfcCartesianPoint[];
+  Polygon: IfcCartesianPoint[];
 }
 
 /**
@@ -4829,7 +4727,7 @@ export interface IfcPropertyEnumeratedValue extends IfcSimpleProperty {
  */
 export interface IfcPropertyEnumeration extends IfcPropertyAbstraction {
   Name: IfcLabel;
-  EnumerationValues: UNIQUE IfcValue[];
+  EnumerationValues: IfcValue[];
   Unit?: IfcUnit;
 }
 
@@ -4883,7 +4781,7 @@ export interface IfcPropertySingleValue extends IfcSimpleProperty {
  * @extends IfcSimpleProperty
  */
 export interface IfcPropertyTableValue extends IfcSimpleProperty {
-  DefiningValues?: UNIQUE IfcValue[];
+  DefiningValues?: IfcValue[];
   DefinedValues?: IfcValue[];
   Expression?: IfcText;
   DefiningUnit?: IfcUnit;
@@ -6297,7 +6195,7 @@ export interface IfcStructuralLoadCase extends IfcStructuralLoadGroup {
  */
 export interface IfcStructuralLoadConfiguration extends IfcStructuralLoad {
   Values: IfcStructuralLoadOrResult[];
-  Locations?: number[];
+  Locations?: IfcLengthMeasure[][];
 }
 
 /**
@@ -7196,7 +7094,7 @@ export interface IfcVirtualElement extends IfcElement {
  * IfcVirtualGridIntersection
  */
 export interface IfcVirtualGridIntersection {
-  IntersectingAxes: UNIQUE IfcGridAxis[];
+  IntersectingAxes: IfcGridAxis[];
   OffsetDistances: number[];
 }
 
@@ -7397,4 +7295,3 @@ export interface IfcZShapeProfileDef extends IfcParameterizedProfileDef {
 export interface IfcZone extends IfcSystem {
   LongName?: IfcLabel;
 }
-

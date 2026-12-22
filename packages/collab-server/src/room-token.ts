@@ -1,0 +1,340 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+/**
+ * Room tokens — accountless, link-based access control (plan §3).
+ *
+ * Sharing is a signed capability, not an account: a short JWT (HS256, a
+ * server-held secret) carries the room id and the granted role
+ * (`viewer` / `commenter` / `editor` / `admin`). Anyone with the link
+ * presents the token as `?token=` on connect; the server verifies the
+ * signature + expiry and derives the `Principal.role` from it. The display
+ * identity (handle / color) travels separately over awareness — the token
+ * collects no PII.
+ *
+ * HS256 is implemented directly on `node:crypto` (room-token-codec.ts) so the
+ * reference server needs no JWT dependency. `kid` supports key rotation
+ * ("revoke all links" rotates the active key); `jti` supports single-link
+ * revocation via an `isRevoked` deny-list.
+ */
+
+import { randomUUID } from 'node:crypto';
+import type * as http from 'node:http';
+import type { AuthenticateFn, Principal, Role } from './auth.js';
+import {
+  DEFAULT_TTL_SECONDS,
+  isReservedAuthRoom,
+  signRoomToken,
+  VALID_ROLES,
+  verifyRoomToken,
+  type RoomTokenClaims,
+  type SecretResolver,
+} from './room-token-codec.js';
+
+// The HS256 codec lives in room-token-codec.ts; re-exported so this stays the one import path.
+export {
+  BLOB_AUTH_ROOM,
+  REGISTRY_AUTH_ROOM,
+  DEFAULT_CLOCK_TOLERANCE_SEC,
+  isReservedAuthRoom,
+  signRoomToken,
+  verifyRoomToken,
+  type RoomTokenClaims,
+  type SecretResolver,
+  type SignRoomTokenOptions,
+  type VerifyRoomTokenOptions,
+} from './room-token-codec.js';
+
+export interface RoomTokenAuthenticatorOptions {
+  secret: SecretResolver;
+  /** Deny-list check for revoked `jti`s ("revoke this link"). */
+  isRevoked?: (jti: string) => boolean | Promise<boolean>;
+  now?: () => number;
+  clockToleranceSec?: number;
+  /**
+   * Map verified claims to a `Principal`. Default: a fresh anonymous
+   * per-connection userId (the real identity lives in awareness) with the
+   * token's role, expiry, and `{ jti, room }` audit metadata.
+   */
+  principalFor?: (claims: RoomTokenClaims) => Principal;
+}
+
+/**
+ * Build an `AuthenticateFn` that authorizes a websocket connection from a
+ * room token. Pass to `startCollabServer({ authenticate })`.
+ */
+export function createRoomTokenAuthenticator(
+  opts: RoomTokenAuthenticatorOptions,
+): AuthenticateFn {
+  return async (token, roomId) => {
+    if (isReservedAuthRoom(roomId)) return null;
+    const claims = verifyRoomToken(token ?? '', {
+      secret: opts.secret,
+      room: roomId,
+      now: opts.now,
+      clockToleranceSec: opts.clockToleranceSec,
+    });
+    if (!claims) return null;
+    if (opts.isRevoked && (await opts.isRevoked(claims.jti))) return null;
+
+    if (opts.principalFor) return opts.principalFor(claims);
+    return {
+      userId: `anon-${randomUUID()}`,
+      role: claims.role,
+      expiresAt: claims.exp * 1000,
+      meta: { jti: claims.jti, room: claims.room },
+    };
+  };
+}
+
+// ── HTTP mint route ─────────────────────────────────────────────────────────
+
+export interface MintRequestBody {
+  roomId: string;
+  role: Role;
+  /** Requested lifetime in seconds (clamped by `maxTtlSeconds`). */
+  ttlSeconds?: number;
+}
+
+export interface TokenEndpointOptions {
+  /** Secret used to sign newly minted tokens. */
+  secret: string;
+  /**
+   * Authorize a mint request. Receives the requested grant and the verified
+   * claims of the caller's bearer token (or `null` if none/invalid). Return the
+   * role to actually grant, or `null` to deny (→ 403). This is where consumers
+   * encode policy — e.g. "only an `admin` token for this room may mint", or
+   * "anyone may create a fresh room and become its owner".
+   */
+  authorize: (
+    request: MintRequestBody,
+    context: {
+      bearerClaims: RoomTokenClaims | null;
+      /**
+       * Best-effort client IP of the mint request — the socket's remote
+       * address by default; the last `X-Forwarded-For` entry instead when
+       * `trustForwardedFor` is set (deployment sits behind a trusted proxy).
+       * `undefined` if neither is available. Consumers use it to rate-limit
+       * the unauthenticated mint path.
+       */
+      clientIp: string | undefined;
+      /**
+       * `jti` and `exp` (seconds) of the token this request receives if
+       * granted, so a policy can record what it hands out. Always set by
+       * `handleTokenMintRequest`.
+       */
+      mint?: { jti: string; exp: number };
+    },
+  ) => Promise<Role | null> | Role | null;
+  /** Secret(s) used to verify the caller's bearer token (default: `secret`). */
+  verifySecret?: SecretResolver;
+  /**
+   * Deny-list check for revoked `jti`s. A revoked bearer (e.g. a kicked
+   * admin's token) must not keep minting links even though its signature +
+   * expiry still verify — when this returns true the bearer is treated as
+   * absent, so `authorize` sees `bearerClaims: null`.
+   */
+  isRevoked?: (jti: string) => boolean | Promise<boolean>;
+  /** Lifetime for minted tokens when the request omits one (default 7 days). */
+  defaultTtlSeconds?: number;
+  /** Upper bound applied to a requested `ttlSeconds` (default 30 days). */
+  maxTtlSeconds?: number;
+  /** Key id stamped on minted tokens. */
+  kid?: string;
+  /** CORS `Access-Control-Allow-Origin` (default `*`). */
+  allowOrigin?: string;
+  /** Reject bodies larger than this (default 4 KB). */
+  maxBodyBytes?: number;
+  /**
+   * Honor `X-Forwarded-For` when deriving `clientIp` (default OFF). Only set
+   * this when the server is reachable exclusively through a trusted reverse
+   * proxy; a directly reachable server that trusts the header lets every
+   * caller pick a fresh spoofed IP per request, giving each request its own
+   * rate-limit bucket and making the per-IP mint throttle useless.
+   */
+  trustForwardedFor?: boolean;
+  now?: () => number;
+}
+
+export function readJsonBody(req: http.IncomingMessage, maxBytes: number): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('body-too-large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        reject(new Error('invalid-json'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+/**
+ * Whether a room id holds an unpaired UTF-16 surrogate. No storage key can be
+ * derived from one (`encodeURIComponent` throws) and no websocket path decodes
+ * to one, so such a room could be claimed but never used.
+ */
+export function isIllFormedRoomId(roomId: string): boolean {
+  return /\p{Cs}/u.test(roomId);
+}
+
+export function bearerToken(req: http.IncomingMessage): string | undefined {
+  const header = req.headers['authorization'];
+  if (typeof header !== 'string') return undefined;
+  const m = header.match(/^Bearer\s+(.+)$/i);
+  return m ? m[1] : undefined;
+}
+
+/**
+ * Best-effort client IP for rate-limiting. Uses the socket's remote address
+ * unless `trustForwardedFor` is set: honoring `X-Forwarded-For` from a
+ * directly reachable server would let every caller mint under a fresh spoofed
+ * IP per request (its own rate-limit bucket), defeating the throttle.
+ *
+ * When a trusted proxy is in front, that proxy APPENDS the address it saw to
+ * any header the client sent — so the LAST entry is the only hop our own
+ * infrastructure vouches for, while the first entry is client-controlled.
+ * With chained trusted proxies the last entry is the outermost proxy's peer,
+ * i.e. the nearest hop we can attribute the request to; picking it means a
+ * spoofer can at worst share a bucket with others behind the same proxy, but
+ * can never fabricate an unlimited supply of fresh buckets.
+ */
+function clientIpOf(req: http.IncomingMessage, trustForwardedFor: boolean): string | undefined {
+  if (trustForwardedFor) {
+    const fwd = req.headers['x-forwarded-for'];
+    const raw = Array.isArray(fwd) ? fwd[fwd.length - 1] : fwd;
+    if (typeof raw === 'string' && raw.length > 0) {
+      const entries = raw.split(',');
+      const last = entries[entries.length - 1]?.trim();
+      if (last) return last;
+    }
+  }
+  return req.socket?.remoteAddress ?? undefined;
+}
+
+/**
+ * Handle `POST /collab/token` (and its CORS preflight). Returns `true` when the
+ * request matched this route (and a response was sent), `false` otherwise so
+ * the caller can fall through to its own 404.
+ */
+export async function handleTokenMintRequest(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  opts: TokenEndpointOptions,
+): Promise<boolean> {
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  if (url.pathname !== '/collab/token') return false;
+
+  const allowOrigin = opts.allowOrigin ?? '*';
+  const cors = {
+    'access-control-allow-origin': allowOrigin,
+    'access-control-allow-methods': 'POST, OPTIONS',
+    'access-control-allow-headers': 'content-type, authorization',
+  };
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, cors);
+    res.end();
+    return true;
+  }
+  if (req.method !== 'POST') {
+    res.writeHead(405, { ...cors, 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'method-not-allowed' }));
+    return true;
+  }
+
+  let body: unknown;
+  try {
+    body = await readJsonBody(req, opts.maxBodyBytes ?? 4096);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'bad-request';
+    res.writeHead(reason === 'body-too-large' ? 413 : 400, {
+      ...cors,
+      'content-type': 'application/json',
+    });
+    res.end(JSON.stringify({ error: reason }));
+    return true;
+  }
+
+  const reqBody = body as Partial<MintRequestBody>;
+  if (
+    typeof reqBody?.roomId !== 'string' ||
+    !reqBody.roomId ||
+    isIllFormedRoomId(reqBody.roomId) ||
+    isReservedAuthRoom(reqBody.roomId) ||
+    typeof reqBody.role !== 'string' ||
+    !VALID_ROLES.has(reqBody.role)
+  ) {
+    res.writeHead(400, { ...cors, 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'invalid-request' }));
+    return true;
+  }
+  const mintReq: MintRequestBody = {
+    roomId: reqBody.roomId,
+    role: reqBody.role,
+    // JSON can spell ±Infinity (`1e309`); such a ttl falls back to the default.
+    ttlSeconds: Number.isFinite(reqBody.ttlSeconds) ? reqBody.ttlSeconds : undefined,
+  };
+
+  let bearerClaims = verifyRoomToken(bearerToken(req) ?? '', {
+    secret: opts.verifySecret ?? opts.secret,
+    now: opts.now,
+  });
+  // A revoked bearer (kicked admin / revoked link) is treated as no bearer at
+  // all, so the mint policy can't be exercised with a denied credential.
+  if (bearerClaims && opts.isRevoked && (await opts.isRevoked(bearerClaims.jti))) {
+    bearerClaims = null;
+  }
+
+  const maxTtl = opts.maxTtlSeconds ?? 30 * 24 * 60 * 60;
+  const ttlSeconds = Math.min(mintReq.ttlSeconds ?? opts.defaultTtlSeconds ?? DEFAULT_TTL_SECONDS, maxTtl);
+  // One clock reading and one jti for the policy, the token and the response.
+  const nowMs = opts.now ? opts.now() : Date.now();
+  const expSec = Math.floor(nowMs / 1000) + ttlSeconds;
+  const jti = randomUUID();
+  let grantedRole: Role | null;
+  try {
+    grantedRole = await opts.authorize(mintReq, {
+      bearerClaims,
+      clientIp: clientIpOf(req, opts.trustForwardedFor === true),
+      mint: { jti, exp: expSec },
+    });
+  } catch (err) {
+    console.error('[collab-server] token authorize threw:', err);
+    res.writeHead(500, { ...cors, 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'authorize-error' }));
+    return true;
+  }
+
+  if (!grantedRole) {
+    res.writeHead(403, { ...cors, 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'forbidden' }));
+    return true;
+  }
+
+  const token = signRoomToken({
+    roomId: mintReq.roomId,
+    role: grantedRole,
+    secret: opts.secret,
+    ttlSeconds,
+    kid: opts.kid,
+    jti,
+    now: () => nowMs,
+  });
+
+  res.writeHead(200, { ...cors, 'content-type': 'application/json' });
+  res.end(JSON.stringify({ token, roomId: mintReq.roomId, role: grantedRole, exp: expSec }));
+  return true;
+}

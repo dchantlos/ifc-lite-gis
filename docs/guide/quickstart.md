@@ -1,18 +1,19 @@
 # Quick Start
 
-Get up and running with IFClite in under 5 minutes. Choose your path based on your use case.
-
-!!! tip "Beyond Single-Model Viewing"
-    IFClite also supports **multi-model federation** (loading and coordinating multiple IFC files), **BCF** (BIM Collaboration Format) for issue tracking, and **IDS** (Information Delivery Specification) for model validation. See the [Next Steps](#next-steps) section for links to these guides.
+Choose the developer task you need first. The SDK and CLI can query, edit and validate IFC data directly.
 
 ## Choose Your Approach
 
-| | Client-Side | Server + Client |
-|---|-------------|-----------------|
-| **Setup** | `npm install @ifc-lite/parser` | Start server + install client SDK |
-| **Processing** | Browser (WASM) | Server (native Rust) |
-| **Caching** | IndexedDB (local) | Shared across team |
-| **Best for** | Offline, privacy, simple apps | Teams, large files, production |
+| I need to… | Start here |
+|------------|------------|
+| Read properties in a Node script | [Headless SDK: first useful result](developer-workflows.md#first-useful-result) |
+| Run checks in a terminal or CI | [CLI toolkit](cli.md) |
+| Edit, export and verify an IFC file | [Complete developer recipes](developer-workflows.md#reference-model-and-runnable-recipes) |
+| Integrate meshes into my engine | [Geometry](geometry.md), [Three.js](../tutorials/threejs-integration.md) or [Babylon.js](../tutorials/babylonjs-integration.md) |
+| Expose model processing over HTTP | [Cancellable Node example](developer-workflows.md#a-cancellable-local-service) or [native Rust server](server.md) |
+| Start from a minimal parser project | `npx create-ifc-lite my-app --template basic` |
+
+The [developer workflows guide](developer-workflows.md) includes a verified real model, complete scripts, expected results, lifecycle and capability contracts. The browser and server integration paths below build on those packages.
 
 ## Option 1: Client-Side Parsing
 
@@ -25,7 +26,7 @@ Process IFC files entirely in the browser using WebAssembly.
     ```bash
     npx create-ifc-lite my-viewer --template react
     cd my-viewer
-    npm install
+    npm ci
     npm run dev
     ```
 
@@ -34,7 +35,7 @@ Process IFC files entirely in the browser using WebAssembly.
     ```bash
     npx create-ifc-lite my-viewer --template threejs
     cd my-viewer
-    npm install
+    npm ci
     npm run dev
     ```
 
@@ -43,11 +44,13 @@ Process IFC files entirely in the browser using WebAssembly.
     ```bash
     npx create-ifc-lite my-viewer --template babylonjs
     cd my-viewer
-    npm install
+    npm ci
     npm run dev
     ```
 
-Open `http://localhost:5173` and drag an IFC file onto the viewer.
+The scaffolder writes `package-lock.json` after resolving the complete dependency set and checking peer requirements. Commit that lockfile and use `npm ci` to install the same versions.
+
+Open the URL Vite prints (`http://localhost:5173` by default) and drag an IFC file onto the viewer.
 
 !!! tip "No WebGPU? Use Three.js or Babylon.js"
     The `threejs` and `babylonjs` templates use WebGL, which works in all modern browsers. See the [Three.js](../tutorials/threejs-integration.md) and [Babylon.js](../tutorials/babylonjs-integration.md) integration guides for details.
@@ -91,12 +94,15 @@ async function main() {
   console.log(`Parsed ${store.entityCount} entities`);
 
   // Process geometry from the IFC buffer
-  const geometryResult = await geometry.process(new Uint8Array(buffer));
+  const meshes = [];
+  for await (const event of geometry.processAdaptive(new Uint8Array(buffer))) {
+    if (event.type === 'batch') meshes.push(...event.meshes);
+  }
 
-  console.log(`Extracted ${geometryResult.meshes.length} meshes`);
+  console.log(`Extracted ${meshes.length} meshes`);
 
   // Load geometry into renderer (creates GPU buffers and batches)
-  renderer.loadGeometry(geometryResult);
+  renderer.loadGeometry(meshes);
 
   // Fit camera to model bounds
   renderer.fitToView();
@@ -200,9 +206,10 @@ function setupCameraControls(canvas: HTMLCanvasElement, renderer: Renderer) {
 | `camera.orbit(dx, dy)` | Rotate around target (left-drag) |
 | `camera.pan(dx, dy)` | Pan the view (shift+drag or middle-click) |
 | `camera.zoom(delta, false, x, y, w, h)` | Zoom towards mouse position (scroll wheel) |
+| `camera.zoom(delta, false, x, y, w, h, false, point)` | Zoom in toward a picked surface point (e.g. `renderer.raycastScene(x, y)?.intersection.point`): approaches it and stops short instead of passing through |
 | `camera.fitToBounds(min, max)` | Fit camera to bounding box |
 | `camera.setPresetView('top')` | Set preset view: 'top', 'front', 'left', etc. |
-| `camera.zoomToFit(min, max, 500)` | Animated zoom to fit (with duration in ms) |
+| `camera.frameBounds(min, max, 500)` | Animated zoom to fit (with duration in ms) |
 
 ## Option 2: Server + Client
 
@@ -212,10 +219,14 @@ Process IFC files on a high-performance Rust server with intelligent caching.
 
 ```bash
 # Using Docker
-docker run -p 3001:8080 ghcr.io/louistrue/ifc-lite-server
+docker run -p 3001:8080 ghcr.io/ltplus-ag/ifc-lite-server
 
-# Or using native binary
-npx @ifc-lite/server-bin
+# Or using the native binary (it listens on 8080 unless PORT is set)
+PORT=3001 npx @ifc-lite/server-bin
+
+# Or scaffold a server project: Docker (server) or native binary (server-native)
+npx create-ifc-lite my-backend --template server
+npx create-ifc-lite my-backend --template server-native
 ```
 
 ### 2. Connect from Client
@@ -243,7 +254,7 @@ async function main() {
   const file = fileInput?.files?.[0];
   if (!file) return;
 
-  // Parse with Parquet format (15x smaller than JSON)
+  // Parse with Parquet format (a smaller payload than JSON)
   const result = await client.parseParquet(file);
 
   console.log(`Parsed ${result.meshes.length} meshes`);
@@ -269,9 +280,9 @@ for await (const event of client.parseStream(file)) {
       break;
 
     case 'batch':
-      // Add meshes to renderer as they arrive (isStreaming=true for throttled batching)
-      renderer.addMeshes(event.meshes, true);
-      console.log(`Batch ${event.batch_number}: ${event.mesh_count} meshes`);
+      // event.meshes are server MeshData (snake_case fields like express_id);
+      // map them to your renderer's mesh format before uploading.
+      console.log(`Batch ${event.batch_number}: ${event.meshes.length} meshes`);
       break;
 
     case 'complete':
@@ -303,15 +314,23 @@ if (entityRef) {
 }
 
 // Get spatial hierarchy
+import { IfcTypeEnum, type SpatialNode } from '@ifc-lite/data';
+
 const hierarchy = store.spatialHierarchy;
 console.log(`Project: ${hierarchy.project.name}`);
 
-// List storeys
-for (const storey of hierarchy.project.children) {
-  if (storey.type === 'IFCBUILDINGSTOREY') {
-    const elements = hierarchy.byStorey.get(storey.id) ?? [];
-    console.log(`${storey.name}: ${elements.length} elements`);
-  }
+// Storeys are NOT direct children of the project: the tree is
+// Project -> Site -> Building -> Storey, so walk it rather than reading
+// `project.children` directly.
+function* storeysOf(node: SpatialNode): Generator<SpatialNode> {
+  if (node.type === IfcTypeEnum.IfcBuildingStorey) yield node;
+  for (const child of node.children ?? []) yield* storeysOf(child);
+}
+
+// List storeys (SpatialNode.type is a numeric IfcTypeEnum, keyed by expressId)
+for (const storey of storeysOf(hierarchy.project)) {
+  const elements = hierarchy.byStorey.get(storey.expressId) ?? [];
+  console.log(`${storey.name}: ${elements.length} elements`);
 }
 ```
 
@@ -361,8 +380,8 @@ if (result.format === 'ifcx') {
   // IFC5 file (result.data is IfcxParseResult)
   console.log('IFC5 with', result.meshes.length, 'pre-tessellated meshes');
 } else {
-  // IFC4 STEP file (result.data is IfcDataStore)
-  console.log('IFC4 with', result.data.entityCount, 'entities');
+  // IFC STEP file (result.data is IfcDataStore)
+  console.log('IFC with', result.data.entityCount, 'entities');
 }
 
 // Or parse IFCX directly
@@ -378,7 +397,7 @@ if (format === 'ifcx') {
 
   // Pre-tessellated USD geometry
   for (const mesh of ifcxResult.meshes) {
-    console.log(`Mesh for entity #${mesh.express_id}: ${mesh.ifc_type}`);
+    console.log(`Mesh for entity #${mesh.expressId}: ${mesh.ifcType}`);
   }
 }
 ```
@@ -401,8 +420,11 @@ renderer.addMeshes(result.meshes);
 // Option 2: Load geometry from GeometryProcessor result
 const geometry = new GeometryProcessor();
 await geometry.init();
-const geometryResult = await geometry.process(new Uint8Array(buffer));
-renderer.loadGeometry(geometryResult);
+const meshes = [];
+for await (const event of geometry.processAdaptive(new Uint8Array(buffer))) {
+  if (event.type === 'batch') meshes.push(...event.meshes);
+}
+renderer.loadGeometry(meshes);
 
 // Fit camera to model
 renderer.fitToView();
@@ -431,8 +453,11 @@ canvas.addEventListener('click', async (e) => {
   const x = e.clientX - rect.left;
   const y = e.clientY - rect.top;
 
-  const expressId = await renderer.pick(x, y);
-  if (expressId !== null) {
+  const hit = await renderer.pick(x, y);
+  if (hit) {
+    // `hit.geometryItemId` narrows this to the representation item the clicked
+    // surface came from, when the renderer has one. See the rendering guide.
+    const expressId = hit.expressId;
     console.log(`Selected entity #${expressId}`);
     selectedIds = new Set([expressId]);
 
@@ -474,7 +499,7 @@ renderer.render({
 ```
 
 !!! tip "Basket Isolation in the Viewer App"
-    The viewer app provides an interactive **basket** for building isolation sets incrementally. Use `I` to set, `+` to add, `-` to remove entities. Cmd/Ctrl+Click to multi-select, then use basket shortcuts on the whole selection. See the [Rendering Guide](rendering.md#basket-isolation-viewer-app) for details.
+    The viewer app provides an interactive **basket** for building isolation sets incrementally. Use `I` to isolate, `=` or `+` to add, and `-` to remove entities. Cmd/Ctrl+Click to multi-select, then use basket shortcuts on the whole selection. See the [Rendering Guide](rendering.md#basket-isolation-viewer-app) for details.
 
 ## Data Flow Diagram
 
@@ -513,29 +538,34 @@ sequenceDiagram
 ## Error Handling
 
 ```typescript
-import { IfcParser, ParseError } from '@ifc-lite/parser';
+import { IfcParser } from '@ifc-lite/parser';
+import { IfcServerClient, IfcServerError } from '@ifc-lite/server-client';
+
+const parser = new IfcParser();
 
 try {
   const store = await parser.parseColumnar(buffer);
 } catch (error) {
-  if (error instanceof ParseError) {
+  if (error instanceof Error) {
     console.error('Parse error:', error.message);
-    console.error('At line:', error.line);
   } else {
     throw error;
   }
 }
 
 // Server client errors
-import { IfcServerClient } from '@ifc-lite/server-client';
+const client = new IfcServerClient({ baseUrl: 'http://localhost:3001' });
 
 try {
   const result = await client.parseParquet(file);
 } catch (error) {
-  if (error.message.includes('timeout')) {
+  // A non-2xx answer is an IfcServerError: branch on its stable `code` (or `status`).
+  if (error instanceof IfcServerError && error.code === 'REQUEST_TIMEOUT') {
     console.error('Server timeout - try streaming for large files');
-  } else if (error.message.includes('413')) {
+  } else if (error instanceof IfcServerError && error.code === 'FILE_TOO_LARGE') {
     console.error('File too large - increase MAX_FILE_SIZE_MB on server');
+  } else {
+    throw error;
   }
 }
 ```
@@ -551,7 +581,7 @@ try {
 ### Server-Side
 
 1. **Enable caching** - Same file = instant response on repeat loads
-2. **Use Parquet format** - 15x smaller payloads than JSON
+2. **Use Parquet format** - smaller payloads than JSON (see [Performance](performance.md))
 3. **Stream large files** - Two options for files >50MB:
     - `parseStream()` - Async iterator pattern, JSON batches
     - `parseParquetStream()` - Callback pattern, Parquet format (recommended for best compression)
@@ -567,7 +597,7 @@ try {
 - [Rendering Guide](rendering.md) - WebGPU rendering features
 - [Query Guide](querying.md) - Query entities and properties
 - [Federation Guide](federation.md) - Multi-model loading and coordination
-- [BCF Guide](bcf.md) - BIM Collaboration Format for issue tracking
+- [BCF Guide](bcf.md) - BIM Collaboration Format for topic tracking
 - [IDS Guide](ids.md) - Information Delivery Specification for validation
 - [2D Drawing Guide](drawing-2d.md) - Generate 2D drawings from models
 - [Mutations Guide](mutations.md) - Programmatic model modifications

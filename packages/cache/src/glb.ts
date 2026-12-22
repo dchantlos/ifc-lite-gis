@@ -10,6 +10,9 @@
  */
 
 import type { MeshData } from '@ifc-lite/geometry';
+import { safeUtf8Decode } from '@ifc-lite/data';
+import { primitiveTexture, validateGLBImages } from './glb-images.js';
+import { linearToSrgb } from './glb-color.js';
 
 // glTF 2.0 constants
 const GLB_MAGIC = 0x46546c67; // 'glTF'
@@ -17,14 +20,7 @@ const GLB_VERSION = 2;
 const CHUNK_TYPE_JSON = 0x4e4f534a; // 'JSON'
 const CHUNK_TYPE_BIN = 0x004e4942; // 'BIN\0'
 
-// Component types
-const COMPONENT_BYTE = 5120;
-const COMPONENT_UNSIGNED_BYTE = 5121;
-const COMPONENT_SHORT = 5122;
-const COMPONENT_UNSIGNED_SHORT = 5123;
-const COMPONENT_UNSIGNED_INT = 5125;
-const COMPONENT_FLOAT = 5126;
-
+import { readAccessorData } from './glb-accessor.js';
 /** Parsed GLB structure */
 export interface ParsedGLB {
   json: GLTFDocument;
@@ -38,62 +34,7 @@ export interface GLBMapping {
   nodeToExpressId: Map<number, number>;
 }
 
-// Minimal glTF type definitions for parsing
-interface GLTFDocument {
-  asset: { version: string; generator?: string };
-  scene?: number;
-  scenes?: Array<{ nodes?: number[] }>;
-  nodes?: GLTFNode[];
-  meshes?: GLTFMesh[];
-  accessors?: GLTFAccessor[];
-  bufferViews?: GLTFBufferView[];
-  buffers?: GLTFBuffer[];
-}
-
-interface GLTFNode {
-  mesh?: number;
-  name?: string;
-  extras?: { expressId?: number };
-  children?: number[];
-}
-
-interface GLTFMesh {
-  primitives: GLTFPrimitive[];
-  name?: string;
-}
-
-interface GLTFPrimitive {
-  attributes: {
-    POSITION: number;
-    NORMAL?: number;
-  };
-  indices?: number;
-  mode?: number;
-}
-
-interface GLTFAccessor {
-  bufferView: number;
-  byteOffset?: number;
-  componentType: number;
-  count: number;
-  type: 'SCALAR' | 'VEC2' | 'VEC3' | 'VEC4' | 'MAT2' | 'MAT3' | 'MAT4';
-  min?: number[];
-  max?: number[];
-}
-
-interface GLTFBufferView {
-  buffer: number;
-  byteOffset?: number;
-  byteLength: number;
-  byteStride?: number;
-  target?: number;
-}
-
-interface GLTFBuffer {
-  byteLength: number;
-  uri?: string;
-}
-
+import type { GLTFDocument, GLTFMesh } from './glb-types.js';
 /**
  * Parse a GLB (binary glTF) file
  *
@@ -143,8 +84,13 @@ export function parseGLB(data: Uint8Array): ParsedGLB {
     }
 
     if (chunkType === CHUNK_TYPE_JSON) {
-      const jsonBytes = data.subarray(offset, offset + chunkLength);
-      const jsonString = new TextDecoder().decode(jsonBytes);
+      // Decode SAB-safe: the viewer streams large imports (>= 256 MB) into a
+      // SharedArrayBuffer (acquireFileBuffer), and `TextDecoder.decode` rejects any
+      // SharedArrayBuffer-backed view (a Spectre mitigation) with "...can't be a
+      // SharedArrayBuffer...". safeUtf8Decode copies the JSON chunk into a private
+      // (non-shared) scratch buffer on the SAB path, so re-importing a large GLB no
+      // longer throws. Only the small JSON chunk is copied; BIN stays zero-copy.
+      const jsonString = safeUtf8Decode(data, offset, offset + chunkLength);
       json = JSON.parse(jsonString) as GLTFDocument;
     } else if (chunkType === CHUNK_TYPE_BIN) {
       bin = data.slice(offset, offset + chunkLength);
@@ -194,135 +140,7 @@ export function extractGLBMapping(gltf: GLTFDocument): GLBMapping {
   return { expressIdToNode, expressIdToMesh, nodeToExpressId };
 }
 
-/**
- * Get the byte size for a glTF component type
- */
-function getComponentSize(componentType: number): number {
-  switch (componentType) {
-    case COMPONENT_BYTE:
-    case COMPONENT_UNSIGNED_BYTE:
-      return 1;
-    case COMPONENT_SHORT:
-    case COMPONENT_UNSIGNED_SHORT:
-      return 2;
-    case COMPONENT_UNSIGNED_INT:
-    case COMPONENT_FLOAT:
-      return 4;
-    default:
-      throw new Error(`Unknown component type: ${componentType}`);
-  }
-}
-
-/**
- * Get the number of components for an accessor type
- */
-function getComponentCount(type: string): number {
-  switch (type) {
-    case 'SCALAR':
-      return 1;
-    case 'VEC2':
-      return 2;
-    case 'VEC3':
-      return 3;
-    case 'VEC4':
-      return 4;
-    case 'MAT2':
-      return 4;
-    case 'MAT3':
-      return 9;
-    case 'MAT4':
-      return 16;
-    default:
-      throw new Error(`Unknown accessor type: ${type}`);
-  }
-}
-
-/**
- * Read accessor data as a typed array
- */
-function readAccessorData(
-  gltf: GLTFDocument,
-  bin: Uint8Array,
-  accessorIdx: number
-): Float32Array | Uint32Array | Uint16Array | Uint8Array {
-  const accessor = gltf.accessors?.[accessorIdx];
-  if (!accessor) {
-    throw new Error(`Accessor ${accessorIdx} not found`);
-  }
-
-  const bufferView = gltf.bufferViews?.[accessor.bufferView];
-  if (!bufferView) {
-    throw new Error(`BufferView ${accessor.bufferView} not found`);
-  }
-
-  const componentSize = getComponentSize(accessor.componentType);
-  const componentCount = getComponentCount(accessor.type);
-  const elementSize = componentSize * componentCount;
-  const byteStride = bufferView.byteStride ?? elementSize;
-
-  const bufferOffset = (bufferView.byteOffset ?? 0) + (accessor.byteOffset ?? 0);
-
-  // If data is tightly packed, we can use a view directly
-  if (byteStride === elementSize) {
-    const byteLength = accessor.count * elementSize;
-    const slice = bin.slice(bufferOffset, bufferOffset + byteLength);
-
-    switch (accessor.componentType) {
-      case COMPONENT_FLOAT:
-        return new Float32Array(slice.buffer, slice.byteOffset, accessor.count * componentCount);
-      case COMPONENT_UNSIGNED_INT:
-        return new Uint32Array(slice.buffer, slice.byteOffset, accessor.count * componentCount);
-      case COMPONENT_UNSIGNED_SHORT:
-        return new Uint16Array(slice.buffer, slice.byteOffset, accessor.count * componentCount);
-      case COMPONENT_UNSIGNED_BYTE:
-        return slice;
-      default:
-        throw new Error(`Unsupported component type for reading: ${accessor.componentType}`);
-    }
-  }
-
-  // Handle strided data
-  const result =
-    accessor.componentType === COMPONENT_FLOAT
-      ? new Float32Array(accessor.count * componentCount)
-      : accessor.componentType === COMPONENT_UNSIGNED_INT
-        ? new Uint32Array(accessor.count * componentCount)
-        : accessor.componentType === COMPONENT_UNSIGNED_SHORT
-          ? new Uint16Array(accessor.count * componentCount)
-          : new Uint8Array(accessor.count * componentCount);
-
-  const dataView = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
-
-  for (let i = 0; i < accessor.count; i++) {
-    const elementOffset = bufferOffset + i * byteStride;
-    for (let c = 0; c < componentCount; c++) {
-      const byteOffset = elementOffset + c * componentSize;
-      let value: number;
-
-      switch (accessor.componentType) {
-        case COMPONENT_FLOAT:
-          value = dataView.getFloat32(byteOffset, true);
-          break;
-        case COMPONENT_UNSIGNED_INT:
-          value = dataView.getUint32(byteOffset, true);
-          break;
-        case COMPONENT_UNSIGNED_SHORT:
-          value = dataView.getUint16(byteOffset, true);
-          break;
-        case COMPONENT_UNSIGNED_BYTE:
-          value = dataView.getUint8(byteOffset);
-          break;
-        default:
-          throw new Error(`Unsupported component type: ${accessor.componentType}`);
-      }
-
-      result[i * componentCount + c] = value;
-    }
-  }
-
-  return result;
-}
-
+import { type Mat4, MAT4_IDENTITY, mat4Mul, nodeLocalMat4, linearIsIdentity, normalMatrix, mirrored } from './glb-transform.js';
 /**
  * Parse GLB geometry into MeshData format
  *
@@ -332,17 +150,78 @@ function readAccessorData(
  */
 export function parseGLBToMeshData(gltf: GLTFDocument, bin: Uint8Array): MeshData[] {
   const meshes: MeshData[] = [];
+  for (const extension of gltf.extensionsRequired ?? []) {
+    if (extension === 'KHR_draco_mesh_compression') throw new Error('GLB: Draco-compressed geometry is not yet supported; export an uncompressed GLB or glTF bundle.');
+    if (extension === 'KHR_materials_pbrSpecularGlossiness') throw new Error('GLB: required specular-glossiness materials do not expose a supported base-colour texture.');
+    if (!extension.startsWith('KHR_materials_') && extension !== 'KHR_texture_transform') throw new Error(`GLB: unsupported required extension ${extension}`);
+  }
+  validateGLBImages(gltf, bin);
   const mapping = extractGLBMapping(gltf);
 
   if (!gltf.nodes || !gltf.meshes) {
     return meshes;
   }
 
+  // Compose each node's world transform down the hierarchy as a column-major 4x4.
+  // The exporter parents every element node under one translated root (placement
+  // rides that root; vertices are scene-centre-relative). The from-meshes path uses
+  // pure node TRANSLATIONS; the from-bytes INSTANCED path places each shared-template
+  // occurrence with a node MATRIX (rotation + translation). We compose the full 4x4
+  // so both round-trip: the translation rides each mesh as `MeshData.origin` (kept
+  // out of the f32 buffer for georef precision) and any rotation/scale is baked into
+  // the small, local imported vertices below.
+  const nodeWorldM = new Map<number, Mat4>();
+  {
+    const seen = new Set<number>();
+    const roots = gltf.scenes?.[gltf.scene ?? 0]?.nodes ?? gltf.nodes.map((_, i) => i);
+    const walk = (idx: number, parent: Mat4): void => {
+      const pending: Array<[number, Mat4]> = [[idx, parent]];
+      while (pending.length) {
+      const [idx, parent] = pending.pop()!;
+      const nd = gltf.nodes?.[idx];
+      if (!nd || seen.has(idx)) continue; // finite iterative walk
+      if (nd.skin !== undefined) throw new Error('GLB: skinned capture meshes are not supported');
+      seen.add(idx);
+      const world = mat4Mul(parent, nodeLocalMat4(nd));
+      nodeWorldM.set(idx, world);
+      for (const c of nd.children ?? []) pending.push([c, world]);
+      }
+    };
+    for (const r of roots) walk(r, MAT4_IDENTITY);
+    // Extraction below iterates ALL nodes, not just scene-reachable ones. Walk any
+    // node the scene roots didn't reach (disconnected components) as its own root so
+    // every mesh node gets a composed transform — never silently emitted in local space.
+    for (let i = 0; i < gltf.nodes.length; i++) {
+      if (!seen.has(i)) walk(i, MAT4_IDENTITY);
+    }
+  }
+
+  const DEFAULT_COLOR: [number, number, number, number] = [0.8, 0.8, 0.8, 1.0];
+
+  const resolveMaterialColor = (
+    materialIdx: number | undefined,
+  ): [number, number, number, number] => {
+    if (materialIdx === undefined) return [...DEFAULT_COLOR];
+    const material = gltf.materials?.[materialIdx];
+    const factor = material?.pbrMetallicRoughness?.baseColorFactor;
+    if (!Array.isArray(factor) || factor.length < 3) return material?.pbrMetallicRoughness?.baseColorTexture ? [1, 1, 1, 1] : [...DEFAULT_COLOR];
+    const r = factor[0], g = factor[1], b = factor[2], a = factor.length >= 4 ? factor[3] : 1.0;
+    if (
+      typeof r !== 'number' || !Number.isFinite(r) ||
+      typeof g !== 'number' || !Number.isFinite(g) ||
+      typeof b !== 'number' || !Number.isFinite(b) ||
+      typeof a !== 'number' || !Number.isFinite(a)
+    ) {
+      return [...DEFAULT_COLOR];
+    }
+    return [linearToSrgb(r), linearToSrgb(g), linearToSrgb(b), material?.pbrMetallicRoughness?.baseColorTexture ? 1 : a];
+  };
+
   for (let nodeIdx = 0; nodeIdx < gltf.nodes.length; nodeIdx++) {
     const node = gltf.nodes[nodeIdx];
     if (node.mesh === undefined) continue;
 
-    const mesh = gltf.meshes[node.mesh];
+    const mesh: GLTFMesh | undefined = gltf.meshes[node.mesh];
     if (!mesh || !mesh.primitives.length) continue;
 
     const expressId = mapping.nodeToExpressId.get(nodeIdx) ?? nodeIdx;
@@ -361,7 +240,7 @@ export function parseGLBToMeshData(gltf: GLTFDocument, bin: Uint8Array): MeshDat
       if (posAccessorIdx === undefined) continue;
 
       // Read position data
-      const positions = readAccessorData(gltf, bin, posAccessorIdx);
+      const positions = readAccessorData(gltf, bin, posAccessorIdx, 'VEC3');
       if (!(positions instanceof Float32Array)) {
         throw new Error('Position data must be Float32');
       }
@@ -369,7 +248,7 @@ export function parseGLBToMeshData(gltf: GLTFDocument, bin: Uint8Array): MeshDat
       // Read normal data (optional, generate if missing)
       let normals: Float32Array;
       if (normAccessorIdx !== undefined) {
-        const normData = readAccessorData(gltf, bin, normAccessorIdx);
+        const normData = readAccessorData(gltf, bin, normAccessorIdx, 'VEC3');
         if (!(normData instanceof Float32Array)) {
           throw new Error('Normal data must be Float32');
         }
@@ -382,7 +261,7 @@ export function parseGLBToMeshData(gltf: GLTFDocument, bin: Uint8Array): MeshDat
       // Read index data (optional for non-indexed geometry)
       let indices: Uint32Array;
       if (idxAccessorIdx !== undefined) {
-        const idxData = readAccessorData(gltf, bin, idxAccessorIdx);
+        const idxData = readAccessorData(gltf, bin, idxAccessorIdx, 'SCALAR');
         if (idxData instanceof Float32Array) {
           throw new Error('Index data cannot be Float32');
         }
@@ -397,12 +276,65 @@ export function parseGLBToMeshData(gltf: GLTFDocument, bin: Uint8Array): MeshDat
         }
       }
 
+      if (positions.length % 3 || indices.length % 3 || normals.length !== positions.length || !positions.every(Number.isFinite) || !normals.every(Number.isFinite) || indices.some(index => index >= positions.length / 3)) throw new Error('GLB: invalid triangle geometry');
+      if (normAccessorIdx === undefined) {
+        for (let i = 0; i < indices.length; i += 3) {
+          const a=indices[i]*3, b=indices[i+1]*3, c=indices[i+2]*3;
+          const ux=positions[b]-positions[a], uy=positions[b+1]-positions[a+1], uz=positions[b+2]-positions[a+2];
+          const vx=positions[c]-positions[a], vy=positions[c+1]-positions[a+1], vz=positions[c+2]-positions[a+2];
+          for (const index of [a,b,c]) { normals[index]+=uy*vz-uz*vy; normals[index+1]+=uz*vx-ux*vz; normals[index+2]+=ux*vy-uy*vx; }
+        }
+        for (let i=0;i<normals.length;i+=3) { const length=Math.hypot(normals[i],normals[i+1],normals[i+2])||1; normals[i]/=length; normals[i+1]/=length; normals[i+2]/=length; }
+      }
+      // Apply the node's composed world transform. The TRANSLATION rides each mesh
+      // as `MeshData.origin` (world = origin + position) and is kept OUT of the f32
+      // vertex buffer: the exporter emits scene-centre-relative vertices precisely so
+      // a georeferenced placement (~1e6 m) does not re-snap every vertex to a ~0.5 m
+      // grid (the #1446 round-trip corruption); the renderer folds `origin` (#1114).
+      // Any ROTATION/SCALE (a from-bytes instanced occurrence's node MATRIX) is baked
+      // into the small, local vertices + normals here — MeshData has a translation
+      // origin channel but no rotation channel, so honoring the matrix means rotating
+      // the imported geometry, which stays f32-precise because the vertices are local.
+      const m = nodeWorldM.get(nodeIdx) ?? MAT4_IDENTITY;
+      const t: [number, number, number] = [m[12], m[13], m[14]];
+      let outPositions = positions;
+      let outNormals = normals;
+      if (!linearIsIdentity(m)) {
+        outPositions = new Float32Array(positions.length);
+        for (let i = 0; i + 2 < positions.length; i += 3) {
+          const x = positions[i], y = positions[i + 1], z = positions[i + 2];
+          outPositions[i] = m[0] * x + m[4] * y + m[8] * z;
+          outPositions[i + 1] = m[1] * x + m[5] * y + m[9] * z;
+          outPositions[i + 2] = m[2] * x + m[6] * y + m[10] * z;
+        }
+        const n = normalMatrix(m);
+        outNormals = new Float32Array(normals.length);
+        for (let i = 0; i + 2 < normals.length; i += 3) {
+          const x = normals[i], y = normals[i + 1], z = normals[i + 2];
+          const nx = n[0] * x + n[3] * y + n[6] * z;
+          const ny = n[1] * x + n[4] * y + n[7] * z;
+          const nz = n[2] * x + n[5] * y + n[8] * z;
+          const len = Math.hypot(nx, ny, nz) || 1;
+          outNormals[i] = nx / len;
+          outNormals[i + 1] = ny / len;
+          outNormals[i + 2] = nz / len;
+        }
+      }
+      if (mirrored(m)) {
+        for (let i=0;i<indices.length;i+=3) [indices[i+1],indices[i+2]]=[indices[i+2],indices[i+1]];
+      }
+      const origin: [number, number, number] | undefined =
+        t[0] !== 0 || t[1] !== 0 || t[2] !== 0 ? t : undefined;
+
+      const texture = primitiveTexture(gltf, bin, primitive, positions.length / 3);
       meshes.push({
+        ...texture,
         expressId,
-        positions,
-        normals,
+        positions: outPositions,
+        normals: outNormals,
         indices,
-        color: [0.8, 0.8, 0.8, 1.0], // Default grey, can be overridden
+        color: resolveMaterialColor(primitive.material),
+        ...(origin ? { origin } : {}),
       });
     }
   }

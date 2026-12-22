@@ -10,13 +10,31 @@
  * `resources/list`) and how to resolve dynamic ones via URI matching.
  */
 
-import { EntityNode } from '@ifc-lite/query';
+import { a2uiResourceProvider } from './a2ui.js';
+import { idsOpsSchemaProvider } from './ids-ops.js';
 import { extractGeoreferencingOnDemand } from '@ifc-lite/parser';
-import type { ResourceContents, ResourceDefinition } from '../protocol/index.js';
-import type { ToolContext } from '../context.js';
+import { foldedEntityCount, pendingMutationsField, pendingOverlay } from '@ifc-lite/sdk/headless';
+import { buildSpatialTree } from '../spatial-tree.js';
+import { findByGlobalId } from '../tools/util.js';
+import { materialFallbackName } from '../material-naming.js';
+import type { ResourceContents, ResourceDefinition, ResourceTemplate } from '../protocol/index.js';
+import type { LoadedModel, ToolContext } from '../context.js';
+import { modelAllowed } from '../auth/scope.js';
 import type { ResourceProvider } from './types.js';
 
 const URI_PREFIX = 'ifc-lite://';
+
+/** Models the caller's scope permits — used to filter per-model resource listings. */
+function allowedModels(ctx: ToolContext): LoadedModel[] {
+  return ctx.registry.list().filter((m) => modelAllowed(ctx.scope, m.id));
+}
+
+/** Resolve a model by id, returning null when missing OR not permitted by scope. */
+function getAllowedModel(ctx: ToolContext, id: string): LoadedModel | null {
+  const m = ctx.registry.get(id);
+  if (!m || !modelAllowed(ctx.scope, m.id)) return null;
+  return m;
+}
 
 function jsonContents(uri: string, value: unknown): ResourceContents {
   return {
@@ -29,7 +47,7 @@ function jsonContents(uri: string, value: unknown): ResourceContents {
 class ManifestProvider implements ResourceProvider {
   name = 'manifest';
   list(ctx: ToolContext): ResourceDefinition[] {
-    return ctx.registry.list().map((m) => ({
+    return allowedModels(ctx).map((m) => ({
       uri: `${URI_PREFIX}model/${m.id}/manifest`,
       name: `${m.name} — manifest`,
       description: `Schema, entity counts, georef, units for model '${m.id}'.`,
@@ -41,16 +59,21 @@ class ManifestProvider implements ResourceProvider {
   }
   read(uri: string, ctx: ToolContext): ResourceContents[] {
     const id = uri.replace(/^ifc-lite:\/\/model\//, '').replace(/\/manifest$/, '');
-    const m = ctx.registry.get(id);
+    const m = getAllowedModel(ctx, id);
     if (!m) return [];
     const georef = extractGeoreferencingOnDemand(m.store);
+    // Resources are a read surface too, and answer with the same numbers the
+    // tools do (#2014) — a manifest that disagrees with `model_info` about how
+    // many entities the model has is the defect, whichever number is right.
+    const overlay = pendingOverlay(m);
     return [jsonContents(uri, {
       id: m.id,
       name: m.name,
       schema: m.store.schemaVersion,
-      entityCount: m.store.entityCount,
+      entityCount: foldedEntityCount(m.store, overlay),
       fileSize: m.store.fileSize,
       georeferencing: georef ?? null,
+      ...pendingMutationsField(overlay),
     })];
   }
 }
@@ -58,12 +81,14 @@ class ManifestProvider implements ResourceProvider {
 class EntityProvider implements ResourceProvider {
   name = 'entity';
   list(): ResourceDefinition[] {
-    // Entities are dynamic; expose the URL pattern as a hint via a single
-    // template entry the client can show in UI but won't try to fetch.
+    // Entities are too many to list; clients build the URI from the template.
+    return [];
+  }
+  templates(): ResourceTemplate[] {
     return [{
-      uri: `${URI_PREFIX}model/{model_id}/entity/{global_id}`,
-      name: 'Entity (template)',
-      description: 'Read full entity data by GlobalId. Substitute {model_id} and {global_id}.',
+      uriTemplate: `${URI_PREFIX}model/{model_id}/entity/{global_id}`,
+      name: 'entity',
+      description: 'Full entity data by GlobalId: attributes, properties, quantities, classifications, materials.',
       mimeType: 'application/json',
     }];
   }
@@ -73,26 +98,39 @@ class EntityProvider implements ResourceProvider {
   read(uri: string, ctx: ToolContext): ResourceContents[] {
     const m = uri.match(/^ifc-lite:\/\/model\/([^/]+)\/entity\/(.+)$/);
     if (!m) return [];
-    const model = ctx.registry.get(m[1]);
+    const model = getAllowedModel(ctx, m[1]);
     if (!model) return [];
-    const gid = decodeURIComponent(m[2]);
-    for (const [, ids] of model.store.entityIndex.byType) {
-      for (const id of ids) {
-        const node = new EntityNode(model.store, id);
-        if (node.globalId !== gid) continue;
-        const ref = { modelId: model.id, expressId: id };
+    let gid: string;
+    try {
+      gid = decodeURIComponent(m[2]);
+    } catch {
+      // A malformed percent-escape cannot name any GlobalId: the same "no such
+      // entity" answer as an unknown id, not a thrown URIError (which the
+      // server would report as an internal error).
+      return [];
+    }
+    // `findByGlobalId` + `bim.entity`, so the header agrees with the body: this
+    // used to scan the parsed store for the header fields and then fill the rest
+    // from `bim.*`, which folds — one payload reporting a stale name beside
+    // freshly-written properties (#2014).
+    const expressId = findByGlobalId(model, gid);
+    if (expressId !== null) {
+      const ref = { modelId: model.id, expressId };
+      const data = model.bim.entity(ref);
+      if (data) {
         return [jsonContents(uri, {
           ref,
-          globalId: node.globalId,
-          name: node.name,
-          type: node.type,
-          description: node.description,
-          objectType: node.objectType,
+          globalId: data.globalId,
+          name: data.name,
+          type: data.type,
+          description: data.description,
+          objectType: data.objectType,
           attributes: model.bim.attributes(ref),
           properties: model.bim.properties(ref),
           quantities: model.bim.quantities(ref),
           classifications: model.bim.classifications(ref),
           materials: model.bim.materials(ref),
+          ...pendingMutationsField(pendingOverlay(model)),
         })];
       }
     }
@@ -103,7 +141,7 @@ class EntityProvider implements ResourceProvider {
 class SpatialTreeProvider implements ResourceProvider {
   name = 'spatial-tree';
   list(ctx: ToolContext): ResourceDefinition[] {
-    return ctx.registry.list().map((m) => ({
+    return allowedModels(ctx).map((m) => ({
       uri: `${URI_PREFIX}model/${m.id}/spatial-tree`,
       name: `${m.name} — spatial tree`,
       mimeType: 'application/json',
@@ -114,37 +152,19 @@ class SpatialTreeProvider implements ResourceProvider {
   }
   read(uri: string, ctx: ToolContext): ResourceContents[] {
     const id = uri.replace(/^ifc-lite:\/\/model\//, '').replace(/\/spatial-tree$/, '');
-    const m = ctx.registry.get(id);
+    const m = getAllowedModel(ctx, id);
     if (!m) return [];
-    const projectIds = m.store.entityIndex.byType.get('IFCPROJECT') ?? [];
-    if (projectIds.length === 0) return [jsonContents(uri, null)];
-    return [jsonContents(uri, buildTreeNode(m.store, projectIds[0]))];
+    // The same walk `spatial_hierarchy` uses, so the resource and the tool
+    // cannot disagree about the shape of the tree or about which IfcProject it
+    // hangs from. `elements` stays off: this resource has never carried it.
+    return [jsonContents(uri, buildSpatialTree(m))];
   }
-}
-
-interface JsonNode {
-  expressId: number;
-  globalId: string;
-  type: string;
-  name: string;
-  children: JsonNode[];
-}
-
-function buildTreeNode(store: import('@ifc-lite/parser').IfcDataStore, expressId: number): JsonNode {
-  const node = new EntityNode(store, expressId);
-  return {
-    expressId,
-    globalId: node.globalId,
-    type: node.type,
-    name: node.name,
-    children: node.decomposes().map((c) => buildTreeNode(store, c.expressId)),
-  };
 }
 
 class MaterialsProvider implements ResourceProvider {
   name = 'materials';
   list(ctx: ToolContext): ResourceDefinition[] {
-    return ctx.registry.list().map((m) => ({
+    return allowedModels(ctx).map((m) => ({
       uri: `${URI_PREFIX}model/${m.id}/materials`,
       name: `${m.name} — materials`,
       mimeType: 'application/json',
@@ -155,13 +175,13 @@ class MaterialsProvider implements ResourceProvider {
   }
   read(uri: string, ctx: ToolContext): ResourceContents[] {
     const id = uri.replace(/^ifc-lite:\/\/model\//, '').replace(/\/materials$/, '');
-    const m = ctx.registry.get(id);
+    const m = getAllowedModel(ctx, id);
     if (!m) return [];
     const counts = new Map<string, number>();
     for (const e of m.bim.query().toArray()) {
       const mat = m.bim.materials(e.ref);
       if (!mat) continue;
-      const key = mat.name ?? '(unnamed)';
+      const key = materialFallbackName(mat) ?? '(unnamed)';
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
     return [jsonContents(uri, {
@@ -173,7 +193,7 @@ class MaterialsProvider implements ResourceProvider {
 class PropertySetsProvider implements ResourceProvider {
   name = 'property-sets';
   list(ctx: ToolContext): ResourceDefinition[] {
-    return ctx.registry.list().map((m) => ({
+    return allowedModels(ctx).map((m) => ({
       uri: `${URI_PREFIX}model/${m.id}/property-sets`,
       name: `${m.name} — property sets`,
       mimeType: 'application/json',
@@ -184,7 +204,7 @@ class PropertySetsProvider implements ResourceProvider {
   }
   read(uri: string, ctx: ToolContext): ResourceContents[] {
     const id = uri.replace(/^ifc-lite:\/\/model\//, '').replace(/\/property-sets$/, '');
-    const m = ctx.registry.get(id);
+    const m = getAllowedModel(ctx, id);
     if (!m) return [];
     const seen = new Set<string>();
     const psets: Array<{ name: string; properties: string[] }> = [];
@@ -205,7 +225,7 @@ class ServerManifestProvider implements ResourceProvider {
     return [{
       uri: `${URI_PREFIX}server/manifest`,
       name: 'ifc-lite-mcp manifest',
-      description: 'Server-wide capabilities, version, and tool catalog summary.',
+      description: 'Server settings, loaded models, and the catalog of tools this session may call.',
       mimeType: 'application/json',
     }];
   }
@@ -218,7 +238,8 @@ class ServerManifestProvider implements ResourceProvider {
       samplingEnabled: ctx.config.samplingEnabled,
       bsddEndpoint: ctx.config.bsddEndpoint ?? 'https://api.bsdd.buildingsmart.org',
       viewerOpen: ctx.viewer?.isOpen() ?? false,
-      modelsLoaded: ctx.registry.list().map((m) => ({ id: m.id, name: m.name, schema: m.store.schemaVersion })),
+      modelsLoaded: allowedModels(ctx).map((m) => ({ id: m.id, name: m.name, schema: m.store.schemaVersion })),
+      tools: ctx.toolCatalog?.() ?? [],
     })];
   }
 }
@@ -240,6 +261,11 @@ class ViewerSelectionProvider implements ResourceProvider {
     const state = ctx.viewer?.state();
     if (!state) {
       return [jsonContents(uri, { open: false, selection: [] })];
+    }
+    // A token scoped to specific modelIds must not observe selections from a
+    // model it cannot access (the viewer state is global, not per-token).
+    if (state.modelId && !modelAllowed(ctx.scope, state.modelId)) {
+      return [jsonContents(uri, { open: true, selection: [] })];
     }
     return [jsonContents(uri, {
       open: true,
@@ -266,12 +292,19 @@ class ViewerStatusProvider implements ResourceProvider {
   }
   read(uri: string, ctx: ToolContext): ResourceContents[] {
     const state = ctx.viewer?.state();
-    return [jsonContents(uri, state ?? { open: false })];
+    if (!state) return [jsonContents(uri, { open: false })];
+    // Status (port/url/clients) is not model-specific, but redact the
+    // model-bound fields when the caller's scope excludes the loaded model.
+    if (state.modelId && !modelAllowed(ctx.scope, state.modelId)) {
+      return [jsonContents(uri, { ...state, modelId: null, selection: [] })];
+    }
+    return [jsonContents(uri, state)];
   }
 }
 
 export function defaultResourceProviders(): ResourceProvider[] {
   return [
+    a2uiResourceProvider,
     new ServerManifestProvider(),
     new ManifestProvider(),
     new EntityProvider(),
@@ -280,5 +313,6 @@ export function defaultResourceProviders(): ResourceProvider[] {
     new PropertySetsProvider(),
     new ViewerSelectionProvider(),
     new ViewerStatusProvider(),
+    idsOpsSchemaProvider,
   ];
 }

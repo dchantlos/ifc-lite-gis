@@ -9,72 +9,89 @@
 
 import type {
   IDSDocument,
-  IDSInfo,
   IDSSpecification,
   IDSApplicability,
   IDSRequirement,
-  IDSFacet,
-  IDSEntityFacet,
-  IDSAttributeFacet,
-  IDSPropertyFacet,
-  IDSClassificationFacet,
-  IDSMaterialFacet,
-  IDSPartOfFacet,
-  IDSConstraint,
-  IDSSimpleValue,
-  IDSPatternConstraint,
-  IDSEnumerationConstraint,
-  IDSBoundsConstraint,
   IFCVersion,
   RequirementOptionality,
-  PartOfRelation,
 } from '../types.js';
 
-const IDS_NAMESPACE = 'http://standards.buildingsmart.org/IDS';
-const XS_NAMESPACE = 'http://www.w3.org/2001/XMLSchema';
+import { schemaFromIdentifier } from '@ifc-lite/parser';
+import {
+  getChildElement,
+  getChildElements,
+  uriOf,
+} from './dom.js';
+import { markNameAuthored } from './authored-values.js';
+import { parseInfo } from './parse-info.js';
+import { parseFacets, parseFacet } from './parse-facet.js';
+import { IDSParseError } from './parse-error.js';
+import { applyIds11Preview } from '../preview/parse-ids11.js';
+import type { IDSPreviewFlags } from '../preview/types.js';
 
-/** Error thrown when parsing invalid IDS XML */
-export class IDSParseError extends Error {
-  constructor(
-    message: string,
-    public details?: string
-  ) {
-    super(message);
-    this.name = 'IDSParseError';
+export { IDSParseError } from './parse-error.js';
+
+// Browsers and test envs have `DOMParser`. Plain Node loads @xmldom/xmldom on
+// the first parse that needs it, through `process.getBuiltinModule`, so workerd
+// can import this module and no bundler sees the Node-only package.
+type DOMParserCtor = new () => { parseFromString(input: string, mime: string): Document };
+
+type NodeProcess = {
+  versions?: { node?: string };
+  getBuiltinModule?: (id: 'node:module') => { createRequire(path: string): (id: string) => unknown } | undefined;
+};
+
+function hasDOMParser(value: unknown): value is { DOMParser: DOMParserCtor } {
+  return typeof value === 'object' && value !== null && typeof Reflect.get(value, 'DOMParser') === 'function';
+}
+
+let nodeFallback: { parser: DOMParserCtor | null; failure?: string } | undefined;
+
+function loadNodeFallback(): { parser: DOMParserCtor | null; failure?: string } {
+  const nodeProcess = (globalThis as { process?: NodeProcess }).process;
+  if (!nodeProcess?.versions?.node || typeof nodeProcess.getBuiltinModule !== 'function') {
+    return { parser: null, failure: 'this runtime has no globalThis.DOMParser and is not Node.' };
+  }
+  try {
+    const nodeModule = nodeProcess.getBuiltinModule('node:module');
+    const xmldom = nodeModule?.createRequire(import.meta.url)('@xmldom/xmldom');
+    if (hasDOMParser(xmldom)) return { parser: xmldom.DOMParser };
+    return { parser: null, failure: '@xmldom/xmldom did not export a DOMParser.' };
+  } catch (err) {
+    return { parser: null, failure: `@xmldom/xmldom could not be loaded: ${err instanceof Error ? err.message : String(err)}` };
   }
 }
 
-// `DOMParser` exists in browsers and in test envs (happy-dom/jsdom). In plain
-// Node it's undefined, so fall back to @xmldom/xmldom. The dynamic import is
-// hidden behind a runtime-computed specifier so browser bundlers don't pull
-// xmldom into the client bundle.
-type DOMParserCtor = new () => { parseFromString(input: string, mime: string): Document };
-let DOMParserImpl: DOMParserCtor | null =
-  typeof globalThis !== 'undefined' && typeof (globalThis as { DOMParser?: DOMParserCtor }).DOMParser === 'function'
-    ? ((globalThis as { DOMParser?: DOMParserCtor }).DOMParser as DOMParserCtor)
-    : null;
-if (!DOMParserImpl) {
-  const moduleName = '@xmldom/xmldom';
-  const xmldom = (await import(/* @vite-ignore */ moduleName)) as { DOMParser: DOMParserCtor };
-  DOMParserImpl = xmldom.DOMParser;
+function resolveDOMParser(): { parser: DOMParserCtor | null; failure?: string } {
+  if (hasDOMParser(globalThis)) return { parser: globalThis.DOMParser };
+  nodeFallback ??= loadNodeFallback();
+  return nodeFallback;
 }
 
-/**
- * Parse IDS XML content into an IDSDocument
- */
-export function parseIDS(xmlContent: string | ArrayBuffer): IDSDocument {
-  const xmlString =
+/** Options for `parseIDS`. `preview.ids11` also reads IDS 1.1 PREVIEW candidates (unstable). */
+export interface ParseIDSOptions { preview?: IDSPreviewFlags }
+
+/** Parse IDS XML content into an IDSDocument (IDS 1.0 unless `options.preview.ids11`). */
+export function parseIDS(xmlContent: string | ArrayBuffer, options?: ParseIDSOptions): IDSDocument {
+  let xmlString =
     typeof xmlContent === 'string'
       ? xmlContent
       : new TextDecoder().decode(xmlContent);
+  // Strip a leading UTF-8 BOM if present — xmldom rejects it as
+  // "unexpected content outside root element". Real-world IDS files
+  // saved by Windows tooling commonly include the BOM.
+  if (xmlString.charCodeAt(0) === 0xfeff) {
+    xmlString = xmlString.slice(1);
+  }
 
-  if (!DOMParserImpl) {
+  const resolved = resolveDOMParser();
+  if (!resolved.parser) {
     throw new IDSParseError(
       'No DOMParser implementation available',
-      'Neither globalThis.DOMParser nor @xmldom/xmldom could be loaded.',
+      `Neither globalThis.DOMParser nor @xmldom/xmldom is available: ${resolved.failure ?? 'unknown reason'}`,
     );
   }
-  const parser = new DOMParserImpl();
+  const parser = new resolved.parser();
 
   // Browser DOMParser → returns a Document with a <parsererror> element on
   // malformed input. xmldom v0.9 → throws on fatalError (and may also leave
@@ -119,36 +136,19 @@ export function parseIDS(xmlContent: string | ArrayBuffer): IDSDocument {
     );
   }
 
-  return {
+  const document: IDSDocument = {
     info: parseInfo(root),
     specifications: parseSpecifications(root),
+    schemaLocation:
+      root.getAttribute('xsi:schemaLocation') ||
+      root.getAttributeNS('http://www.w3.org/2001/XMLSchema-instance', 'schemaLocation') ||
+      undefined,
   };
+  if (options?.preview?.ids11 === true) applyIds11Preview(root, document, parseFacet);
+  return document;
 }
 
-/**
- * Parse the <info> section
- */
-function parseInfo(root: Element): IDSInfo {
-  const info = getChildElement(root, 'info');
-  if (!info) {
-    return { title: 'Untitled IDS' };
-  }
-
-  return {
-    title: getChildText(info, 'title') || 'Untitled IDS',
-    copyright: getChildText(info, 'copyright'),
-    version: getChildText(info, 'version'),
-    author: getChildText(info, 'author'),
-    date: getChildText(info, 'date'),
-    purpose: getChildText(info, 'purpose'),
-    milestone: getChildText(info, 'milestone'),
-    description: getChildText(info, 'description'),
-  };
-}
-
-/**
- * Parse the <specifications> section
- */
+/** Parse the <specifications> section */
 function parseSpecifications(root: Element): IDSSpecification[] {
   const specsContainer = getChildElement(root, 'specifications');
   if (!specsContainer) {
@@ -163,7 +163,8 @@ function parseSpecifications(root: Element): IDSSpecification[] {
  * Parse a single <specification>
  */
 function parseSpecification(el: Element, index: number): IDSSpecification {
-  const name = el.getAttribute('name') || `Specification ${index + 1}`;
+  const nameAttr = el.getAttribute('name');
+  const name = nameAttr || `Specification ${index + 1}`;
   const ifcVersionAttr = el.getAttribute('ifcVersion') || 'IFC4';
 
   // Parse IFC versions (can be space-separated)
@@ -176,6 +177,7 @@ function parseSpecification(el: Element, index: number): IDSSpecification {
   const applicabilityEl = getChildElement(el, 'applicability');
   const applicability: IDSApplicability = {
     facets: applicabilityEl ? parseFacets(applicabilityEl) : [],
+    cardinality: applicabilityEl?.getAttribute('cardinality') ?? undefined,
   };
 
   // Parse minOccurs/maxOccurs with NaN validation
@@ -208,205 +210,51 @@ function parseSpecification(el: Element, index: number): IDSSpecification {
     }
   }
 
+  // Apply IDS 1.0 default: an `<applicability>` without an explicit
+  // `minOccurs` is REQUIRED — at least one applicable entity must
+  // match. Authors opt out by setting `minOccurs="0"` (optional) or
+  // using a `prohibited` requirement. We canonicalise here so every
+  // downstream consumer (validator, audit, UI) sees the same shape
+  // and doesn't need to remember the default lives elsewhere. Only
+  // applies when an `<applicability>` element actually exists; specs
+  // without applicability metadata leave the field undefined.
+  if (minOccurs === undefined && (applicabilityEl || maxOccurs !== undefined)) {
+    minOccurs = 1;
+  }
+
   // Parse requirements
   const requirementsEl = getChildElement(el, 'requirements');
   const requirements: IDSRequirement[] = requirementsEl
     ? parseRequirements(requirementsEl)
     : [];
 
-  return {
+  const spec: IDSSpecification = {
     id: el.getAttribute('identifier') || `spec-${index}`,
     name,
     description: el.getAttribute('description') || undefined,
     instructions: el.getAttribute('instructions') || undefined,
     identifier: el.getAttribute('identifier') || undefined,
     ifcVersions: ifcVersions.length > 0 ? ifcVersions : ['IFC4'],
+    ifcVersionRaw: el.getAttribute('ifcVersion') || undefined,
     applicability,
     requirements,
     minOccurs,
     maxOccurs,
   };
+  // An authored "Specification <n>" is a name, not the fill-in (#10542).
+  if (nameAttr) markNameAuthored(spec);
+  return spec;
 }
 
 /**
- * Normalize IFC version string
+ * Normalize an IFC version string by the parser's FILE_SCHEMA family rule, so
+ * `IFC4X3_ADD2` and an IFC 4.4 draft (`IFC4X4_DEV_*`) are IFC4X3 here as they
+ * are for a model. IDS has no IFC5 version.
  */
 function normalizeIfcVersion(version: string): IFCVersion | null {
-  const upper = version.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  switch (upper) {
-    case 'IFC2X3':
-      return 'IFC2X3';
-    case 'IFC4':
-      return 'IFC4';
-    case 'IFC4X3':
-    case 'IFC4X3ADD2':
-      return 'IFC4X3';
-    default:
-      // Try to match common patterns
-      if (upper.startsWith('IFC4X3')) return 'IFC4X3';
-      if (upper.startsWith('IFC4')) return 'IFC4';
-      if (upper.startsWith('IFC2X3')) return 'IFC2X3';
-      return null;
-  }
-}
-
-/**
- * Parse facets from an element (applicability or requirements)
- */
-function parseFacets(parent: Element): IDSFacet[] {
-  const facets: IDSFacet[] = [];
-
-  for (const child of Array.from(parent.children)) {
-    const facet = parseFacet(child);
-    if (facet) {
-      facets.push(facet);
-    }
-  }
-
-  return facets;
-}
-
-/**
- * Parse a single facet element
- */
-function parseFacet(el: Element): IDSFacet | null {
-  const localName = el.localName.toLowerCase();
-
-  switch (localName) {
-    case 'entity':
-      return parseEntityFacet(el);
-    case 'attribute':
-      return parseAttributeFacet(el);
-    case 'property':
-      return parsePropertyFacet(el);
-    case 'classification':
-      return parseClassificationFacet(el);
-    case 'material':
-      return parseMaterialFacet(el);
-    case 'partof':
-      return parsePartOfFacet(el);
-    default:
-      return null;
-  }
-}
-
-/**
- * Parse entity facet
- */
-function parseEntityFacet(el: Element): IDSEntityFacet {
-  const nameEl = getChildElement(el, 'name');
-  const predefinedTypeEl = getChildElement(el, 'predefinedType');
-
-  if (!nameEl) {
-    throw new IDSParseError('Entity facet must have a name element');
-  }
-
-  return {
-    type: 'entity',
-    name: parseConstraintElement(nameEl),
-    predefinedType: predefinedTypeEl
-      ? parseConstraintElement(predefinedTypeEl)
-      : undefined,
-  };
-}
-
-/**
- * Parse attribute facet
- */
-function parseAttributeFacet(el: Element): IDSAttributeFacet {
-  const nameEl = getChildElement(el, 'name');
-  const valueEl = getChildElement(el, 'value');
-
-  if (!nameEl) {
-    throw new IDSParseError('Attribute facet must have a name element');
-  }
-
-  return {
-    type: 'attribute',
-    name: parseConstraintElement(nameEl),
-    value: valueEl ? parseConstraintElement(valueEl) : undefined,
-  };
-}
-
-/**
- * Parse property facet
- */
-function parsePropertyFacet(el: Element): IDSPropertyFacet {
-  const propertySetEl = getChildElement(el, 'propertySet');
-  const baseNameEl = getChildElement(el, 'baseName');
-  const dataTypeEl = getChildElement(el, 'dataType');
-  const valueEl = getChildElement(el, 'value');
-
-  if (!propertySetEl) {
-    throw new IDSParseError('Property facet must have a propertySet element');
-  }
-  if (!baseNameEl) {
-    throw new IDSParseError('Property facet must have a baseName element');
-  }
-
-  return {
-    type: 'property',
-    propertySet: parseConstraintElement(propertySetEl),
-    baseName: parseConstraintElement(baseNameEl),
-    dataType: dataTypeEl ? parseConstraintElement(dataTypeEl) : undefined,
-    value: valueEl ? parseConstraintElement(valueEl) : undefined,
-  };
-}
-
-/**
- * Parse classification facet
- */
-function parseClassificationFacet(el: Element): IDSClassificationFacet {
-  const systemEl = getChildElement(el, 'system');
-  const valueEl = getChildElement(el, 'value');
-
-  return {
-    type: 'classification',
-    system: systemEl ? parseConstraintElement(systemEl) : undefined,
-    value: valueEl ? parseConstraintElement(valueEl) : undefined,
-  };
-}
-
-/**
- * Parse material facet
- */
-function parseMaterialFacet(el: Element): IDSMaterialFacet {
-  const valueEl = getChildElement(el, 'value');
-
-  return {
-    type: 'material',
-    value: valueEl ? parseConstraintElement(valueEl) : undefined,
-  };
-}
-
-/**
- * Parse partOf facet
- */
-function parsePartOfFacet(el: Element): IDSPartOfFacet {
-  const relationAttr = el.getAttribute('relation') || 'IfcRelContainedInSpatialStructure';
-  const entityEl = getChildElement(el, 'entity');
-
-  const relation = normalizePartOfRelation(relationAttr);
-
-  return {
-    type: 'partOf',
-    relation,
-    entity: entityEl ? parseEntityFacet(entityEl) : undefined,
-  };
-}
-
-/**
- * Normalize partOf relation string
- */
-function normalizePartOfRelation(relation: string): PartOfRelation {
-  const upper = relation.toUpperCase();
-  if (upper.includes('AGGREGATE')) return 'IfcRelAggregates';
-  if (upper.includes('CONTAINED') || upper.includes('SPATIAL'))
-    return 'IfcRelContainedInSpatialStructure';
-  if (upper.includes('NEST')) return 'IfcRelNests';
-  if (upper.includes('VOID')) return 'IfcRelVoidsElement';
-  if (upper.includes('FILL')) return 'IfcRelFillsElement';
-  return 'IfcRelContainedInSpatialStructure';
+  // No `toUpperCase()`: `schemaFromIdentifier` folds ASCII only, as the model parser does.
+  const family = schemaFromIdentifier(version.replace(/[^A-Za-z0-9]/g, ''));
+  return family === undefined || family === 'IFC5' ? null : family;
 }
 
 /**
@@ -417,14 +265,45 @@ function parseRequirements(parent: Element): IDSRequirement[] {
   let reqIndex = 0;
 
   for (const child of Array.from(parent.children)) {
-    const facet = parseFacet(child);
+    const parsed = parseFacet(child);
+    // IDS 1.0 allows @uri on property, classification and material facets in
+    // requirements only (in applicability it is IDS 1.1, read by the preview pass).
+    const facet = parsed && (parsed.type === 'property' || parsed.type === 'classification' || parsed.type === 'material') ? { ...parsed, ...uriOf(child) } : parsed;
     if (facet) {
-      // Get optionality from the element
+      // IDS 1.0 uses `cardinality="required|optional|prohibited"` on the
+      // requirement facet. 0.9.7 used minOccurs/maxOccurs. Honour both;
+      // the cardinality attribute wins when present.
+      const cardinalityAttr = child.getAttribute('cardinality');
       const minOccurs = child.getAttribute('minOccurs');
       const maxOccurs = child.getAttribute('maxOccurs');
 
       let optionality: RequirementOptionality = 'required';
-      if (minOccurs === '0' && maxOccurs === '0') {
+      // The XSD enum values are case-sensitive lowercase; preserve any
+      // non-canonical raw input so the auditor can flag it instead of
+      // letting the parser silently default to `required`.
+      let cardinalityRaw: string | undefined;
+      if (cardinalityAttr !== null) {
+        if (
+          cardinalityAttr === 'required' ||
+          cardinalityAttr === 'optional' ||
+          cardinalityAttr === 'prohibited'
+        ) {
+          optionality = cardinalityAttr as RequirementOptionality;
+        } else {
+          // Tolerate case differences for the runtime mapping (so
+          // `"Required"` still parses) but record the raw value so the
+          // audit can flag it.
+          const lower = cardinalityAttr.toLowerCase();
+          if (
+            lower === 'required' ||
+            lower === 'optional' ||
+            lower === 'prohibited'
+          ) {
+            optionality = lower as RequirementOptionality;
+          }
+          cardinalityRaw = cardinalityAttr;
+        }
+      } else if (minOccurs === '0' && maxOccurs === '0') {
         optionality = 'prohibited';
       } else if (minOccurs === '0') {
         optionality = 'optional';
@@ -434,6 +313,7 @@ function parseRequirements(parent: Element): IDSRequirement[] {
         id: `req-${reqIndex++}`,
         facet,
         optionality,
+        cardinalityRaw,
         description: child.getAttribute('description') || undefined,
         instructions: child.getAttribute('instructions') || undefined,
       });
@@ -443,215 +323,3 @@ function parseRequirements(parent: Element): IDSRequirement[] {
   return requirements;
 }
 
-/**
- * Parse a constraint element (can be simpleValue, restriction with pattern/enumeration/bounds)
- */
-function parseConstraintElement(el: Element): IDSConstraint {
-  // Check for simpleValue child
-  const simpleValueEl = getChildElement(el, 'simpleValue');
-  if (simpleValueEl) {
-    return {
-      type: 'simpleValue',
-      value: simpleValueEl.textContent?.trim() || '',
-    } satisfies IDSSimpleValue;
-  }
-
-  // Check for restriction child (XSD-style)
-  const restrictionEl =
-    getChildElementNS(el, 'restriction', XS_NAMESPACE) ||
-    getChildElement(el, 'restriction');
-  if (restrictionEl) {
-    return parseRestriction(restrictionEl);
-  }
-
-  // Check direct text content (simple case)
-  const textContent = el.textContent?.trim();
-  if (textContent) {
-    return {
-      type: 'simpleValue',
-      value: textContent,
-    } satisfies IDSSimpleValue;
-  }
-
-  // Default to empty simple value
-  return {
-    type: 'simpleValue',
-    value: '',
-  };
-}
-
-/**
- * Parse XSD restriction element
- */
-function parseRestriction(el: Element): IDSConstraint {
-  // Check for pattern
-  const patternEl =
-    getChildElementNS(el, 'pattern', XS_NAMESPACE) ||
-    getChildElement(el, 'pattern');
-  if (patternEl) {
-    return {
-      type: 'pattern',
-      pattern: patternEl.getAttribute('value') || patternEl.textContent || '',
-    } satisfies IDSPatternConstraint;
-  }
-
-  // Check for enumeration
-  const enumEls = getChildElementsNS(el, 'enumeration', XS_NAMESPACE);
-  if (enumEls.length === 0) {
-    // Try without namespace
-    const enumElsNoNS = getChildElements(el, 'enumeration');
-    if (enumElsNoNS.length > 0) {
-      return {
-        type: 'enumeration',
-        values: enumElsNoNS.map(
-          (e) => e.getAttribute('value') || e.textContent || ''
-        ),
-      } satisfies IDSEnumerationConstraint;
-    }
-  } else {
-    return {
-      type: 'enumeration',
-      values: enumEls.map(
-        (e) => e.getAttribute('value') || e.textContent || ''
-      ),
-    } satisfies IDSEnumerationConstraint;
-  }
-
-  // Check for bounds (minInclusive, maxInclusive, minExclusive, maxExclusive)
-  const minInclusiveEl =
-    getChildElementNS(el, 'minInclusive', XS_NAMESPACE) ||
-    getChildElement(el, 'minInclusive');
-  const maxInclusiveEl =
-    getChildElementNS(el, 'maxInclusive', XS_NAMESPACE) ||
-    getChildElement(el, 'maxInclusive');
-  const minExclusiveEl =
-    getChildElementNS(el, 'minExclusive', XS_NAMESPACE) ||
-    getChildElement(el, 'minExclusive');
-  const maxExclusiveEl =
-    getChildElementNS(el, 'maxExclusive', XS_NAMESPACE) ||
-    getChildElement(el, 'maxExclusive');
-
-  if (minInclusiveEl || maxInclusiveEl || minExclusiveEl || maxExclusiveEl) {
-    const bounds: IDSBoundsConstraint = {
-      type: 'bounds',
-    };
-
-    if (minInclusiveEl) {
-      const val = parseFloat(
-        minInclusiveEl.getAttribute('value') ||
-          minInclusiveEl.textContent ||
-          ''
-      );
-      if (!isNaN(val)) {
-        bounds.minInclusive = val;
-      }
-    }
-    if (maxInclusiveEl) {
-      const val = parseFloat(
-        maxInclusiveEl.getAttribute('value') ||
-          maxInclusiveEl.textContent ||
-          ''
-      );
-      if (!isNaN(val)) {
-        bounds.maxInclusive = val;
-      }
-    }
-    if (minExclusiveEl) {
-      const val = parseFloat(
-        minExclusiveEl.getAttribute('value') ||
-          minExclusiveEl.textContent ||
-          ''
-      );
-      if (!isNaN(val)) {
-        bounds.minExclusive = val;
-      }
-    }
-    if (maxExclusiveEl) {
-      const val = parseFloat(
-        maxExclusiveEl.getAttribute('value') ||
-          maxExclusiveEl.textContent ||
-          ''
-      );
-      if (!isNaN(val)) {
-        bounds.maxExclusive = val;
-      }
-    }
-
-    return bounds;
-  }
-
-  // Default: treat base attribute or text content as simple value
-  const base = el.getAttribute('base');
-  if (base) {
-    return {
-      type: 'simpleValue',
-      value: base,
-    };
-  }
-
-  return {
-    type: 'simpleValue',
-    value: el.textContent?.trim() || '',
-  };
-}
-
-// ============================================================================
-// DOM Helper Functions
-// ============================================================================
-
-function getChildElement(parent: Element, localName: string): Element | null {
-  for (const child of Array.from(parent.children)) {
-    if (child.localName.toLowerCase() === localName.toLowerCase()) {
-      return child;
-    }
-  }
-  return null;
-}
-
-function getChildElements(parent: Element, localName: string): Element[] {
-  const elements: Element[] = [];
-  for (const child of Array.from(parent.children)) {
-    if (child.localName.toLowerCase() === localName.toLowerCase()) {
-      elements.push(child);
-    }
-  }
-  return elements;
-}
-
-function getChildElementNS(
-  parent: Element,
-  localName: string,
-  namespace: string
-): Element | null {
-  for (const child of Array.from(parent.children)) {
-    if (
-      child.localName.toLowerCase() === localName.toLowerCase() &&
-      child.namespaceURI === namespace
-    ) {
-      return child;
-    }
-  }
-  return null;
-}
-
-function getChildElementsNS(
-  parent: Element,
-  localName: string,
-  namespace: string
-): Element[] {
-  const elements: Element[] = [];
-  for (const child of Array.from(parent.children)) {
-    if (
-      child.localName.toLowerCase() === localName.toLowerCase() &&
-      child.namespaceURI === namespace
-    ) {
-      elements.push(child);
-    }
-  }
-  return elements;
-}
-
-function getChildText(parent: Element, localName: string): string | undefined {
-  const child = getChildElement(parent, localName);
-  return child?.textContent?.trim() || undefined;
-}

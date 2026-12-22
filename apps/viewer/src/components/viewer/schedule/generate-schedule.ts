@@ -9,11 +9,10 @@
  * logic so we can unit-test the schedule shape without mounting the UI.
  *
  * Strategies supported today:
- *   • `storey` — one task per IfcBuildingStorey, controlling every product
- *     contained in that storey (transitively through spaces, via
- *     `spatialHierarchy.byStorey` which the parser already flattens).
- *   • `building` — one task per IfcBuilding, rolling up every storey's
- *     products into a single task.
+ *   • `IfcBuildingStorey` — one task per storey, controlling its products.
+ *   • `IfcBuilding` — one task per building, rolling up products below it.
+ *     With session edits, both use the current containment and aggregation
+ *     relationships instead of the parsed source group tables.
  *
  * All identifiers used downstream (globalIds, durations) are kept synthetic
  * but stable — re-running the generator with the same inputs produces the
@@ -29,6 +28,23 @@ import type {
 import type { IfcDataStore } from '@ifc-lite/parser';
 import { deterministicGlobalId } from '@ifc-lite/parser';
 import type { MeshData } from '@ifc-lite/geometry';
+import type { MutablePropertyView } from '@ifc-lite/mutations';
+import { collectSpatialScheduleContainers } from './spatial-schedule-containers.js';
+import { collectZSliceContainers } from './z-slice-schedule-containers.js';
+import {
+  MS_PER_DAY,
+  MS_PER_HOUR,
+  addMs,
+  defaultStartDate,
+  describeStrategy,
+  emptyPreview,
+  msToIso8601Duration,
+  resolveActiveDataStore,
+  toLocalIso,
+} from './generate-schedule-helpers.js';
+import { hasEffectiveScheduleContainers } from '@/lib/effective-spatial-groups';
+
+export { defaultStartDate, resolveActiveDataStore, toLocalIso };
 
 // ─────────────────────────────────────────────────────────────────────────
 // Public types
@@ -105,8 +121,13 @@ export interface GeneratePreview {
   productCount: number;
   /** ISO datetime of the overall schedule finish (after lag, last group end). */
   finishDate: string;
-  /** When true, spatialHierarchy was missing/empty — preview is empty. */
+  /**
+   * When true, the preview has no tasks: spatialHierarchy was missing/empty,
+   * no group matched, or `datesOutOfRange` is set.
+   */
   empty: boolean;
+  /** Set (with `empty`) when the start or finish falls outside years 0000-9999. */
+  datesOutOfRange?: true;
 }
 
 export const DEFAULT_OPTIONS: GenerateScheduleOptions = {
@@ -136,91 +157,6 @@ export interface GenerateModelContext {
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────
-
-/**
- * Compute a reasonable default start time — today at 08:00 local — evaluated
- * at call time (not module load) so dialog re-opens reflect the current day.
- */
-export function defaultStartDate(): string {
-  const d = new Date();
-  d.setHours(8, 0, 0, 0);
-  return toLocalIso(d);
-}
-
-/** Emit a local-timezone ISO datetime without the trailing Z. */
-export function toLocalIso(d: Date): string {
-  const pad = (n: number) => n.toString().padStart(2, '0');
-  return (
-    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T` +
-    `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-  );
-}
-
-const MS_PER_DAY = 86_400_000;
-const MS_PER_HOUR = 3_600_000;
-
-function addMs(iso: string, ms: number): string {
-  const d = new Date(iso);
-  // Millisecond arithmetic preserves fractional days — `setDate()` with a
-  // fractional argument silently truncates.
-  d.setTime(d.getTime() + ms);
-  return toLocalIso(d);
-}
-
-/**
- * Format a millisecond duration as ISO 8601. Prefers whole days when the
- * value divides cleanly, then whole hours, else whole minutes, else
- * whole seconds. Crucially, the *input* and the returned string describe
- * the same number of milliseconds — so callers that emit `timeLagSeconds`
- * alongside this string (the IfcRelSequence → IfcLagTime chain) never
- * drift when `durationDays` / `lagDays` is fractional.
- */
-function msToIso8601Duration(ms: number): string {
-  if (ms <= 0) return 'PT0S';
-  if (ms % MS_PER_DAY === 0) return `P${ms / MS_PER_DAY}D`;
-  if (ms % MS_PER_HOUR === 0) return `PT${ms / MS_PER_HOUR}H`;
-  if (ms % 60_000 === 0) return `PT${ms / 60_000}M`;
-  return `PT${Math.round(ms / 1000)}S`;
-}
-
-/**
- * Resolve the active IfcDataStore in federation-aware order:
- *   1. explicit legacy single-model `ifcDataStore`
- *   2. the user's current `activeModelId` selection
- *   3. only when exactly one model is loaded → take it
- * Declines to guess in ambiguous multi-model cases so we never operate on
- * an arbitrary insertion-order pick.
- */
-export function resolveActiveDataStore(
-  ifcDataStore: IfcDataStore | null | undefined,
-  activeModelId: string | null | undefined,
-  models: Map<string, { ifcDataStore: IfcDataStore | null }>,
-): IfcDataStore | null {
-  if (ifcDataStore) return ifcDataStore;
-  if (activeModelId) {
-    const active = models.get(activeModelId);
-    if (active?.ifcDataStore) return active.ifcDataStore;
-  }
-  if (models.size === 1) {
-    return models.values().next().value?.ifcDataStore ?? null;
-  }
-  return null;
-}
-
-/** Resolve a spatial-container expressId → friendly name for the task label. */
-function resolveName(store: IfcDataStore, expressId: number, fallback: string): string {
-  const name = store.entities?.getName?.(expressId);
-  return typeof name === 'string' && name.length > 0 ? name : fallback;
-}
-
-/** Read the entry's elevation from the hierarchy. Falls back to 0 when absent. */
-function storeyElevation(store: IfcDataStore, storeyId: number): number {
-  return store.spatialHierarchy?.storeyElevations?.get(storeyId) ?? 0;
-}
-
-// ─────────────────────────────────────────────────────────────────────────
 // Core
 // ─────────────────────────────────────────────────────────────────────────
 
@@ -228,9 +164,16 @@ export function canGenerateScheduleFrom(
   store: IfcDataStore | null | undefined,
   /** Geometry is required only for the `IfcElement` strategy. */
   modelContext?: GenerateModelContext | null,
+  mutationView?: MutablePropertyView | null,
 ): boolean {
   if (!store) return false;
+  if (mutationView?.hasPendingChanges()) {
+    return hasEffectiveScheduleContainers(store, mutationView)
+      || (modelContext?.meshes?.length ?? 0) > 0;
+  }
+  // @raw-entity-enumeration-ok this branch has no pending mutation view; parser groups are the current session's groups
   const byStorey = store.spatialHierarchy?.byStorey;
+  // @raw-entity-enumeration-ok this branch has no pending mutation view; parser groups are the current session's groups
   const byBuilding = store.spatialHierarchy?.byBuilding;
   const hasSpatial = (byStorey?.size ?? 0) > 0 || (byBuilding?.size ?? 0) > 0;
   const hasMeshes = (modelContext?.meshes?.length ?? 0) > 0;
@@ -247,11 +190,12 @@ export function generateScheduleFromSpatialHierarchy(
   options: GenerateScheduleOptions,
   /** Required when `options.strategy === 'IfcElement'`. */
   modelContext?: GenerateModelContext | null,
+  mutationView?: MutablePropertyView | null,
 ): GeneratePreview {
   if (!store) {
     return emptyPreview(options);
   }
-  if (options.strategy !== 'IfcElement' && !canGenerateScheduleFrom(store)) {
+  if (options.strategy !== 'IfcElement' && !canGenerateScheduleFrom(store, modelContext, mutationView)) {
     return emptyPreview(options);
   }
   if (options.strategy === 'IfcElement' && !modelContext?.meshes?.length) {
@@ -260,7 +204,7 @@ export function generateScheduleFromSpatialHierarchy(
 
   const containers = options.strategy === 'IfcElement'
     ? collectZSliceContainers(store, modelContext!, options)
-    : collectContainers(store, options);
+    : collectSpatialScheduleContainers(store, options, mutationView);
 
   if (containers.length === 0) {
     return emptyPreview(options);
@@ -296,6 +240,14 @@ export function generateScheduleFromSpatialHierarchy(
   const durationIso = msToIso8601Duration(durationMs);
   const lagIso = lagMs > 0 ? msToIso8601Duration(lagMs) : undefined;
 
+  // Every task date lies between the start and the finish, so once both are
+  // representable every `addMs` below is too. The start is also copied as
+  // written into the work schedule, so an expanded `+00YYYY` year is refused.
+  const scheduleFinish = addMs(options.startDate, Math.max(0, containers.length - 1) * strideMs + durationMs);
+  if (scheduleFinish === null || addMs(options.startDate, 0) === null || !/^\d{4}-/.test(options.startDate)) {
+    return { ...emptyPreview(options), datesOutOfRange: true };
+  }
+
   const tasks: ScheduleTaskInfo[] = [];
   const sequences: ScheduleSequenceInfo[] = [];
   let productCount = 0;
@@ -303,8 +255,8 @@ export function generateScheduleFromSpatialHierarchy(
   let prevTaskGlobalId: string | null = null;
 
   containers.forEach((group, index) => {
-    const groupStart = addMs(options.startDate, index * strideMs);
-    const groupFinish = addMs(groupStart, durationMs);
+    const groupStart = addMs(options.startDate, index * strideMs)!;
+    const groupFinish = addMs(groupStart, durationMs)!;
     const taskGlobalId = taskGlobalIdFor(group);
 
     tasks.push({
@@ -345,10 +297,6 @@ export function generateScheduleFromSpatialHierarchy(
   });
 
   const scheduleGlobalId = scheduleGlobalIdFor(containers);
-  const scheduleFinish = addMs(
-    options.startDate,
-    Math.max(0, containers.length - 1) * strideMs + durationMs,
-  );
   const taskGlobalIds = tasks.map(t => t.globalId);
   for (const task of tasks) task.controllingScheduleGlobalIds = [scheduleGlobalId];
 
@@ -372,7 +320,7 @@ export function generateScheduleFromSpatialHierarchy(
     extraction: {
       workSchedules: [workSchedule],
       tasks,
-      sequences,
+      sequences, workCalendars: [],
       hasSchedule: true,
     },
     groupCount: containers.length,
@@ -386,7 +334,7 @@ export function generateScheduleFromSpatialHierarchy(
 // Container collection
 // ─────────────────────────────────────────────────────────────────────────
 
-interface GroupEntry {
+export interface GroupEntry {
   /** Display name from the spatial entity's Name attribute. */
   name: string;
   /** Falls back to '—' when absent. */
@@ -403,246 +351,4 @@ interface GroupEntry {
    * emit colliding task IDs.
    */
   sourceGlobalId: string;
-}
-
-function collectContainers(
-  store: IfcDataStore,
-  options: GenerateScheduleOptions,
-): GroupEntry[] {
-  const hierarchy = store.spatialHierarchy;
-  if (!hierarchy) return [];
-
-  let groups: Array<{ expressId: number; entry: GroupEntry; elevation: number }> = [];
-
-  if (options.strategy === 'IfcBuildingStorey') {
-    for (const [storeyId, elementIds] of hierarchy.byStorey) {
-      if (options.skipEmptyGroups && elementIds.length === 0) continue;
-      groups.push({
-        expressId: storeyId,
-        entry: makeGroupEntry(store, storeyId, elementIds, 'Storey'),
-        elevation: storeyElevation(store, storeyId),
-      });
-    }
-  } else {
-    for (const [buildingId, elementIds] of hierarchy.byBuilding) {
-      if (options.skipEmptyGroups && elementIds.length === 0) continue;
-      groups.push({
-        expressId: buildingId,
-        entry: makeGroupEntry(store, buildingId, elementIds, 'Building'),
-        elevation: 0,
-      });
-    }
-  }
-
-  // Deterministic ordering: bottom-up by elevation (storeys) / insertion
-  // order (buildings); top-down reverses.
-  groups.sort((a, b) => {
-    if (options.strategy === 'IfcBuildingStorey') return a.elevation - b.elevation;
-    return 0;
-  });
-  if (options.order === 'top-down') groups.reverse();
-
-  return groups.map(g => g.entry);
-}
-
-function makeGroupEntry(
-  store: IfcDataStore,
-  containerId: number,
-  elementIds: number[],
-  fallbackPrefix: string,
-): GroupEntry {
-  const name = resolveName(store, containerId, `${fallbackPrefix} #${containerId}`);
-  const containerGlobalId = store.entities?.getGlobalId?.(containerId) ?? '';
-  const productGlobalIds: string[] = new Array(elementIds.length);
-  for (let i = 0; i < elementIds.length; i++) {
-    const gid = store.entities?.getGlobalId?.(elementIds[i]) ?? '';
-    productGlobalIds[i] = gid;
-  }
-  return {
-    name,
-    identification: undefined,
-    description: undefined,
-    productExpressIds: [...elementIds],
-    productGlobalIds,
-    // Always include the container's expressId so the seed is unique even
-    // if two storeys happen to report the same IFC GlobalId (seen in the
-    // wild with a malformed parser state — duplicates collapsed every
-    // storey to the same task globalId and cross-mapped products into the
-    // wrong task). expressId is authoritative per model; concatenating it
-    // with the GlobalId keeps the seed human-readable for debugging.
-    sourceGlobalId: `${containerGlobalId || fallbackPrefix}#${containerId}`,
-  };
-}
-
-/**
- * Collect groups by slicing the model's meshed elements into Z bands of
- * `options.heightTolerance` metres. Optionally subdivides each band by
- * element name / IFC class / type so schedules like "Floor 10 walls"
- * and "Floor 10 slabs" are separate tasks.
- *
- * Why this exists: real IFC models frequently misattribute elements to the
- * wrong storey in the spatial hierarchy (authoring tools pool everything
- * under the ground-floor container). This path ignores the hierarchy
- * entirely and partitions elements by their actual geometry — the only
- * 100 %-reliable source of truth for where something physically is.
- */
-function collectZSliceContainers(
-  store: IfcDataStore,
-  modelContext: GenerateModelContext,
-  options: GenerateScheduleOptions,
-): GroupEntry[] {
-  const meshes = modelContext.meshes;
-  if (meshes.length === 0) return [];
-
-  const bandMetres = Math.max(0.1, options.heightTolerance);
-  const idOffset = modelContext.idOffset || 0;
-
-  // Scan every mesh once: compute min+max vertical, derive a centroid,
-  // keep the ifcType in hand. O(total vertex count) but cache-friendly
-  // because positions are a typed array.
-  //
-  // Vertical axis note: mesh positions are in WebGL Y-up space (the
-  // parser runs `convertZUpToYUp` on every mesh during collection, so
-  // IFC-native Z maps onto WebGL Y and what used to be IFC Y is now
-  // negated into WebGL Z). Reading the Y component (index 1) gives us
-  // the real "up" — reading Z here would bin by depth, not elevation,
-  // which looks like random noise at schedule time.
-  interface MeshMeta {
-    localId: number;
-    centroidY: number;
-    ifcType: string;
-  }
-  const meta: MeshMeta[] = [];
-  for (const mesh of meshes) {
-    if (!mesh.positions || mesh.positions.length < 3) continue;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    // Vertical (Y in WebGL space) is every 3rd float starting at index 1.
-    for (let i = 1; i < mesh.positions.length; i += 3) {
-      const v = mesh.positions[i];
-      if (v < minY) minY = v;
-      if (v > maxY) maxY = v;
-    }
-    if (!Number.isFinite(minY) || !Number.isFinite(maxY)) continue;
-    meta.push({
-      localId: mesh.expressId - idOffset,
-      centroidY: (minY + maxY) * 0.5,
-      ifcType: mesh.ifcType ?? 'IfcElement',
-    });
-  }
-  if (meta.length === 0) return [];
-
-  // Bin by vertical coordinate. Bin indices are integers so two elements
-  // at identical height always land in the same bin regardless of
-  // floating-point drift.
-  const binOfY = (y: number) => Math.floor(y / bandMetres);
-
-  // Primary bin + optional sub-key → list of mesh metas.
-  // Bin key is "<bin> <subkey>" so we can sort lexicographically
-  // after the bin portion is zero-padded to a fixed width.
-  const BIN_WIDTH = 8; // enough for 10^8 bins × 0.1 m = 10^7 m of range
-  const padBin = (b: number): string => {
-    const sign = b < 0 ? '-' : '+';
-    const abs = Math.abs(b).toString().padStart(BIN_WIDTH, '0');
-    return `${sign}${abs}`;
-  };
-
-  const subgroupKeyFor = (m: MeshMeta): string => {
-    switch (options.elementZSubgroup) {
-      case 'class':
-        return m.ifcType;
-      case 'type': {
-        const tn = store.entities?.getTypeName?.(m.localId) ?? '';
-        return tn || m.ifcType;
-      }
-      case 'name':
-        return store.entities?.getName?.(m.localId) ?? '';
-      default:
-        return '';
-    }
-  };
-
-  const groups = new Map<string, { bin: number; subkey: string; metas: MeshMeta[] }>();
-  for (const m of meta) {
-    const bin = binOfY(m.centroidY);
-    const subkey = subgroupKeyFor(m);
-    const key = `${padBin(bin)} ${subkey}`;
-    let bucket = groups.get(key);
-    if (!bucket) {
-      bucket = { bin, subkey, metas: [] };
-      groups.set(key, bucket);
-    }
-    bucket.metas.push(m);
-  }
-
-  // Deterministic order: ascending bin, then lexicographic subkey. Reverse
-  // for top-down.
-  const sortedKeys = [...groups.keys()].sort();
-  if (options.order === 'top-down') sortedKeys.reverse();
-
-  const entries: GroupEntry[] = [];
-  for (const key of sortedKeys) {
-    const bucket = groups.get(key)!;
-    if (options.skipEmptyGroups && bucket.metas.length === 0) continue;
-
-    const localIds = bucket.metas.map(m => m.localId);
-    const productGlobalIds = localIds.map(id => store.entities?.getGlobalId?.(id) ?? '');
-
-    const zFrom = bucket.bin * bandMetres;
-    const zTo = zFrom + bandMetres;
-    const zLabel = `${formatZ(zFrom)} – ${formatZ(zTo)}`;
-    const displayName = bucket.subkey
-      ? `${bucket.subkey} · ${zLabel}`
-      : `Elements ${zLabel}`;
-
-    entries.push({
-      name: displayName,
-      identification: undefined,
-      description: `Elements with geometry Z in ${zLabel} (${localIds.length} item${localIds.length === 1 ? '' : 's'})`,
-      productExpressIds: localIds,
-      productGlobalIds,
-      // Seed for the deterministic task globalId — bin+subkey uniquely
-      // identifies the bucket across runs of the same model.
-      sourceGlobalId: `IfcElement#bin${padBin(bucket.bin)}|sub:${bucket.subkey}`,
-    });
-  }
-  return entries;
-}
-
-function formatZ(z: number): string {
-  // Two decimals is plenty for metre-scale bins; trims trailing zeros so
-  // "+3.00 m" reads as "+3 m" but "+3.25 m" keeps its precision.
-  const sign = z >= 0 ? '+' : '';
-  const rounded = Math.round(z * 100) / 100;
-  return `${sign}${rounded.toString()} m`; // NBSP to keep units together
-}
-
-function describeStrategy(options: GenerateScheduleOptions): string {
-  switch (options.strategy) {
-    case 'IfcBuildingStorey':
-      return 'Generated from building storeys';
-    case 'IfcBuilding':
-      return 'Generated from buildings';
-    case 'IfcElement': {
-      const subBy = options.elementZSubgroup === 'none'
-        ? ''
-        : `, grouped by ${options.elementZSubgroup}`;
-      return `Generated from element Z slices (${options.heightTolerance} m bands${subBy})`;
-    }
-  }
-}
-
-function emptyPreview(options: GenerateScheduleOptions): GeneratePreview {
-  return {
-    extraction: {
-      workSchedules: [],
-      tasks: [],
-      sequences: [],
-      hasSchedule: false,
-    },
-    groupCount: 0,
-    productCount: 0,
-    finishDate: options.startDate,
-    empty: true,
-  };
 }

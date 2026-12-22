@@ -4,14 +4,15 @@
 
 import { mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import { getPackageVersion } from '../utils/config-fixers.js';
+import { getPinnedPackageVersion, MODULE_WORKER_CONFIG } from '../utils/config-fixers.js';
+import { writeGitignore } from '../utils/gitignore.js';
 
 /**
  * Scaffold a Babylon.js IFC viewer project using @ifc-lite/geometry.
  * No WebGPU required — renders via Babylon.js WebGL Engine.
  */
 export function createBabylonjsTemplate(targetDir: string, projectName: string) {
-  const geometryVersion = getPackageVersion('@ifc-lite/geometry');
+  const geometryVersion = getPinnedPackageVersion('@ifc-lite/geometry');
 
   // package.json
   writeFileSync(join(targetDir, 'package.json'), JSON.stringify({
@@ -23,7 +24,7 @@ export function createBabylonjsTemplate(targetDir: string, projectName: string) 
       dev: 'vite',
       build: 'tsc && vite build',
       preview: 'vite preview',
-      postinstall: 'node ./scripts/fix-ifc-lite-geometry-worker.mjs',
+      typecheck: 'tsc --noEmit',
     },
     dependencies: {
       '@ifc-lite/geometry': geometryVersion,
@@ -44,7 +45,7 @@ export function createBabylonjsTemplate(targetDir: string, projectName: string) 
       strict: true,
       esModuleInterop: true,
       skipLibCheck: true,
-      outDir: 'dist',
+      noEmit: true,
     },
     include: ['src'],
   }, null, 2));
@@ -53,7 +54,7 @@ export function createBabylonjsTemplate(targetDir: string, projectName: string) 
   writeFileSync(join(targetDir, 'vite.config.ts'), `import { defineConfig } from 'vite';
 
 export default defineConfig({
-  optimizeDeps: {
+${MODULE_WORKER_CONFIG}  optimizeDeps: {
     exclude: ['@ifc-lite/wasm'],
   },
   server: {
@@ -89,7 +90,7 @@ export default defineConfig({
     <header>
       <h1>${projectName}</h1>
       <input type="file" id="file-input" accept=".ifc" />
-      <span id="status">Drop an IFC file to view</span>
+      <span id="status">Choose an IFC file to view</span>
     </header>
     <div id="canvas-container">
       <canvas id="viewer"></canvas>
@@ -102,25 +103,6 @@ export default defineConfig({
 
   // src/
   mkdirSync(join(targetDir, 'src'));
-  mkdirSync(join(targetDir, 'scripts'));
-
-  // scripts/fix-ifc-lite-geometry-worker.mjs
-  writeFileSync(join(targetDir, 'scripts', 'fix-ifc-lite-geometry-worker.mjs'), `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import path from 'node:path';
-
-const entryPath = path.join(process.cwd(), 'node_modules', '@ifc-lite', 'geometry', 'dist', 'index.js');
-
-if (!existsSync(entryPath)) {
-  process.exit(0);
-}
-
-const source = readFileSync(entryPath, 'utf8');
-const patched = source.replace(/geometry\\.worker\\.ts/g, 'geometry.worker.js');
-
-if (patched !== source) {
-  writeFileSync(entryPath, patched);
-}
-`);
 
   // src/ifc-to-babylon.ts
   writeFileSync(join(targetDir, 'src', 'ifc-to-babylon.ts'), `import {
@@ -141,13 +123,23 @@ export function meshDataToBabylon(meshData: MeshData, scene: Scene): Mesh {
   vertexData.indices = meshData.indices;
   vertexData.applyToMesh(mesh);
 
+  // Fold the per-element local frame: \`positions\` are relative to \`origin\`,
+  // so the world position of vertex i is origin + positions[3i..3i+3]. Most
+  // elements carry one (it is what keeps building-scale coordinates inside f32
+  // precision); dropping it scatters every element to its local offset.
+  if (meshData.origin) {
+    mesh.position.set(meshData.origin[0], meshData.origin[1], meshData.origin[2]);
+  }
+
   const [r, g, b, a] = meshData.color;
   const material = new StandardMaterial('mat-' + meshData.expressId, scene);
   material.diffuseColor = new Color3(r, g, b);
   material.specularColor = new Color3(0.15, 0.15, 0.15);
+  // Double-sided even when opaque: IFC triangle winding isn't reliably outward,
+  // so culling back faces punches holes in walls and slabs.
+  material.backFaceCulling = false;
   if (a < 1) {
     material.alpha = a;
-    material.backFaceCulling = false;
   }
 
   mesh.material = material;
@@ -251,29 +243,34 @@ fileInput.addEventListener('change', async () => {
         status.textContent = file.name + ' — ' + event.totalMeshes + ' meshes';
       }
     }
-  } catch (err: any) {
-    status.textContent = 'Error: ' + err.message;
+  } catch (err) {
+    status.textContent = 'Error: ' + (err instanceof Error ? err.message : String(err));
     console.error(err);
   }
 });
 `);
 
+  writeGitignore(targetDir);
+
   // README
   writeFileSync(join(targetDir, 'README.md'), `# ${projectName}
 
-Babylon.js IFC viewer using [IFC-Lite](https://github.com/louistrue/ifc-lite).
+Babylon.js IFC viewer using [IFC-Lite](https://github.com/LTplus-AG/ifc-lite).
 
 ## Quick Start
 
 \`\`\`bash
-npm install
+npm ci
 npm run dev
 \`\`\`
 
-Open http://localhost:5173 and drop an IFC file.
+Open the URL Vite prints (http://localhost:5173 by default) and pick an IFC file.
+
+No IFC file handy? [AC20-FZK-Haus.ifc](https://github.com/LTplus-AG/ifc-lite/releases/download/fixtures-v1/d42ab0dee01173106c16cd823b4614efe188fa15dd65195d95b9879bec59acc5) is a small public test model.
 
 ## Learn More
 
-- [IFC-Lite Documentation](https://louistrue.github.io/ifc-lite/)
+- [IFClite Documentation](https://ifclite.dev/docs/)
+- [Babylon.js Integration Guide](https://ifclite.dev/docs/tutorials/babylonjs-integration/)
 `);
 }

@@ -9,6 +9,7 @@
 import { useMemo } from 'react';
 import { AlertCircle, CheckCircle, Clock } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
+import { useTranslation } from '@/i18n';
 
 // ============================================================================
 // Constants
@@ -23,6 +24,7 @@ export const PRIORITIES = ['High', 'Medium', 'Low'];
 // ============================================================================
 
 export function StatusBadge({ status }: { status?: string }) {
+  const { t } = useTranslation();
   const variant = useMemo(() => {
     switch (status?.toLowerCase()) {
       case 'open':
@@ -54,29 +56,16 @@ export function StatusBadge({ status }: { status?: string }) {
   return (
     <Badge variant={variant} className="text-xs gap-1">
       <Icon className="h-3 w-3" />
-      {status || 'Open'}
+      {status || t('bcf.helpers.statusOpen')}
     </Badge>
   );
 }
 
+/** Priority is a word on a muted chip; status is never hue (IFClite). */
 export function PriorityBadge({ priority }: { priority?: string }) {
-  const colorClass = useMemo(() => {
-    switch (priority?.toLowerCase()) {
-      case 'high':
-        return 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200';
-      case 'medium':
-        return 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200';
-      case 'low':
-        return 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200';
-      default:
-        return '';
-    }
-  }, [priority]);
-
   if (!priority) return null;
-
   return (
-    <Badge variant="outline" className={`text-xs ${colorClass}`}>
+    <Badge variant="outline" className="bg-muted text-xs text-foreground">
       {priority}
     </Badge>
   );
@@ -86,7 +75,8 @@ export function PriorityBadge({ priority }: { priority?: string }) {
 // Date Formatters
 // ============================================================================
 
-export function formatDate(isoDate: string): string {
+export function formatDate(isoDate: string | undefined): string {
+  if (!isoDate) return '';
   const date = new Date(isoDate);
   if (isNaN(date.getTime())) return isoDate;
   return date.toLocaleDateString(undefined, {
@@ -96,7 +86,8 @@ export function formatDate(isoDate: string): string {
   });
 }
 
-export function formatDateTime(isoDate: string): string {
+export function formatDateTime(isoDate: string | undefined): string {
+  if (!isoDate) return '';
   const date = new Date(isoDate);
   if (isNaN(date.getTime())) return isoDate;
   return date.toLocaleString(undefined, {

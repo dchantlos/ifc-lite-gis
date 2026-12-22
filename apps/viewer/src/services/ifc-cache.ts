@@ -9,78 +9,47 @@
  * Uses xxhash64 of the source file as the cache key.
  */
 
-const DB_NAME = 'ifc-lite-cache';
-const DB_VERSION = 1;
-const STORE_NAME = 'models';
+import { STORE_NAME, beginTransaction, liveConnection } from './ifc-cache-connection.js';
+import {
+  type CacheEntry,
+  QUOTA_HEADROOM_BYTES,
+  availableQuotaBytes,
+  ensureRoomForEntry,
+  entryBytes,
+} from './ifc-cache-quota.js';
+import type { SceneSnapshotWrite } from './cacheService.js';
 
-interface CacheEntry {
-  key: string;
-  buffer: ArrayBuffer;
-  sourceBuffer?: ArrayBuffer; // Original IFC source for on-demand property extraction
-  fileName: string;
-  fileSize: number;
-  createdAt: number;
-}
-
-let dbPromise: Promise<IDBDatabase> | null = null;
-
-/**
- * Open the IndexedDB database
- */
-function openDatabase(): Promise<IDBDatabase> {
-  if (dbPromise) return dbPromise;
-
-  dbPromise = new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-
-    request.onerror = () => {
-      console.error('[IFC Cache] Failed to open database:', request.error);
-      dbPromise = null; // Reset so we can retry
-      reject(request.error);
-    };
-
-    request.onsuccess = () => {
-      const db = request.result;
-      
-      // Verify the object store exists (handles corrupted DB state)
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        console.warn('[IFC Cache] Object store missing, recreating database...');
-        db.close();
-        dbPromise = null;
-        
-        // Delete and recreate the database
-        const deleteRequest = indexedDB.deleteDatabase(DB_NAME);
-        deleteRequest.onsuccess = () => {
-          // Retry opening after deletion
-          openDatabase().then(resolve).catch(reject);
-        };
-        deleteRequest.onerror = () => {
-          reject(new Error('Failed to recreate database'));
-        };
-        return;
-      }
-      
-      resolve(db);
-    };
-
-    request.onupgradeneeded = (event) => {
-      const db = (event.target as IDBOpenDBRequest).result;
-
-      // Create object store for cached models
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        const store = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
-        store.createIndex('createdAt', 'createdAt', { unique: false });
-        store.createIndex('fileName', 'fileName', { unique: false });
-      }
-    };
-  });
-
-  return dbPromise;
-}
+export { openDatabase } from './ifc-cache-connection.js';
+export {
+  PER_ENTRY_MAX_BYTES,
+  QUOTA_HEADROOM_BYTES,
+  availableQuotaBytes,
+  evictToFree,
+  ensureRoomForEntry,
+} from './ifc-cache-quota.js';
 
 export interface CacheResult {
-  buffer: ArrayBuffer;
+  /** Blob for cold-tier-era entries (disk-backed, sliceable); ArrayBuffer for older ones. */
+  buffer: Blob | ArrayBuffer;
   sourceBuffer?: ArrayBuffer;
+  /** Source File `lastModified` (ms) stored at write; see {@link CacheEntry}. */
+  lastModified?: number;
+  /** True full-file content hash (SHA-256 hex) stored at write; see {@link CacheEntry}. */
+  fullSourceHash?: string;
+  /** The source's `IfcSourceBytes.contentKey` at write, so a hit need not re-hash the source on the main thread. */
+  sourceContentKey?: string;
+  /** When this entry was written; a scene snapshot only attaches to the same write. */
+  createdAt?: number;
+  sceneSnapshot?: Blob;
+  sceneSnapshotKey?: string;
+}
+
+/** Extra validation metadata persisted alongside a cache entry (mesh-only tier). */
+export interface CacheEntryMeta {
+  lastModified?: number;
+  fullSourceHash?: string;
+  /** The source's `IfcSourceBytes.contentKey` at write, so a hit need not re-hash the source on the main thread. */
+  sourceContentKey?: string;
 }
 
 /**
@@ -88,9 +57,11 @@ export interface CacheResult {
  */
 export async function getCached(key: string): Promise<CacheResult | null> {
   try {
-    const db = await openDatabase();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
+    const tx = await beginTransaction('readonly');
+    // `return await` is load-bearing: a bare `return promise` inside a try
+    // hands the promise straight to the caller, so its rejection would bypass
+    // the catch below and break the load instead of degrading to a miss.
+    return await new Promise((resolve, reject) => {
       const store = tx.objectStore(STORE_NAME);
       const request = store.get(key);
 
@@ -100,6 +71,12 @@ export async function getCached(key: string): Promise<CacheResult | null> {
           resolve({
             buffer: entry.buffer,
             sourceBuffer: entry.sourceBuffer,
+            lastModified: entry.lastModified,
+            fullSourceHash: entry.fullSourceHash,
+            sourceContentKey: entry.sourceContentKey,
+            createdAt: entry.createdAt,
+            sceneSnapshot: entry.sceneSnapshot,
+            sceneSnapshotKey: entry.sceneSnapshotKey,
           });
         } else {
           resolve(null);
@@ -125,36 +102,90 @@ export async function setCached(
   buffer: ArrayBuffer,
   fileName: string,
   fileSize: number,
-  sourceBuffer?: ArrayBuffer
-): Promise<void> {
+  sourceBuffer?: ArrayBuffer,
+  meta?: CacheEntryMeta,
+): Promise<SceneSnapshotWrite | null> {
   try {
-    const db = await openDatabase();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
+    // A connection verified live, so a write does not silently skip just
+    // because the memo was holding a closed one (the quota guard below opens
+    // its own transactions, so it needs the connection, not a transaction).
+    const db = await liveConnection();
+
+    // Quota/eviction guard (prerequisite for the mesh-only tier — entries can be
+    // 100s of MB): refuse oversized records and LRU-evict older entries when the
+    // origin quota is tight, so a large write can't blow the quota app-wide.
+    const roomOk = await ensureRoomForEntry(db, entryBytes(buffer, sourceBuffer), key);
+    if (!roomOk) return null; // non-fatal: a cache miss next open is a slow load, not a crash
+
+    // A cache write must NEVER break the load (AGENTS.md; task blocker #2): every
+    // failure mode here is caught and turned into a non-fatal skip. We resolve
+    // (not reject) on failure so callers can `await` without a try/catch, and we
+    // wire the transaction's abort/error too — a QuotaExceededError or a
+    // blob-too-large record on Safari often surfaces as a tx abort rather than a
+    // request error, and without this the promise would hang forever.
+    // The write's identity, once its transaction committed: a scene snapshot attaches to exactly this write.
+    return await new Promise<SceneSnapshotWrite | null>((resolve) => {
+      let settled = false;
+      const createdAt = Date.now();
+      const done = (stored = false) => {
+        if (settled) return;
+        settled = true;
+        resolve(stored ? { createdAt, fullSourceHash: meta?.fullSourceHash } : null);
+      };
+      let tx: IDBTransaction;
+      try {
+        tx = db.transaction(STORE_NAME, 'readwrite');
+      } catch (err) {
+        // The connection was verified live above, so reaching here means it
+        // died inside the quota guard's await. Not retried: a retry would also
+        // re-run eviction, and a skipped write is a slow next load, not a
+        // failure. The next operation reopens.
+        console.warn('[IFC Cache] Could not open write transaction; skipping cache write', err);
+        done();
+        return;
+      }
       const store = tx.objectStore(STORE_NAME);
 
       const entry: CacheEntry = {
         key,
-        buffer,
+        // Blob = disk-backed in IDB → enables partial chunk reads later.
+        buffer: new Blob([buffer]),
         sourceBuffer,
         fileName,
         fileSize,
-        createdAt: Date.now(),
+        createdAt,
+        lastModified: meta?.lastModified,
+        fullSourceHash: meta?.fullSourceHash,
+        sourceContentKey: meta?.sourceContentKey,
       };
 
-      const request = store.put(entry);
-
-      request.onsuccess = () => {
-        resolve();
+      tx.oncomplete = () => done(true);
+      tx.onabort = () => {
+        console.warn('[IFC Cache] Cache write transaction aborted (quota / blob too large); skipping', tx.error);
+        done();
+      };
+      tx.onerror = () => {
+        console.warn('[IFC Cache] Cache write transaction error; skipping', tx.error);
+        done();
       };
 
-      request.onerror = () => {
-        console.error('[IFC Cache] Failed to cache entry:', request.error);
-        reject(request.error);
-      };
+      try {
+        const request = store.put(entry);
+        request.onerror = () => {
+          // Prevent the error from also aborting the tx as an unhandled error;
+          // the tx.onabort above still resolves us non-fatally.
+          console.warn('[IFC Cache] Failed to cache entry (quota / blob too large); skipping', request.error);
+        };
+      } catch (err) {
+        // Synchronous throw from put() (e.g. DataCloneError on an unclonable value).
+        console.warn('[IFC Cache] Cache put threw; skipping cache write', err);
+        try { tx.abort(); } catch { /* swallow-ok: IndexedDB transaction already inactive */ }
+        done();
+      }
     });
   } catch (err) {
     console.warn('[IFC Cache] Cache write failed:', err);
+    return null;
   }
 }
 
@@ -163,9 +194,8 @@ export async function setCached(
  */
 export async function hasCached(key: string): Promise<boolean> {
   try {
-    const db = await openDatabase();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
+    const tx = await beginTransaction('readonly');
+    return await new Promise((resolve, reject) => {
       const store = tx.objectStore(STORE_NAME);
       const request = store.count(IDBKeyRange.only(key));
 
@@ -177,7 +207,8 @@ export async function hasCached(key: string): Promise<boolean> {
         reject(request.error);
       };
     });
-  } catch {
+  } catch (err) {
+    console.warn('[IFC Cache] Cache existence check failed; treating as a miss:', err);
     return false;
   }
 }
@@ -187,9 +218,8 @@ export async function hasCached(key: string): Promise<boolean> {
  */
 export async function deleteCached(key: string): Promise<void> {
   try {
-    const db = await openDatabase();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
+    const tx = await beginTransaction('readwrite');
+    return await new Promise((resolve, reject) => {
       const store = tx.objectStore(STORE_NAME);
       const request = store.delete(key);
 
@@ -205,17 +235,16 @@ export async function deleteCached(key: string): Promise<void> {
  * Clear all cached models
  */
 export async function clearCache(): Promise<void> {
+  if (typeof navigator !== 'undefined' && typeof navigator.storage?.getDirectory === 'function') {
+    await import('./opfs-cache/opfs-store.js').then((m) => m.clearOpfsSnapshotCache())
+      .catch((err: unknown) => { console.warn('[IFC Cache] Failed to clear OPFS snapshot cache:', err); });
+  }
   try {
-    const db = await openDatabase();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
+    const tx = await beginTransaction('readwrite');
+    await new Promise<void>((resolve, reject) => {
       const store = tx.objectStore(STORE_NAME);
       const request = store.clear();
-
-      request.onsuccess = () => {
-        resolve();
-      };
-
+      request.onsuccess = () => resolve();
       request.onerror = () => reject(request.error);
     });
   } catch (err) {
@@ -232,9 +261,8 @@ export async function getCacheStats(): Promise<{
   entries: Array<{ fileName: string; fileSize: number; createdAt: Date }>;
 }> {
   try {
-    const db = await openDatabase();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
+    const tx = await beginTransaction('readonly');
+    return await new Promise((resolve, reject) => {
       const store = tx.objectStore(STORE_NAME);
       const request = store.getAll();
 
@@ -242,7 +270,7 @@ export async function getCacheStats(): Promise<{
         const entries = request.result as CacheEntry[];
         resolve({
           entryCount: entries.length,
-          totalSize: entries.reduce((sum, e) => sum + e.buffer.byteLength, 0),
+          totalSize: entries.reduce((sum, e) => sum + entryBytes(e.buffer), 0),
           entries: entries.map((e) => ({
             fileName: e.fileName,
             fileSize: e.fileSize,
@@ -253,7 +281,56 @@ export async function getCacheStats(): Promise<{
 
       request.onerror = () => reject(request.error);
     });
-  } catch {
+  } catch (err) {
+    console.warn('[IFC Cache] Cache stats read failed; reporting an empty cache:', err);
     return { entryCount: 0, totalSize: 0, entries: [] };
+  }
+}
+
+/** Rewrite the record if it is still the one from `write`, in one transaction. Resolves whether it was. */
+async function updateEntryOfWrite(key: string, write: SceneSnapshotWrite, update: (entry: CacheEntry) => CacheEntry | null): Promise<boolean> {
+  const tx = await beginTransaction('readwrite');
+  return new Promise<boolean>((resolve, reject) => {
+    let stored = false;
+    const store = tx.objectStore(STORE_NAME);
+    const read = store.get(key);
+    read.onsuccess = () => {
+      const entry = read.result as CacheEntry | undefined;
+      if (!entry || entry.createdAt !== write.createdAt || entry.fullSourceHash !== write.fullSourceHash) return;
+      const next = update(entry);
+      if (!next) return;
+      store.put(next);
+      stored = true;
+    };
+    tx.oncomplete = () => resolve(stored);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+/**
+ * Attach a finished scene to the write it was built from. Compare and set in
+ * one transaction: a purged or replaced entry keeps no snapshot of another
+ * write's geometry. The hash separates two writes in one millisecond. Resolves
+ * whether it was stored.
+ */
+export async function putSceneSnapshot(key: string, write: SceneSnapshotWrite, snapshot: Blob, snapshotKey: string): Promise<boolean> {
+  try {
+    // Optional, so it never evicts another model: the entry serves without it.
+    if (await availableQuotaBytes() < snapshot.size + QUOTA_HEADROOM_BYTES) return false;
+    return await updateEntryOfWrite(key, write, (entry) => ({ ...entry, sceneSnapshot: snapshot, sceneSnapshotKey: snapshotKey }));
+  } catch (err) {
+    console.warn('[IFC Cache] Scene snapshot write failed:', err);
+    return false;
+  }
+}
+
+/** Remove a snapshot that hydration refused, keeping the entry. Same write check as {@link putSceneSnapshot}. */
+export async function clearSceneSnapshot(key: string, write: SceneSnapshotWrite): Promise<boolean> {
+  try {
+    return await updateEntryOfWrite(key, write, ({ sceneSnapshot, sceneSnapshotKey: _sceneSnapshotKey, ...entry }) => (sceneSnapshot ? entry : null));
+  } catch (err) {
+    console.warn('[IFC Cache] Scene snapshot removal failed:', err);
+    return false;
   }
 }

@@ -4,9 +4,13 @@
 
 /**
  * Quantity extractor - extracts IfcElementQuantity sets and their values
+ *
+ * @deprecated Legacy eager `ParseResult` helper. Use
+ * `extractQuantitiesOnDemand(store, expressId)` with `parseColumnar()`.
  */
 
 import type { IfcEntity } from './types.js';
+import { createLogger, yieldForPaint } from '@ifc-lite/data';
 
 export interface QuantitySet {
   expressId: number;
@@ -24,7 +28,7 @@ export interface QuantityValue {
   formula?: string;
 }
 
-export type QuantityValueType = 'length' | 'area' | 'volume' | 'count' | 'weight' | 'time';
+type QuantityValueType = 'length' | 'area' | 'volume' | 'count' | 'weight' | 'time';
 
 // Map IFC type names to our quantity types
 const QUANTITY_TYPE_MAP: Record<string, QuantityValueType> = {
@@ -35,6 +39,8 @@ const QUANTITY_TYPE_MAP: Record<string, QuantityValueType> = {
   'IFCQUANTITYWEIGHT': 'weight',
   'IFCQUANTITYTIME': 'time',
 };
+
+const quantityLog = createLogger('QuantityExtractor');
 
 export class QuantityExtractor {
   private entities: Map<number, IfcEntity>;
@@ -69,12 +75,12 @@ export class QuantityExtractor {
       processed++;
       // Yield to event loop every 2000 entities to prevent blocking
       if (processed % 2000 === 0) {
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await yieldForPaint();
       }
     }
 
-    console.log(`[QuantityExtractor] Found ${elementQuantityCount} IfcElementQuantity entities`);
-    console.log(`[QuantityExtractor] Extracted ${quantitySets.size} quantity sets with ${quantityValueCount} total quantities`);
+    quantityLog.debug(`Found ${elementQuantityCount} IfcElementQuantity entities`);
+    quantityLog.debug(`Extracted ${quantitySets.size} quantity sets with ${quantityValueCount} total quantities`);
 
     return quantitySets;
   }
@@ -98,7 +104,7 @@ export class QuantityExtractor {
           quantityValueCount += qset.quantities.length;
 
           if (this.debug && quantitySets.size <= 3) {
-            console.log(`[QuantityExtractor] Extracted QuantitySet #${id}:`, {
+            quantityLog.debug(`Extracted QuantitySet #${id}:`, {
               name: qset.name,
               quantities: qset.quantities.length,
               first: qset.quantities[0],
@@ -108,8 +114,8 @@ export class QuantityExtractor {
       }
     }
 
-    console.log(`[QuantityExtractor] Found ${elementQuantityCount} IfcElementQuantity entities`);
-    console.log(`[QuantityExtractor] Extracted ${quantitySets.size} quantity sets with ${quantityValueCount} total quantities`);
+    quantityLog.debug(`Found ${elementQuantityCount} IfcElementQuantity entities`);
+    quantityLog.debug(`Extracted ${quantitySets.size} quantity sets with ${quantityValueCount} total quantities`);
 
     return quantitySets;
   }
@@ -244,7 +250,7 @@ export class QuantityExtractor {
   /**
    * Safely convert a value to string
    */
-  private toString(value: any): string | null {
+  private toString(value: unknown): string | null {
     if (value === null || value === undefined) {
       return null;
     }

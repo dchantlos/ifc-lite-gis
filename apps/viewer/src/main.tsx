@@ -3,25 +3,18 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 /**
- * Application entry point
+ * Application entry point. Everything, including the load-bearing
+ * side-effect import order, lives in `bootstrap.tsx`; a host application
+ * building the viewer from source calls `mountViewer` from its own entry
+ * with options instead of editing this file.
  */
 
-import React from 'react';
-import ReactDOM from 'react-dom/client';
-import esriConfig from '@arcgis/core/config';
-import { App } from './App';
-import './index.css';
-import 'maplibre-gl/dist/maplibre-gl.css';
-import '@arcgis/core/assets/esri/themes/light/main.css';
+// turbo-cache-bust: the OOM'd 2fd153e7 build cached a partial apps/viewer/dist
+// for this viewer:build input hash (built under fat-LTO memory pressure), so
+// every later FULL-TURBO build restored the broken dist → READY-but-404. This
+// content change forces a cache miss so the viewer rebuilds fresh now that
+// thin-LTO removes the OOM. Safe to delete once a clean build is cached.
 
-// Pin @arcgis/core's runtime assets to the Esri CDN so the deployed
-// production bundle doesn't depend on its own assets being copied to
-// the GitHub Pages base path. Matches the installed @arcgis/core
-// major (5.x ≈ JS API 4.34).
-esriConfig.assetsPath = 'https://js.arcgis.com/4.34/@arcgis/core/assets';
+import { mountViewer } from './bootstrap';
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>
-);
+mountViewer(document.getElementById('root')!);

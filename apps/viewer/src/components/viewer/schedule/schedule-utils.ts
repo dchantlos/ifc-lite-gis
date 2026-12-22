@@ -7,9 +7,9 @@
  * task-tree flattener that feeds the virtualized list.
  */
 
-import type { ScheduleExtraction, ScheduleTaskInfo } from '@ifc-lite/parser';
+import type { ScheduleExtraction, ScheduleTaskInfo, WorkScheduleInfo } from '@ifc-lite/parser';
+import { deterministicGlobalId, serializeScheduleToStep } from '@ifc-lite/parser';
 import type { GanttTimeScale } from '@/store';
-import { taskStartEpoch, taskFinishEpoch } from '@/store';
 
 export interface FlattenedTask {
   task: ScheduleTaskInfo;
@@ -18,75 +18,168 @@ export interface FlattenedTask {
   expanded: boolean;
 }
 
+/** Calendar-only refreshes must not replace an edited/generated task graph. */
+export function shouldApplyExtractedSchedule(
+  extraction: ScheduleExtraction,
+  hasPendingSchedule: boolean,
+): boolean {
+  if (!extraction.hasSchedule) return false;
+  const hasTaskData = extraction.tasks.length > 0
+    || extraction.workSchedules.length > 0
+    || extraction.sequences.length > 0;
+  return !hasPendingSchedule || hasTaskData;
+}
+
+interface ScheduleTaskScope {
+  readonly taskByGlobalId: ReadonlyMap<string, ScheduleTaskInfo>;
+  readonly memberGlobalIds: ReadonlySet<string>;
+  readonly explicitOrAncestorGlobalIds: ReadonlySet<string>;
+  isTaskVisible(task: ScheduleTaskInfo): boolean;
+  getVisibleChildren(task: ScheduleTaskInfo): ScheduleTaskInfo[];
+}
+
+function collectReachable(seeds: Iterable<string>, next: (gid: string) => Iterable<string>): Set<string> {
+  const reached = new Set(seeds);
+  const queue = [...reached];
+  for (let i = 0; i < queue.length; i++) {
+    for (const id of next(queue[i])) { if (!reached.has(id)) { reached.add(id); queue.push(id); } }
+  }
+  return reached;
+}
+
 /**
- * Flatten a task tree into the display order used by the Gantt list,
- * honoring the current expanded set. Tasks without parents are treated as
- * roots; each root and its expanded descendants appear in depth-first order.
+ * Precompute O(V + E) schedule scope shared by `flattenTaskTree` and 3D task
+ * selection. Duplicate `globalId`s resolve to last-write `taskByGlobalId`.
  */
-export function flattenTaskTree(
-  data: ScheduleExtraction | null,
-  expanded: Set<string>,
-  filterScheduleGlobalId?: string,
-): FlattenedTask[] {
-  if (!data) return [];
+export function buildScheduleTaskScope(data: ScheduleExtraction, filterScheduleGlobalId?: string | null): ScheduleTaskScope {
+  const scheduleId = filterScheduleGlobalId || undefined;
   const taskByGlobalId = new Map<string, ScheduleTaskInfo>();
   for (const t of data.tasks) taskByGlobalId.set(t.globalId, t);
-
-  /**
-   * A task is in-scope when no schedule filter is active, or when it (or any
-   * descendant) is controlled by the filter. Ancestors pass through so the
-   * expand/collapse chain stays visible even when only a leaf matches.
-   */
-  const isVisibleForSchedule = (task: ScheduleTaskInfo): boolean => (
-    !filterScheduleGlobalId
-    || task.controllingScheduleGlobalIds.includes(filterScheduleGlobalId)
-    || descendantsInSchedule(task, taskByGlobalId, filterScheduleGlobalId)
-  );
-
-  const result: FlattenedTask[] = [];
-  const roots = data.tasks.filter(t => !t.parentGlobalId);
-  const filteredRoots = roots.filter(isVisibleForSchedule);
-
-  const visit = (task: ScheduleTaskInfo, depth: number) => {
-    const hasChildren = task.childGlobalIds.length > 0;
-    const isExpanded = expanded.has(task.globalId);
-    result.push({ task, depth, hasChildren, expanded: isExpanded });
-    if (hasChildren && isExpanded) {
+  let explicitOrAncestorGlobalIds: Set<string>;
+  let memberGlobalIds: Set<string>;
+  if (!scheduleId) {
+    explicitOrAncestorGlobalIds = memberGlobalIds = new Set(taskByGlobalId.keys());
+  } else {
+    const parentsByChild = new Map<string, string[]>();
+    const explicitSeeds = new Set<string>();
+    for (const task of taskByGlobalId.values()) {
+      if (task.controllingScheduleGlobalIds.includes(scheduleId)) explicitSeeds.add(task.globalId);
       for (const childGid of task.childGlobalIds) {
-        const child = taskByGlobalId.get(childGid);
-        // Reuse the same predicate so out-of-scope descendants don't leak
-        // through an in-scope ancestor.
-        if (child && isVisibleForSchedule(child)) visit(child, depth + 1);
+        if (!taskByGlobalId.has(childGid)) continue;
+        const parents = parentsByChild.get(childGid);
+        if (parents) parents.push(task.globalId); else parentsByChild.set(childGid, [task.globalId]);
+      }
+    }
+    explicitOrAncestorGlobalIds = collectReachable(explicitSeeds, gid => parentsByChild.get(gid) ?? []);
+    memberGlobalIds = collectReachable(explicitSeeds, gid =>
+      (taskByGlobalId.get(gid)?.childGlobalIds ?? [])
+        .filter(c => taskByGlobalId.get(c)?.controllingScheduleGlobalIds.length === 0));
+  }
+  return {
+    taskByGlobalId, memberGlobalIds, explicitOrAncestorGlobalIds,
+    isTaskVisible: (task) => explicitOrAncestorGlobalIds.has(task.globalId) || memberGlobalIds.has(task.globalId),
+    getVisibleChildren: (task) => {
+      const canonical = taskByGlobalId.get(task.globalId);
+      if (!canonical) return [];
+      const inSchedule = !scheduleId || memberGlobalIds.has(canonical.globalId);
+      return canonical.childGlobalIds.map(id => taskByGlobalId.get(id)).filter((child): child is ScheduleTaskInfo =>
+        Boolean(child && (!scheduleId || explicitOrAncestorGlobalIds.has(child.globalId)
+          || (inSchedule && child.controllingScheduleGlobalIds.length === 0))));
+    },
+  };
+}
+
+/**
+ * Flatten a task tree into Gantt display order via iterative, bounded walks.
+ * Precomputed scope membership keeps cycles and diamonds order-independent
+ * while honoring collapsed rows and normal tree ordering.
+ */
+export function flattenTaskTree(data: ScheduleExtraction | null, expanded: Set<string>, filterScheduleGlobalId?: string): FlattenedTask[] {
+  if (!data || data.tasks.length === 0) return [];
+  const scheduleId = filterScheduleGlobalId || undefined;
+  const scope = buildScheduleTaskScope(data, scheduleId);
+  const { taskByGlobalId, explicitOrAncestorGlobalIds } = scope;
+  const tasks = [...taskByGlobalId.values()];
+  const getChildren = scope.getVisibleChildren;
+  const result: FlattenedTask[] = [];
+  const visited = new Set<string>();
+  const reachable = new Set<string>();
+  const emitRoot = (rootTask: ScheduleTaskInfo) => {
+    for (const id of collectReachable([rootTask.globalId], k =>
+      getChildren(taskByGlobalId.get(k)!).map(c => c.globalId).filter(c => !reachable.has(c)))) reachable.add(id);
+    const stack: Array<[ScheduleTaskInfo, number]> = [[rootTask, 0]];
+    while (stack.length > 0) {
+      const [task, depth] = stack.pop()!;
+      if (visited.has(task.globalId)) continue;
+      visited.add(task.globalId);
+      const visibleChildren = getChildren(task);
+      const hasChildren = visibleChildren.length > 0;
+      const isExpanded = expanded.has(task.globalId);
+      result.push({ task, depth, hasChildren, expanded: isExpanded });
+      if (!hasChildren || !isExpanded) continue;
+      for (let i = visibleChildren.length - 1; i >= 0; i--) {
+        if (!visited.has(visibleChildren[i].globalId)) stack.push([visibleChildren[i], depth + 1]);
       }
     }
   };
-  for (const root of filteredRoots) visit(root, 0);
-
-  // Tasks that are not reachable through IfcRelNests from any root — append
-  // at depth 0 so they're not orphaned. Apply the same predicate so the
-  // schedule filter is respected.
-  const seen = new Set(result.map(r => r.task.globalId));
-  for (const task of data.tasks) {
-    if (seen.has(task.globalId)) continue;
-    if (!isVisibleForSchedule(task)) continue;
-    result.push({ task, depth: 0, hasChildren: false, expanded: false });
+  const unreached = () => tasks.filter(t => !reachable.has(t.globalId) && explicitOrAncestorGlobalIds.has(t.globalId));
+  for (const t of tasks) {
+    if (!t.parentGlobalId && !reachable.has(t.globalId) && explicitOrAncestorGlobalIds.has(t.globalId)) emitRoot(t);
   }
+  const pending = unreached();
+  if (pending.length === 0) return result;
+  const visibleParents = new Map<string, string[]>();
+  for (const t of tasks) {
+    if (!scope.isTaskVisible(t)) continue;
+    for (const c of getChildren(t)) {
+      if (c.globalId === t.globalId) continue;
+      const p = visibleParents.get(c.globalId);
+      if (p) p.push(t.globalId); else visibleParents.set(c.globalId, [t.globalId]);
+    }
+  }
+  for (const t of pending) { if (!reachable.has(t.globalId) && !visibleParents.has(t.globalId)) emitRoot(t); }
+  const remaining = unreached();
+  if (remaining.length === 0) return result;
 
+  // Iterative Kosaraju: pick one deterministic root per source SCC of rootless cycles.
+  const remainingSet = new Set(remaining.map(t => t.globalId));
+  const seen = new Set<string>();
+  const finish: string[] = [];
+  for (const t of remaining) {
+    if (seen.has(t.globalId)) continue;
+    const stack: Array<[string, boolean]> = [[t.globalId, false]];
+    while (stack.length > 0) {
+      const [id, done] = stack.pop()!;
+      if (done) { finish.push(id); continue; }
+      if (seen.has(id)) continue;
+      seen.add(id);
+      stack.push([id, true]);
+      for (const c of getChildren(taskByGlobalId.get(id)!)) {
+        if (remainingSet.has(c.globalId) && !seen.has(c.globalId)) stack.push([c.globalId, false]);
+      }
+    }
+  }
+  const taskIndex = new Map(tasks.map((t, i) => [t.globalId, i]));
+  const rank = (t: ScheduleTaskInfo) => !scheduleId ? 0
+    : t.controllingScheduleGlobalIds.includes(scheduleId) ? 0 : scope.memberGlobalIds.has(t.globalId) ? 1 : 2;
+  const covered = new Set<string>();
+  const cycleRoots: ScheduleTaskInfo[] = [];
+  for (let i = finish.length - 1; i >= 0; i--) {
+    const start = finish[i];
+    if (covered.has(start)) continue;
+    let best = taskByGlobalId.get(start)!;
+    for (const id of collectReachable([start], k => (visibleParents.get(k) ?? []).filter(p => remainingSet.has(p) && !covered.has(p)))) {
+      const cand = taskByGlobalId.get(id)!;
+      const d = rank(cand) - rank(best);
+      if (d < 0 || (d === 0 && taskIndex.get(id)! < taskIndex.get(best.globalId)!)) best = cand;
+    }
+    cycleRoots.push(best);
+    for (const id of collectReachable([best.globalId], k =>
+      getChildren(taskByGlobalId.get(k)!).map(c => c.globalId).filter(c => remainingSet.has(c) && !covered.has(c)))) covered.add(id);
+  }
+  cycleRoots.sort((a, b) => taskIndex.get(a.globalId)! - taskIndex.get(b.globalId)!);
+  for (const root of cycleRoots) { if (!reachable.has(root.globalId)) emitRoot(root); }
   return result;
-}
-
-function descendantsInSchedule(
-  task: ScheduleTaskInfo,
-  index: Map<string, ScheduleTaskInfo>,
-  scheduleGid: string,
-): boolean {
-  for (const childGid of task.childGlobalIds) {
-    const child = index.get(childGid);
-    if (!child) continue;
-    if (child.controllingScheduleGlobalIds.includes(scheduleGid)) return true;
-    if (descendantsInSchedule(child, index, scheduleGid)) return true;
-  }
-  return false;
 }
 
 /**
@@ -168,6 +261,26 @@ export function formatTickLabel(t: number, scale: GanttTimeScale): string {
   }
 }
 
+/** Move a keyboard seek by elapsed hours or a local calendar day/month/year. */
+export function advanceCalendarTime(time: number, scale: GanttTimeScale, step: number): number {
+  const date = new Date(time);
+  switch (scale) {
+    case 'hour': return time + step * 3_600_000;
+    case 'day': date.setDate(date.getDate() + step); break;
+    case 'week': date.setDate(date.getDate() + step * 7); break;
+    case 'month':
+    case 'year': {
+      const day = date.getDate();
+      date.setDate(1);
+      if (scale === 'month') date.setMonth(date.getMonth() + step);
+      else date.setFullYear(date.getFullYear() + step);
+      date.setDate(Math.min(day, new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate()));
+      break;
+    }
+  }
+  return date.getTime();
+}
+
 export function formatDateTime(t: number | undefined): string {
   if (t === undefined) return '—';
   const d = new Date(t);
@@ -184,28 +297,78 @@ export function timeToX(t: number, start: number, end: number, pixelWidth: numbe
 }
 
 /**
- * Utility for task bars — returns their horizontal start/width in pixels.
+ * Produce a short "5d" / "3h" / "2w" label from an ISO 8601 duration string.
  */
-export function taskBarGeometry(
-  task: ScheduleTaskInfo,
-  rangeStart: number,
-  rangeEnd: number,
-  pixelWidth: number,
-): { x: number; width: number } | null {
-  const start = taskStartEpoch(task);
-  const finish = taskFinishEpoch(task);
-  if (start === undefined || finish === undefined) return null;
-  const x = timeToX(start, rangeStart, rangeEnd, pixelWidth);
-  const x2 = timeToX(finish, rangeStart, rangeEnd, pixelWidth);
-  // Milestones have zero width — render as a diamond 10px wide; other tasks
-  // get at least 2px so they don't disappear at very wide zoom-outs.
-  const width = Math.max(task.isMilestone ? 0 : 2, x2 - x);
-  return { x, width };
+/**
+ * Build a standalone `IfcWorkPlan` container to add alongside a generated
+ * `IfcWorkSchedule`, grouping it via `childScheduleGlobalIds`.
+ *
+ * `schedule-extractor.ts` now resolves an `IfcWorkPlan` nesting an
+ * `IfcWorkSchedule` on both relations the schema allows (`IfcRelNests` and
+ * `IfcRelAssignsToControl`), and `schedule-serializer.ts` emits `IFCRELNESTS`
+ * for any plan whose `childScheduleGlobalIds` is non-empty — so the grouping
+ * this builds here now round-trips instead of being silently dropped.
+ *
+ * `scheduleGlobalIds` is always assigned into `childScheduleGlobalIds` as an
+ * array, never left `undefined`, matching the extractor's own convention
+ * (`schedule-extractor.ts`'s Pass 4): this function is a full producer of a
+ * `WorkScheduleInfo`, so it always knows definitively whether the plan has
+ * schedules to group, the same way the extractor always knows once a file
+ * has been walked. An empty array here means "deliberately grouped
+ * nothing", not "grouping wasn't attempted" — there is no "not checked"
+ * state for a plan this function constructs from scratch.
+ */
+export function buildWorkPlanInfo(
+  seed: string,
+  name: string,
+  scheduleGlobalIds: string[] = [],
+): WorkScheduleInfo {
+  return {
+    expressId: 0,
+    globalId: deterministicGlobalId(`gen-workplan|${seed}`),
+    kind: 'WorkPlan',
+    name,
+    taskGlobalIds: [],
+    childScheduleGlobalIds: [...new Set(scheduleGlobalIds.filter(Boolean))],
+  };
 }
 
 /**
- * Produce a short "5d" / "3h" / "2w" label from an ISO 8601 duration string.
+ * Debug dump of a just-generated schedule — the extraction (tasks + work
+ * schedules + sequences) *and* the STEP lines the serializer will emit when
+ * the file is exported. Called from `GenerateScheduleDialog`'s submit
+ * handler; safe to keep in production — runs only on user-initiated
+ * generation and only logs to console.
  */
+export function logGeneratedScheduleDebug(extraction: ScheduleExtraction, options: unknown): void {
+  try {
+    const stepPreview = serializeScheduleToStep(extraction, {
+      // These IDs don't matter for inspection — the export adapter remaps
+      // them to the host file's ID space at injection time.
+      nextId: 1_000_000,
+    });
+    console.groupCollapsed(
+      `%c[IfcTask] Generated schedule — ${extraction.tasks.length} task(s), ${stepPreview.lines.length} STEP line(s)`,
+      'color:#6ea2ff;font-weight:bold',
+    );
+    console.log('options', options);
+    console.log('workSchedules', extraction.workSchedules);
+    console.log('tasks', extraction.tasks);
+    console.log('sequences', extraction.sequences);
+    console.log('stats', stepPreview.stats);
+    console.log('STEP preview (first 50 lines):');
+    for (const line of stepPreview.lines.slice(0, 50)) console.log(line);
+    if (stepPreview.lines.length > 50) {
+      console.log(`… ${stepPreview.lines.length - 50} more line(s). Full STEP:`);
+      console.log(stepPreview.lines.join('\n'));
+    }
+    console.log('raw extraction (JSON)', JSON.stringify(extraction, null, 2));
+    console.groupEnd();
+  } catch (err) {
+    console.warn('[IfcTask] Debug log failed (non-fatal):', err);
+  }
+}
+
 export function formatDurationShort(iso: string | undefined): string {
   if (!iso) return '—';
   const m = iso.match(/^P(?:(\d+(?:\.\d+)?)Y)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)W)?(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$/);

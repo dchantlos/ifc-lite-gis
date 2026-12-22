@@ -23,8 +23,11 @@
 import type { StateCreator } from 'zustand';
 import type { Tier1Index } from '@/lib/search/tier1-index';
 import type { SearchResult, MatchField } from '@/lib/search/tier0-scan';
-import type { FilterRule, Combinator } from '@/lib/search/filter-rules';
-import type { FilterSchema, PsetQtoSchema } from '@/lib/search/filter-schema';
+import type { CapturedEntityScope, FilterRule } from '@ifc-lite/rules';
+import { emptyFilterGroup, type FilterGroup } from '@ifc-lite/rules';
+import type { FilterSchema, PsetQtoSchema, FilterValueSchema } from '@/lib/search/filter-schema';
+import type { IfcDataStore } from '@ifc-lite/parser';
+import { clampGroupIndex, createFilterGroupActions } from './searchSlice.filterGroups.js';
 
 /** Index lifecycle state for a single model. */
 export type Tier1IndexStatus = 'pending' | 'building' | 'ready' | 'error';
@@ -37,6 +40,8 @@ export interface Tier1IndexRecord {
   progress?: number;
   /** Diagnostic message when status === 'error'. */
   error?: string;
+  /** What this record was built (or is building) from: its store's entity table. A store replaced under the same id rebuilds. */
+  source?: object;
 }
 
 /**
@@ -60,6 +65,10 @@ export interface SearchVimCycleState {
  */
 export type SearchFieldFilter = MatchField | 'all';
 
+/** Which tab the advanced modal renders. Lets callers (e.g. the inline
+ *  filter button) open straight to the Filter builder. */
+export type SearchModalTab = 'search' | 'filter' | 'libraries';
+
 /**
  * Tabular result from a Filter run. Flat snapshot so the modal can
  * re-render rows without holding live evaluator state.
@@ -71,18 +80,24 @@ export interface SearchFilterResult {
 }
 
 /**
- * Unified filter state — chip rules + AND/OR + result cap. Drives the
- * path-B evaluator in `lib/search/filter-evaluate.ts`.
+ * Unified filter state — OR-of-AND filter groups + result cap. Drives the
+ * path-B evaluator in `@ifc-lite/rules's filter-evaluate.ts`
+ * (`evaluateFilterGroupsFederated`).
+ *
+ * `groups` is never empty: the builder always has an "active" group to add
+ * rules into, so a filter with nothing typed yet is one group with zero
+ * rules, not zero groups (#4904). `+` in the selector field, or the "Add
+ * group" button in the builder, appends another group; groups OR together.
  */
 export interface SearchFilterStateValue {
-  rules: FilterRule[];
-  combinator: Combinator;
+  capturedScope?: CapturedEntityScope;
+  groups: FilterGroup[];
   /** Result cap. `0` = no cap (evaluator's internal default applies). */
   limit: number;
 }
 
 export function emptyFilterState(): SearchFilterStateValue {
-  return { rules: [], combinator: 'AND', limit: 500 };
+  return { groups: [emptyFilterGroup()], limit: 500 };
 }
 
 /**
@@ -92,8 +107,14 @@ export function emptyFilterState(): SearchFilterStateValue {
 export interface FilterSchemaCacheEntry {
   /** Cheap pass — storeys + ifcTypes. Always populated when entry exists. */
   basic: FilterSchema;
+  /** Source and edit revision that all three cached passes describe. */
+  sourceStore?: IfcDataStore;
+  mutationVersion?: number;
   /** Expensive pass — pset / qto names. Lazy; null until first request. */
   psetQto: PsetQtoSchema | null;
+  /** Expensive pass — distinct material / classification / property values
+   *  for chip value suggestions. Lazy; null until first request. */
+  values: FilterValueSchema | null;
 }
 
 export interface SearchSlice {
@@ -109,6 +130,8 @@ export interface SearchSlice {
   searchVimCycle: SearchVimCycleState | null;
   /** Advanced search modal (⌘⇧F) is open. */
   searchModalOpen: boolean;
+  /** Which tab the advanced modal shows. Remembered across opens. */
+  searchModalTab: SearchModalTab;
   /** Field chip filter active inside the modal. Defaults to 'all'. */
   searchFieldFilter: SearchFieldFilter;
   /** Per-modelId include filter inside the modal. `null` means all models included. */
@@ -120,8 +143,19 @@ export interface SearchSlice {
   searchFilterRunning: boolean;
   /** Latest Filter error message — set when the evaluator throws. */
   searchFilterError: string | null;
-  /** Filter rule state — chip rules, combinator, limit. */
+  /** Filter rule state — OR-of-AND groups, limit. */
   searchFilter: SearchFilterStateValue;
+  /** Which `searchFilter.groups` index the builder UI's rule list, AND/OR
+   *  toggle and add/remove-rule actions target. Clamped into range whenever
+   *  a group is removed or the whole filter state is replaced. */
+  searchFilterActiveGroup: number;
+  /**
+   * Set when a rule is pushed into the Filter from outside the modal
+   * (e.g. clicking a Hierarchy node). The Filter panel watches this and
+   * runs automatically on its next mount/render so the user sees results
+   * without pressing Run. Cleared by the panel once it kicks off a run.
+   */
+  searchFilterAutoRunPending: boolean;
   /** Per-model filter-schema cache (lazy). */
   searchFilterSchema: Map<string, FilterSchemaCacheEntry>;
 
@@ -130,7 +164,15 @@ export interface SearchSlice {
   setSearchHighlightIndex: (index: number) => void;
   /** Convenience: close popover and reset highlight (preserves query). */
   closeSearch: () => void;
-  /** Convenience: clear query and close popover. */
+  /**
+   * Convenience: clear query and close popover.
+   *
+   * A STRICT SUBSET of `searchTeardown` (`searchSlice.teardown.ts`), and
+   * deliberately not folded into it: this is the Esc / clear-button path on
+   * the inline field, and it must not throw away the modal's filter rules,
+   * its chip filters or the per-model Tier-1 indexes. A session reset does
+   * clear all of those; pressing Esc does not.
+   */
   resetSearch: () => void;
 
   /** Replace (or insert) the index record for a model. */
@@ -147,6 +189,7 @@ export interface SearchSlice {
 
   setSearchModalOpen: (open: boolean) => void;
   toggleSearchModal: () => void;
+  setSearchModalTab: (tab: SearchModalTab) => void;
   setSearchFieldFilter: (filter: SearchFieldFilter) => void;
   /** Toggle a model in/out of the include filter. If the filter is null,
    *  the first toggle materialises it as "all models except this one". */
@@ -164,19 +207,35 @@ export interface SearchSlice {
   setSearchFilterError: (error: string | null) => void;
 
   // ── Filter-rule actions ───────────────────────────────────────────
-  /** Replace the whole filter state — used by Reset and preset loading. */
+  /** Replace the whole filter state — used by Reset and preset loading.
+   *  Clamps the active group index into the new state's range. */
   setSearchFilter: (state: SearchFilterStateValue) => void;
-  setFilterCombinator: (combinator: Combinator) => void;
+  /** Arm/disarm the "auto-run on next Filter render" flag. */
+  setSearchFilterAutoRunPending: (pending: boolean) => void;
   setFilterLimit: (limit: number) => void;
+  /** Add a rule to the ACTIVE group. */
   addFilterRule: (rule: FilterRule) => void;
+  /** Update rule `index` within the ACTIVE group. */
   updateFilterRule: (index: number, rule: FilterRule) => void;
+  /** Remove rule `index` from the ACTIVE group. */
   removeFilterRule: (index: number) => void;
-  /** Drop every rule but keep combinator + limit. */
+  /** Drop every rule in the ACTIVE group but keep its combinator, the other
+   *  groups, and the limit. */
   clearFilterRules: () => void;
+  /** Drop EVERY group back to one empty AND group — what a caller with no
+   *  per-group UI context (the inline toolbar's "Clear filters") uses. */
+  clearAllFilterGroups: () => void;
+  /** Switch which group the rule-editing actions above target. `FilterGroupEditor.tsx`
+   *  (#5138 PR 5) owns adding/removing groups itself, through its controlled
+   *  `onChange` updater — this store only tracks which one is active. */
+  setActiveFilterGroup: (index: number) => void;
 
   // ── Schema cache actions ──────────────────────────────────────────
-  setFilterSchema: (modelId: string, basic: FilterSchema) => void;
+  setFilterSchema: (modelId: string, basic: FilterSchema, context?: {
+    sourceStore: IfcDataStore; mutationVersion: number;
+  }) => void;
   setFilterPsetQtoSchema: (modelId: string, psetQto: PsetQtoSchema) => void;
+  setFilterValueSchema: (modelId: string, values: FilterValueSchema) => void;
   removeFilterSchema: (modelId: string) => void;
 }
 
@@ -187,12 +246,15 @@ export const createSearchSlice: StateCreator<SearchSlice, [], [], SearchSlice> =
   searchIndexes: new Map(),
   searchVimCycle: null,
   searchModalOpen: false,
+  searchModalTab: 'search',
   searchFieldFilter: 'all',
   searchModelFilter: null,
   searchFilterResult: null,
   searchFilterRunning: false,
   searchFilterError: null,
   searchFilter: emptyFilterState(),
+  searchFilterActiveGroup: 0,
+  searchFilterAutoRunPending: false,
   searchFilterSchema: new Map(),
 
   // Typing or programmatically changing the query breaks out of vim cycle —
@@ -239,6 +301,7 @@ export const createSearchSlice: StateCreator<SearchSlice, [], [], SearchSlice> =
 
   setSearchModalOpen: (searchModalOpen) => set({ searchModalOpen }),
   toggleSearchModal: () => set((state) => ({ searchModalOpen: !state.searchModalOpen })),
+  setSearchModalTab: (searchModalTab) => set({ searchModalTab }),
   setSearchFieldFilter: (searchFieldFilter) => set({ searchFieldFilter }),
 
   toggleSearchModelFilter: (modelId, availableModelIds) =>
@@ -275,48 +338,33 @@ export const createSearchSlice: StateCreator<SearchSlice, [], [], SearchSlice> =
   setSearchFilterResult: (searchFilterResult) => set({ searchFilterResult, searchFilterError: null }),
   setSearchFilterError: (searchFilterError) => set({ searchFilterError }),
 
-  setSearchFilter: (searchFilter) => set({ searchFilter }),
+  setSearchFilter: (searchFilter) =>
+    set((state) => ({
+      searchFilter,
+      searchFilterActiveGroup: clampGroupIndex(state.searchFilterActiveGroup, searchFilter.groups.length),
+    })),
 
-  setFilterCombinator: (combinator) =>
-    set((state) => ({ searchFilter: { ...state.searchFilter, combinator } })),
+  setSearchFilterAutoRunPending: (searchFilterAutoRunPending) =>
+    set({ searchFilterAutoRunPending }),
 
   setFilterLimit: (limit) =>
     set((state) => ({ searchFilter: { ...state.searchFilter, limit } })),
 
-  addFilterRule: (rule) =>
-    set((state) => ({
-      searchFilter: {
-        ...state.searchFilter,
-        rules: [...state.searchFilter.rules, rule],
-      },
-    })),
+  // Group-aware rule/combinator/group actions — see searchSlice.filterGroups.ts.
+  ...createFilterGroupActions(set),
 
-  updateFilterRule: (index, rule) =>
-    set((state) => {
-      const rules = state.searchFilter.rules;
-      if (index < 0 || index >= rules.length) return {};
-      const next = rules.slice();
-      next[index] = rule;
-      return { searchFilter: { ...state.searchFilter, rules: next } };
-    }),
-
-  removeFilterRule: (index) =>
-    set((state) => {
-      const rules = state.searchFilter.rules;
-      if (index < 0 || index >= rules.length) return {};
-      const next = rules.slice();
-      next.splice(index, 1);
-      return { searchFilter: { ...state.searchFilter, rules: next } };
-    }),
-
-  clearFilterRules: () =>
-    set((state) => ({ searchFilter: { ...state.searchFilter, rules: [] } })),
-
-  setFilterSchema: (modelId, basic) =>
+  setFilterSchema: (modelId, basic, context) =>
     set((state) => {
       const next = new Map(state.searchFilterSchema);
       const existing = next.get(modelId);
-      next.set(modelId, { basic, psetQto: existing?.psetQto ?? null });
+      const sameSource = existing?.sourceStore === context?.sourceStore
+        && existing?.mutationVersion === context?.mutationVersion;
+      next.set(modelId, {
+        basic,
+        ...context,
+        psetQto: sameSource ? existing?.psetQto ?? null : null,
+        values: sameSource ? existing?.values ?? null : null,
+      });
       return { searchFilterSchema: next };
     }),
 
@@ -327,7 +375,16 @@ export const createSearchSlice: StateCreator<SearchSlice, [], [], SearchSlice> =
       // Only meaningful once a basic schema has been set — the modal
       // calls discoverFilterSchema first then queues the heavy pass.
       if (!existing) return {};
-      next.set(modelId, { basic: existing.basic, psetQto });
+      next.set(modelId, { ...existing, psetQto });
+      return { searchFilterSchema: next };
+    }),
+
+  setFilterValueSchema: (modelId, values) =>
+    set((state) => {
+      const next = new Map(state.searchFilterSchema);
+      const existing = next.get(modelId);
+      if (!existing) return {};
+      next.set(modelId, { ...existing, values });
       return { searchFilterSchema: next };
     }),
 

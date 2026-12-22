@@ -12,31 +12,46 @@
 
 import type { LensDataProvider, PropertySetInfo, ClassificationInfo } from '@ifc-lite/lens';
 import type { IfcDataStore } from '@ifc-lite/parser';
+import type { MutablePropertyView } from '@ifc-lite/mutations';
+import { RelationshipType } from '@ifc-lite/data';
 import {
   extractEntityAttributesOnDemand,
-  extractQuantitiesOnDemand,
+  extractTypePropertiesOnDemand,
+  extractTypeQuantitiesOnDemand,
   extractClassificationsOnDemand,
   extractMaterialsOnDemand,
+  extractAllMaterialsOnDemand,
+  mergeInheritedPropertySets,
+  mergeInheritedQuantitySets,
 } from '@ifc-lite/parser';
+import { resolveCapturedEntityScope, resolveEntityPredefinedType } from '@ifc-lite/rules';
+import { lensMaterialNames } from '@ifc-lite/rules';
+import {
+  ownPropertySetsFor,
+  typePropertySetsFor,
+  quantitySetsFor,
+  mutatedAttributeValue,
+} from '@ifc-lite/rules';
 import { toGlobalIdFromModels } from '@/store/globalId';
 import type { FederatedModel } from '@/store/types';
+import { computeMaxExpressId, effectiveRows, resolveGlobalId, type ModelEntry, type ModelRef } from './adapter-entities.js';
+import { effectiveGroupIds, effectiveGroupRecord, effectiveGroups, type EffectiveGroups } from './adapter-groups.js';
 
-interface ModelEntry {
-  id: string;
-  ifcDataStore: IfcDataStore;
-  idOffset: number;
-  maxExpressId: number;
-}
-
-/** Scan entity array to find the actual maximum expressId */
-function computeMaxExpressId(dataStore: IfcDataStore): number {
-  const entities = dataStore.entities;
-  if (!entities || entities.count === 0) return 0;
-  let max = 0;
-  for (let i = 0; i < entities.count; i++) {
-    if (entities.expressId[i] > max) max = entities.expressId[i];
-  }
-  return max;
+/** `expressId`'s type-inherited psets, mutation-aware (#5207); mirrors
+ *  `filter-evaluate.ts`'s `getInheritedTypePsets`. */
+function resolveTypePropertySets(
+  store: IfcDataStore,
+  expressId: number,
+  mutationView: MutablePropertyView | undefined,
+): PropertySetInfo[] {
+  if (!store.relationships) return [];
+  const typeIds = store.relationships.getRelated(expressId, RelationshipType.DefinesByType, 'inverse');
+  if (typeIds.length === 0) return [];
+  const typeId = typeIds[0];
+  const base = (store.source && store.source.length > 0
+    ? extractTypePropertiesOnDemand(store, expressId)?.properties ?? []
+    : (store.properties?.getForEntity?.(typeId) ?? [])) as Parameters<typeof typePropertySetsFor>[0];
+  return typePropertySetsFor(base, typeId, mutationView) as PropertySetInfo[];
 }
 
 /**
@@ -44,10 +59,17 @@ function computeMaxExpressId(dataStore: IfcDataStore): number {
  *
  * @param models - Loaded federated models (may be empty in legacy mode)
  * @param legacyDataStore - Single-model data store (fallback)
+ * @param mutationViews - Live per-model overlay, keyed by model id (#5207);
+ *   omitted or missing an entry reads base-only, unchanged from before.
+ * @param resolveRef - The viewer store's `resolveGlobalIdFromModels` callback.
+ *   Live federated callers pass it so overlay-allocated ids above a model's
+ *   parsed range resolve back to that model. Source-only callers may omit it.
  */
 export function createLensDataProvider(
   models: Map<string, FederatedModel>,
   legacyDataStore: IfcDataStore | null,
+  mutationViews?: ReadonlyMap<string, MutablePropertyView>,
+  resolveRef?: (globalId: number) => ModelRef | null,
 ): LensDataProvider {
   // Build a flat array for fast iteration
   const entries: ModelEntry[] = [];
@@ -56,26 +78,48 @@ export function createLensDataProvider(
       if (model.ifcDataStore) {
         entries.push({
           id: model.id,
+          name: model.name,
           ifcDataStore: model.ifcDataStore,
           idOffset: model.idOffset ?? 0,
           maxExpressId: model.maxExpressId ?? 0,
+          mutationView: mutationViews?.get(model.id),
         });
       }
     }
   } else if (legacyDataStore) {
     entries.push({
       id: 'legacy',
+      name: 'Model',
       ifcDataStore: legacyDataStore,
       idOffset: 0,
       maxExpressId: computeMaxExpressId(legacyDataStore),
+      mutationView: mutationViews?.get('legacy'),
     });
   }
 
+  const groupOverlays = new Map<string, EffectiveGroups | null>();
+
+  // Lens evaluation reads several fields inside forEachEntity's callback.
+  // Carry that exact model-local ref through the callback so a million-row
+  // lens does not ask modelSlice to sort the federation for every field read.
+  let current: { entry: ModelEntry; expressId: number } | null = null;
+  let currentGlobalId: number | null = null;
+  const resolve = (globalId: number) => current !== null && currentGlobalId === globalId
+    ? current
+    : resolveGlobalId(globalId, entries, models.size > 0 ? resolveRef : undefined);
+
   return {
+    resolveCapturedScope(scope) {
+      const candidates = resolveCapturedEntityScope(scope, [...models].map(([id, model]) => ({
+        id, filterIdentity: model.sourceFingerprint, sourceContentHash: model.sourceContentHash,
+        store: model.ifcDataStore, mutationView: mutationViews?.get(id),
+      })));
+      return new Set([...candidates].flatMap(([modelId, ids]) => [...ids].map(id => toGlobalIdFromModels(models, modelId, id))));
+    },
     getEntityCount(): number {
       let count = 0;
       for (const entry of entries) {
-        count += entry.ifcDataStore.entities?.count ?? 0;
+        for (const _row of effectiveRows(entry)) count++;
       }
       return count;
     },
@@ -83,19 +127,27 @@ export function createLensDataProvider(
     forEachEntity(callback: (globalId: number, modelId: string) => void): void {
       const models = new Map(entries.map((entry) => [entry.id, { idOffset: entry.idOffset }]));
       for (const entry of entries) {
-        const entities = entry.ifcDataStore.entities;
-        if (!entities) continue;
-        for (let i = 0; i < entities.count; i++) {
-          const expressId = entities.expressId[i];
-          callback(toGlobalIdFromModels(models, entry.id, expressId), entry.id);
+        for (const { expressId } of effectiveRows(entry)) {
+          const globalId = toGlobalIdFromModels(models, entry.id, expressId);
+          currentGlobalId = globalId;
+          if (current === null) {
+            current = { entry, expressId };
+          } else {
+            current.entry = entry;
+            current.expressId = expressId;
+          }
+          callback(globalId, entry.id);
         }
       }
     },
 
     getEntityType(globalId: number): string | undefined {
-      const resolved = resolveGlobalId(globalId, entries);
+      const resolved = resolve(globalId);
       if (!resolved) return undefined;
-      return resolved.entry.ifcDataStore.entities?.getTypeName?.(resolved.expressId);
+      const { mutationView, ifcDataStore } = resolved.entry;
+      return mutationView?.getEntityTypeMutation(resolved.expressId)?.newType
+        ?? mutationView?.getNewEntity(resolved.expressId)?.type
+        ?? ifcDataStore.entities?.getTypeName?.(resolved.expressId);
     },
 
     getPropertyValue(
@@ -103,28 +155,61 @@ export function createLensDataProvider(
       propertySetName: string,
       propertyName: string,
     ): unknown {
-      const resolved = resolveGlobalId(globalId, entries);
+      const resolved = resolve(globalId);
       if (!resolved) return undefined;
-      return resolved.entry.ifcDataStore.properties?.getPropertyValue?.(
-        resolved.expressId,
-        propertySetName,
-        propertyName,
-      );
+      const { ifcDataStore: store, mutationView } = resolved.entry;
+      const id = resolved.expressId;
+      const findValue = (psets: PropertySetInfo[]): unknown => {
+        for (const pset of psets) {
+          if (pset.name !== propertySetName) continue;
+          for (const prop of pset.properties) {
+            if (prop.name === propertyName) return prop.value;
+          }
+        }
+        return undefined;
+      };
+
+      // Mutation-aware (#5207) via filter-evaluate-mutations.ts's
+      // ownPropertySetsFor, which handles both extraction modes internally.
+      if (mutationView || (store.onDemandPropertyMap && store.source?.length > 0)) {
+        const own = findValue(ownPropertySetsFor(store, id, mutationView) as PropertySetInfo[]);
+        if (own !== undefined) return own;
+        // Type-inherited (Pset_*Common is typically on IfcSpaceType/IfcWallType).
+        return findValue(resolveTypePropertySets(store, id, mutationView));
+      }
+
+      return store.properties?.getPropertyValue?.(id, propertySetName, propertyName);
     },
 
     getPropertySets(globalId: number): PropertySetInfo[] {
-      const resolved = resolveGlobalId(globalId, entries);
+      const resolved = resolve(globalId);
       if (!resolved) return [];
-      const psets = resolved.entry.ifcDataStore.properties?.getForEntity?.(resolved.expressId);
+      const { ifcDataStore: store, mutationView } = resolved.entry;
+      const id = resolved.expressId;
+
+      // Properties are extracted lazily — the pre-built table is empty unless
+      // server-parsed, falling back to the eager table when no on-demand map
+      // exists. Mutation-aware (#5207) via ownPropertySetsFor. Instance
+      // properties win per PROPERTY, not per set (#1913).
+      if (mutationView || (store.onDemandPropertyMap && store.source?.length > 0)) {
+        const instancePsets = ownPropertySetsFor(store, id, mutationView) as PropertySetInfo[];
+        return mergeInheritedPropertySets(instancePsets, resolveTypePropertySets(store, id, mutationView));
+      }
+
+      const psets = store.properties?.getForEntity?.(id);
       if (!psets) return [];
       return psets as PropertySetInfo[];
     },
 
     getEntityAttribute(globalId: number, attrName: string): string | undefined {
-      const resolved = resolveGlobalId(globalId, entries);
+      const resolved = resolve(globalId);
       if (!resolved) return undefined;
-      const store = resolved.entry.ifcDataStore;
+      const { ifcDataStore: store, mutationView } = resolved.entry;
       const id = resolved.expressId;
+
+      // Live edit wins (#5207), same lookup filter-evaluate.ts uses.
+      const edited = mutatedAttributeValue(mutationView, id, attrName);
+      if (edited !== undefined) return edited;
 
       // Fast path: columnar attributes stored during initial parse
       switch (attrName) {
@@ -140,6 +225,9 @@ export function createLensDataProvider(
           if (ot) return ot;
           break;
         }
+        case 'PredefinedType':
+          // No columnar accessor — resolve from the source buffer (#1364).
+          return resolveEntityPredefinedType(store, id);
         case 'Tag':
           // Tag is not stored in columnar — always on-demand
           break;
@@ -167,100 +255,121 @@ export function createLensDataProvider(
       qsetName: string,
       quantName: string,
     ): number | string | undefined {
-      const resolved = resolveGlobalId(globalId, entries);
+      const resolved = resolve(globalId);
       if (!resolved) return undefined;
-      const store = resolved.entry.ifcDataStore;
+      const { ifcDataStore: store, mutationView } = resolved.entry;
       const id = resolved.expressId;
-
-      // On-demand quantity extraction
-      if (store.onDemandQuantityMap && store.source?.length > 0) {
-        const qsets = extractQuantitiesOnDemand(store, id);
+      const findIn = (qsets: ReadonlyArray<{ name: string; quantities: ReadonlyArray<{ name: string; value: number | string }> }>) => {
         for (const qset of qsets) {
-          if (qset.name === qsetName) {
-            for (const q of qset.quantities) {
-              if (q.name === quantName) return q.value;
-            }
-          }
-        }
-        return undefined;
-      }
-
-      // Fallback: pre-built quantity tables
-      const qsets = store.quantities?.getForEntity?.(id);
-      if (!qsets) return undefined;
-      for (const qset of qsets) {
-        if (qset.name === qsetName) {
+          if (qset.name !== qsetName) continue;
           for (const q of qset.quantities) {
             if (q.name === quantName) return q.value;
           }
         }
+        return undefined;
+      };
+
+      // Mutation-aware occurrence read (#5207). Type-inherited quantities
+      // stay base-only below: search's own qtysFor has no type-quantity
+      // overlay to mirror, so this doesn't out-run that model.
+      const own = findIn(quantitySetsFor(store, id, mutationView));
+      if (own !== undefined) return own;
+
+      // Type-inherited qsets (Qto_*BaseQuantities is sometimes attached to
+      // the IfcTypeProduct rather than the occurrence) — base-only.
+      if (store.onDemandQuantityMap && store.source?.length > 0) {
+        const typeQtys = extractTypeQuantitiesOnDemand(store, id);
+        return typeQtys ? findIn(typeQtys.quantities) : undefined;
       }
-      return undefined;
+      const typeIds = store.relationships?.getRelated(id, RelationshipType.DefinesByType, 'inverse') ?? [];
+      const typeId = typeIds[0];
+      if (typeId === undefined) return undefined;
+      return findIn(store.quantities?.getForEntity?.(typeId) ?? []);
     },
 
     getClassifications(globalId: number): ClassificationInfo[] {
-      const resolved = resolveGlobalId(globalId, entries);
+      const resolved = resolve(globalId);
       if (!resolved) return [];
       const store = resolved.entry.ifcDataStore;
-      return extractClassificationsOnDemand(store, resolved.expressId);
+      return extractClassificationsOnDemand(store, resolved.expressId, resolved.entry.mutationView);
     },
 
     getQuantitySets(globalId: number): ReadonlyArray<{
       name: string;
       quantities: ReadonlyArray<{ name: string }>;
     }> {
-      const resolved = resolveGlobalId(globalId, entries);
+      const resolved = resolve(globalId);
       if (!resolved) return [];
-      const store = resolved.entry.ifcDataStore;
+      const { ifcDataStore: store, mutationView } = resolved.entry;
       const id = resolved.expressId;
 
-      // On-demand quantity extraction
+      // Occurrence qsets, mutation-aware (#5207); merged with type-inherited
+      // qsets, base-only (see getQuantityValue), occurrence wins per QUANTITY.
+      const instanceQsets = quantitySetsFor(store, id, mutationView) as ReadonlyArray<{ name: string; quantities: ReadonlyArray<{ name: string }> }>;
+      let typeQsets: ReadonlyArray<{ name: string; quantities: ReadonlyArray<{ name: string }> }> = [];
       if (store.onDemandQuantityMap && store.source?.length > 0) {
-        return extractQuantitiesOnDemand(store, id);
+        const typeQtys = extractTypeQuantitiesOnDemand(store, id);
+        typeQsets = (typeQtys?.quantities ?? []) as typeof typeQsets;
+      } else {
+        const typeIds = store.relationships?.getRelated(id, RelationshipType.DefinesByType, 'inverse') ?? [];
+        const typeId = typeIds[0];
+        typeQsets = typeId !== undefined
+          ? (store.quantities?.getForEntity?.(typeId) ?? []) as typeof typeQsets
+          : [];
       }
-
-      // Fallback: pre-built quantity tables
-      const qsets = store.quantities?.getForEntity?.(id);
-      if (!qsets) return [];
-      return qsets as ReadonlyArray<{ name: string; quantities: ReadonlyArray<{ name: string }> }>;
+      return mergeInheritedQuantitySets(instanceQsets, typeQsets);
     },
 
     getMaterialName(globalId: number): string | undefined {
-      const resolved = resolveGlobalId(globalId, entries);
+      const resolved = resolve(globalId);
       if (!resolved) return undefined;
       const store = resolved.entry.ifcDataStore;
-      const info = extractMaterialsOnDemand(store, resolved.expressId);
+      // Primary association only — this accessor is single-valued by contract.
+      // extractMaterialsOnDemand resolves just the primary def (cheaper than
+      // resolving every association and discarding the rest).
+      const info = extractMaterialsOnDemand(store, resolved.expressId, resolved.entry.mutationView);
       if (!info) return undefined;
       // Return the top-level material name, or first layer/constituent name
       if (info.name) return info.name;
       if (info.layers?.length) return info.layers[0].materialName;
       if (info.constituents?.length) return info.constituents[0].materialName;
       if (info.profiles?.length) return info.profiles[0].materialName;
-      if (info.materials?.length) return info.materials[0];
+      if (info.materials?.length) return info.materials[0]?.name;
       return undefined;
     },
+
+    getMaterialNames(globalId: number): string[] {
+      const resolved = resolve(globalId);
+      if (!resolved) return [];
+      const store = resolved.entry.ifcDataStore;
+      // Union across ALL associations (elements may carry several).
+      const seen = new Set<string>();
+      for (const info of extractAllMaterialsOnDemand(store, resolved.expressId, resolved.entry.mutationView)) {
+        for (const n of lensMaterialNames(info)) seen.add(n);
+      }
+      return [...seen];
+    },
+
+    getModelId(globalId: number): string | undefined {
+      const resolved = resolve(globalId);
+      if (!resolved) return undefined;
+      return resolved.entry.id;
+    },
+
+    getModelName(modelId: string): string | undefined {
+      const entry = entries.find(e => e.id === modelId);
+      return entry?.name ?? modelId;
+    },
+
+    getEntityGroups(globalId: number): ReadonlyArray<{ id: number; name?: string; type: string; objectType?: string }> {
+      const resolved = resolve(globalId);
+      if (!resolved) return [];
+      const { ifcDataStore: store, mutationView: view } = resolved.entry;
+      if (!groupOverlays.has(resolved.entry.id)) {
+        groupOverlays.set(resolved.entry.id, effectiveGroups(store, view));
+      }
+      return effectiveGroupIds(store, view, resolved.expressId, groupOverlays.get(resolved.entry.id) ?? null)
+        .map((id) => effectiveGroupRecord(store, view, id));
+    },
   };
-}
-
-/**
- * Resolve a global ID to (entry, local expressId).
- * O(m) where m = model count (typically 1–5).
- * Reuses a single result object to avoid per-call allocation during
- * hot-loop lens evaluation (100k+ calls).
- */
-const _resolved = { entry: null as unknown as ModelEntry, expressId: 0 };
-
-function resolveGlobalId(
-  globalId: number,
-  entries: ModelEntry[],
-): typeof _resolved | null {
-  for (const entry of entries) {
-    const localId = globalId - entry.idOffset;
-    if (localId >= 0 && localId <= entry.maxExpressId) {
-      _resolved.entry = entry;
-      _resolved.expressId = localId;
-      return _resolved;
-    }
-  }
-  return null;
 }

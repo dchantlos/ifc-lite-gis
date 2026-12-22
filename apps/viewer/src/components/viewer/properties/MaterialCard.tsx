@@ -8,35 +8,39 @@
  * constituent sets, and material lists.
  */
 
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { CollapsibleContent } from '@/components/ui/collapsible';
 import { Layers } from 'lucide-react';
 import type { MaterialInfo } from '@ifc-lite/parser';
+import { useTranslation, type TranslationKey } from '@/i18n';
+import { EXPRESS_CATEGORY_ATTRIBUTE, EXPRESS_IS_VENTILATED_ATTRIBUTE, EXPRESS_NAME_ATTRIBUTE } from './express-labels';
+import { formatLocaleNumber } from '@/i18n/intlFormat';
+import { PersistentCollapsible } from './PersistentCollapsible';
+import { associationDisclosureId } from './associationDisclosureId';
+import { INSPECTOR_ROWS, INSPECTOR_SECTION, InspectorRow, InspectorSectionTrigger } from './inspector-ui';
 
-const TYPE_LABELS: Record<string, string> = {
-  Material: 'Material',
-  MaterialLayerSet: 'Layer Set',
-  MaterialProfileSet: 'Profile Set',
-  MaterialConstituentSet: 'Constituent Set',
-  MaterialList: 'Material List',
+export const TYPE_LABEL_KEYS: Record<MaterialInfo['type'], TranslationKey> = {
+  Material: 'properties.material.typeLabel.material',
+  MaterialLayerSet: 'properties.material.typeLabel.layerSet',
+  MaterialProfileSet: 'properties.material.typeLabel.profileSet',
+  MaterialConstituentSet: 'properties.material.typeLabel.constituentSet',
+  MaterialList: 'properties.material.typeLabel.materialList',
 };
 
-export function MaterialCard({ material }: { material: MaterialInfo }) {
-  const typeLabel = TYPE_LABELS[material.type] || material.type;
+export function MaterialCard({ material, sectionId }: { material: MaterialInfo; sectionId?: string }) {
+  const { t, locale } = useTranslation();
+  const typeLabelKey = TYPE_LABEL_KEYS[material.type];
+  const typeLabel = typeLabelKey ? t(typeLabelKey) : material.type;
   const displayName = material.name || typeLabel;
 
   return (
-    <Collapsible defaultOpen className="border-2 border-amber-200 dark:border-amber-800 bg-amber-50/20 dark:bg-amber-950/20 w-full max-w-full overflow-hidden">
-      <CollapsibleTrigger className="flex items-center gap-2 w-full p-2.5 hover:bg-amber-50 dark:hover:bg-amber-900/30 text-left transition-colors overflow-hidden">
-        <Layers className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-        <span className="font-bold text-xs text-amber-700 dark:text-amber-400 truncate flex-1 min-w-0">
-          {displayName}
-        </span>
-        <span className="text-[10px] font-mono bg-amber-100 dark:bg-amber-900/50 px-1.5 py-0.5 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 shrink-0">
-          {typeLabel}
-        </span>
-      </CollapsibleTrigger>
+    <PersistentCollapsible id={sectionId ?? associationDisclosureId('material', material, [material], 0)} className={INSPECTOR_SECTION}>
+      <InspectorSectionTrigger
+        icon={<Layers className="h-3.5 w-3.5 text-muted-foreground shrink-0" />}
+        title={displayName}
+        trailing={<span className="shrink-0 pr-1 text-2xs text-muted-foreground">{typeLabel}</span>}
+      />
       <CollapsibleContent>
-        <div className="border-t-2 border-amber-200 dark:border-amber-800 divide-y divide-amber-100 dark:divide-amber-900/30">
+        <div className={INSPECTOR_ROWS}>
           {/* Direct material */}
           {material.type === 'Material' && (
             <>
@@ -52,42 +56,42 @@ export function MaterialCard({ material }: { material: MaterialInfo }) {
           {/* Layer Set */}
           {material.type === 'MaterialLayerSet' && material.layers && (
             <>
-              {material.name && <MaterialRow label="Set Name" value={material.name} />}
+              {material.name && <MaterialRow label={t('properties.material.setName')} value={material.name} />}
               {material.layers.map((layer, i) => (
-                <div key={i} className="px-3 py-2 text-xs hover:bg-amber-50/50 dark:hover:bg-amber-900/20">
-                  <div className="flex items-center gap-2 mb-1">
-                    <span className="font-medium text-amber-700 dark:text-amber-400">
-                      Layer {i + 1}
+                <div key={i} className="px-3 py-1 text-xs">
+                  <div className="flex h-6 items-center gap-2">
+                    <span className="font-medium text-foreground">
+                      {t('properties.material.layerN', { n: i + 1 })}
                     </span>
                     {layer.thickness !== undefined && (
-                      <span className="text-[10px] font-mono bg-amber-100 dark:bg-amber-900/50 px-1 py-0.5 border border-amber-200 dark:border-amber-800 text-amber-600 dark:text-amber-300">
-                        {formatThickness(layer.thickness)}
+                      <span className="text-2xs font-mono tabular-nums text-muted-foreground">
+                        {formatThickness(layer.thickness, locale)}
                       </span>
                     )}
                   </div>
-                  <div className="grid grid-cols-[minmax(60px,auto)_1fr] gap-x-2 gap-y-0.5 ml-2">
+                  <div className="inspector-kv inspector-kv-sub gap-x-2 gap-y-0.5">
                     {layer.materialName && (
                       <>
-                        <span className="text-zinc-400">Material</span>
-                        <span className="font-mono text-amber-700 dark:text-amber-400 break-words">{layer.materialName}</span>
+                        <span className="text-muted-foreground">{t('properties.material.materialLabel')}</span>
+                        <span className="text-foreground break-words">{layer.materialName}</span>
                       </>
                     )}
                     {layer.name && (
                       <>
-                        <span className="text-zinc-400">Name</span>
-                        <span className="font-mono text-amber-700 dark:text-amber-400 break-words">{layer.name}</span>
+                        <span className="text-muted-foreground">{EXPRESS_NAME_ATTRIBUTE}</span>
+                        <span className="text-foreground break-words">{layer.name}</span>
                       </>
                     )}
                     {layer.category && (
                       <>
-                        <span className="text-zinc-400">Category</span>
-                        <span className="font-mono text-amber-700 dark:text-amber-400 break-words">{layer.category}</span>
+                        <span className="text-muted-foreground">{EXPRESS_CATEGORY_ATTRIBUTE}</span>
+                        <span className="text-foreground break-words">{layer.category}</span>
                       </>
                     )}
                     {layer.isVentilated && (
                       <>
-                        <span className="text-zinc-400">Ventilated</span>
-                        <span className="font-mono text-amber-700 dark:text-amber-400">Yes</span>
+                        <span className="text-muted-foreground">{EXPRESS_IS_VENTILATED_ATTRIBUTE}</span>
+                        <span className="text-foreground">{t('properties.material.yes')}</span>
                       </>
                     )}
                   </div>
@@ -99,31 +103,31 @@ export function MaterialCard({ material }: { material: MaterialInfo }) {
           {/* Profile Set */}
           {material.type === 'MaterialProfileSet' && material.profiles && (
             <>
-              {material.name && <MaterialRow label="Set Name" value={material.name} />}
+              {material.name && <MaterialRow label={t('properties.material.setName')} value={material.name} />}
               {material.profiles.map((profile, i) => (
-                <div key={i} className="px-3 py-2 text-xs hover:bg-amber-50/50 dark:hover:bg-amber-900/20">
-                  <div className="flex items-center gap-2 mb-1">
-                    <span className="font-medium text-amber-700 dark:text-amber-400">
-                      Profile {i + 1}
+                <div key={i} className="px-3 py-1 text-xs">
+                  <div className="flex h-6 items-center gap-2">
+                    <span className="font-medium text-foreground">
+                      {t('properties.material.profileN', { n: i + 1 })}
                     </span>
                   </div>
-                  <div className="grid grid-cols-[minmax(60px,auto)_1fr] gap-x-2 gap-y-0.5 ml-2">
+                  <div className="inspector-kv inspector-kv-sub gap-x-2 gap-y-0.5">
                     {profile.materialName && (
                       <>
-                        <span className="text-zinc-400">Material</span>
-                        <span className="font-mono text-amber-700 dark:text-amber-400 break-words">{profile.materialName}</span>
+                        <span className="text-muted-foreground">{t('properties.material.materialLabel')}</span>
+                        <span className="text-foreground break-words">{profile.materialName}</span>
                       </>
                     )}
                     {profile.name && (
                       <>
-                        <span className="text-zinc-400">Name</span>
-                        <span className="font-mono text-amber-700 dark:text-amber-400 break-words">{profile.name}</span>
+                        <span className="text-muted-foreground">{EXPRESS_NAME_ATTRIBUTE}</span>
+                        <span className="text-foreground break-words">{profile.name}</span>
                       </>
                     )}
                     {profile.category && (
                       <>
-                        <span className="text-zinc-400">Category</span>
-                        <span className="font-mono text-amber-700 dark:text-amber-400 break-words">{profile.category}</span>
+                        <span className="text-muted-foreground">{EXPRESS_CATEGORY_ATTRIBUTE}</span>
+                        <span className="text-foreground break-words">{profile.category}</span>
                       </>
                     )}
                   </div>
@@ -135,30 +139,30 @@ export function MaterialCard({ material }: { material: MaterialInfo }) {
           {/* Constituent Set */}
           {material.type === 'MaterialConstituentSet' && material.constituents && (
             <>
-              {material.name && <MaterialRow label="Set Name" value={material.name} />}
+              {material.name && <MaterialRow label={t('properties.material.setName')} value={material.name} />}
               {material.constituents.map((constituent, i) => (
-                <div key={i} className="px-3 py-2 text-xs hover:bg-amber-50/50 dark:hover:bg-amber-900/20">
-                  <div className="flex items-center gap-2 mb-1">
-                    <span className="font-medium text-amber-700 dark:text-amber-400">
-                      {constituent.name || `Constituent ${i + 1}`}
+                <div key={i} className="px-3 py-1 text-xs">
+                  <div className="flex h-6 items-center gap-2">
+                    <span className="font-medium text-foreground">
+                      {constituent.name || t('properties.material.constituentN', { n: i + 1 })}
                     </span>
                     {constituent.fraction !== undefined && (
-                      <span className="text-[10px] font-mono bg-amber-100 dark:bg-amber-900/50 px-1 py-0.5 border border-amber-200 dark:border-amber-800 text-amber-600 dark:text-amber-300">
-                        {(constituent.fraction * 100).toFixed(1)}%
+                      <span className="text-2xs font-mono tabular-nums text-muted-foreground">
+                        {formatLocaleNumber(locale, constituent.fraction * 100, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%
                       </span>
                     )}
                   </div>
-                  <div className="grid grid-cols-[minmax(60px,auto)_1fr] gap-x-2 gap-y-0.5 ml-2">
+                  <div className="inspector-kv inspector-kv-sub gap-x-2 gap-y-0.5">
                     {constituent.materialName && (
                       <>
-                        <span className="text-zinc-400">Material</span>
-                        <span className="font-mono text-amber-700 dark:text-amber-400 break-words">{constituent.materialName}</span>
+                        <span className="text-muted-foreground">{t('properties.material.materialLabel')}</span>
+                        <span className="text-foreground break-words">{constituent.materialName}</span>
                       </>
                     )}
                     {constituent.category && (
                       <>
-                        <span className="text-zinc-400">Category</span>
-                        <span className="font-mono text-amber-700 dark:text-amber-400 break-words">{constituent.category}</span>
+                        <span className="text-muted-foreground">{EXPRESS_CATEGORY_ATTRIBUTE}</span>
+                        <span className="text-foreground break-words">{constituent.category}</span>
                       </>
                     )}
                   </div>
@@ -170,32 +174,27 @@ export function MaterialCard({ material }: { material: MaterialInfo }) {
           {/* Material List */}
           {material.type === 'MaterialList' && material.materials && (
             <>
-              {material.materials.map((name, i) => (
-                <MaterialRow key={i} label={`Material ${i + 1}`} value={name} />
+              {material.materials.map((m, i) => (
+                <MaterialRow key={i} label={t('properties.material.materialN', { n: i + 1 })} value={m.name} />
               ))}
             </>
           )}
         </div>
       </CollapsibleContent>
-    </Collapsible>
+    </PersistentCollapsible>
   );
 }
 
 function MaterialRow({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="flex flex-col gap-0.5 px-3 py-2 text-xs hover:bg-amber-50/50 dark:hover:bg-amber-900/20">
-      <span className="text-zinc-500 dark:text-zinc-400 font-medium">{label}</span>
-      <span className="font-mono text-amber-700 dark:text-amber-400 select-all break-words">{value}</span>
-    </div>
-  );
+  return <InspectorRow label={label} value={value} />;
 }
 
-function formatThickness(thickness: number): string {
-  if (thickness <= 0) return `${thickness.toFixed(1)} m`;
+export function formatThickness(thickness: number, locale: string): string {
+  if (thickness <= 0) return `${formatLocaleNumber(locale, thickness, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} m`;
   if (thickness >= 1) {
-    return `${thickness.toFixed(1)} m`;
+    return `${formatLocaleNumber(locale, thickness, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} m`;
   }
   // Show in mm for sub-meter thicknesses
   const mm = thickness * 1000;
-  return `${mm.toFixed(1)} mm`;
+  return `${formatLocaleNumber(locale, mm, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} mm`;
 }

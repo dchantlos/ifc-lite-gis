@@ -95,6 +95,20 @@ export function parseLasHeader(buffer: ArrayBuffer | Uint8Array): LasHeader {
     view.getFloat64(163, true),
     view.getFloat64(171, true),
   ];
+  // `scale`/`offset` feed every point-record read that follows: a zero or
+  // non-finite scale collapses every point on that axis to the constant
+  // `offset` (or NaN), and decodeLasPoints's bbox fold would silently
+  // report success — pointCount unchanged — with no diagnostic. Reject at
+  // parse time rather than let a corrupt or truncated header pass through.
+  const AXIS_NAME = ['X', 'Y', 'Z'] as const;
+  for (let i = 0; i < 3; i++) {
+    if (!Number.isFinite(scale[i]) || scale[i] === 0) {
+      throw new Error(`LAS: invalid ${AXIS_NAME[i]} scale (${scale[i]})`);
+    }
+    if (!Number.isFinite(offset[i])) {
+      throw new Error(`LAS: invalid ${AXIS_NAME[i]} offset (${offset[i]})`);
+    }
+  }
   const maxX = view.getFloat64(179, true);
   const minX = view.getFloat64(187, true);
   const maxY = view.getFloat64(195, true);
@@ -144,12 +158,52 @@ export function parseLasHeader(buffer: ArrayBuffer | Uint8Array): LasHeader {
  * `stride` should equal `header.pointRecordLength`. We honour any extra
  * bytes the producer tacked on by skipping them.
  */
+/**
+ * Translate a header bounding box into the same frame `decodeLasPoints`
+ * emits points in (issue #1804).
+ *
+ * `header.bbox` is in absolute native CRS coordinates, but when an
+ * `originOffset` is in play every decoded point has it subtracted in f64
+ * first. Reporting the raw header box would leave the bounds and the points
+ * they describe off by the full offset — at map magnitudes (LV95 easting
+ * ~2.6e6) that puts scene framing, culling and the height-ramp colour range
+ * nowhere near the geometry.
+ *
+ * Shared by BOTH streaming sources on purpose: LAS and LAZ decode through the
+ * same `decodeLasPoints`, so a per-source copy of this translation is exactly
+ * how one of them ends up fixed and the other left behind.
+ */
+export function bboxInDecodedFrame(
+  bbox: PointCloudBBox,
+  originOffset: readonly [number, number, number] | undefined,
+): PointCloudBBox {
+  if (!originOffset) return bbox;
+  const [ox, oy, oz] = originOffset;
+  return {
+    min: [bbox.min[0] - ox, bbox.min[1] - oy, bbox.min[2] - oz],
+    max: [bbox.max[0] - ox, bbox.max[1] - oy, bbox.max[2] - oz],
+  };
+}
+
 export function decodeLasPoints(
   bytes: Uint8Array,
   header: LasHeader,
   count: number,
   stride: number = header.pointRecordLength,
   rgbScale: number = 1,
+  /**
+   * Native (X, Y, Z)-axis offset subtracted from each decoded coordinate
+   * BEFORE narrowing to f32 (issue #1804: georeferenced point clouds carry
+   * ~1e6-1e7 m absolute map coordinates — e.g. `IfcMapConversion`'s
+   * Eastings/Northings/OrthogonalHeight — and narrowing those straight to
+   * f32 quantises to ~0.5-1 m before any alignment math ever sees them).
+   * The subtraction happens in f64 (plain JS number arithmetic) right
+   * here, at the same point the LAS header's own offset is added back in
+   * — so the residual written to the `Float32Array` stays small/precise
+   * regardless of how large the source coordinates are. `undefined` (the
+   * default) subtracts nothing, preserving prior behaviour byte-for-byte.
+   */
+  originOffset?: readonly [number, number, number],
 ): DecodedPointChunk {
   if (bytes.length < count * stride) {
     throw new Error(
@@ -169,18 +223,40 @@ export function decodeLasPoints(
 
   let minX = Infinity, minY = Infinity, minZ = Infinity;
   let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  const offX = originOffset?.[0] ?? 0;
+  const offY = originOffset?.[1] ?? 0;
+  const offZ = originOffset?.[2] ?? 0;
 
   for (let i = 0; i < count; i++) {
     const base = i * stride;
-    const x = view.getInt32(base, true) * header.scale[0] + header.offset[0];
-    const y = view.getInt32(base + 4, true) * header.scale[1] + header.offset[1];
-    const z = view.getInt32(base + 8, true) * header.scale[2] + header.offset[2];
+    // Full-precision (f64) native coordinate, then the (optional) f64
+    // subtraction, THEN the narrowing `positions[..] =` assignment below
+    // casts to f32 — see the `originOffset` param doc.
+    const x = view.getInt32(base, true) * header.scale[0] + header.offset[0] - offX;
+    const y = view.getInt32(base + 4, true) * header.scale[1] + header.offset[1] - offY;
+    const z = view.getInt32(base + 8, true) * header.scale[2] + header.offset[2] - offZ;
     positions[i * 3] = x;
     positions[i * 3 + 1] = y;
     positions[i * 3 + 2] = z;
-    if (x < minX) minX = x; if (x > maxX) maxX = x;
-    if (y < minY) minY = y; if (y > maxY) maxY = y;
-    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+    // Skip non-finite coords rather than letting them poison the bbox. If
+    // EVERY point in the chunk is non-finite (e.g. a finite-but-huge header
+    // scale that passes parseLasHeader's validation but sends `raw * scale`
+    // to ±Infinity for every record), minX/minY/minZ are left at their
+    // ±Infinity seed values below on purpose: unlike e57-decode.ts's /
+    // ifcx-points.ts's `computeBBox` (which decode a whole file in one pass
+    // with no aggregation above them), this chunk's bbox is unioned by
+    // streaming/host.ts's `streamPointCloud` across every chunk with plain
+    // min/max comparisons — ±Infinity is an absorbing no-op there, so a bad
+    // chunk correctly drops out of the running bbox instead of a finite
+    // [0,0,0] dragging it toward the origin. host.ts then falls back to the
+    // header's own bbox (`Number.isFinite(bboxMin[0]) ? ... : info.bbox`)
+    // when the whole file turns out non-finite, which a finite sentinel here
+    // would silently defeat.
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+    }
 
     intensities[i] = view.getUint16(base + 12, true);
     // LAS 1.4 (formats 6+) stores classification in a dedicated byte.
@@ -203,6 +279,7 @@ export function decodeLasPoints(
   return {
     positions,
     colors,
+    normalState: 'absent',
     classifications,
     intensities,
     pointCount: count,
@@ -251,7 +328,7 @@ function rgbOffsetForFormat(format: number): number {
   }
 }
 
-function readU64LE(view: DataView, offset: number): number {
+export function readU64LE(view: DataView, offset: number): number {
   // No bigint round-trip: point counts > 2^53 are absurd in practice.
   const lo = view.getUint32(offset, true);
   const hi = view.getUint32(offset + 4, true);

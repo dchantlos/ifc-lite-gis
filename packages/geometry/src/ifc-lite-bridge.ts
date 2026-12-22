@@ -5,251 +5,43 @@
 /**
  * IFC-Lite bridge - initializes and manages IFC-Lite WASM for geometry processing
  * Replaces web-ifc-bridge.ts with native IFC-Lite implementation (1.9x faster)
+ *
+ * The handle lifecycle, trap recovery and engine switches live in
+ * `IfcLiteBridgeEngine`; overlay queries live in `IfcLiteBridgeOverlays`.
+ * This class adds profile extraction and export operations.
  */
 
 import { createLogger } from '@ifc-lite/data';
-import init, {
+import { runDomainExport } from './domain-export-call.js';
+import type { KmzAltitudeMode } from './types.js';
+import type { HbjsonStats } from './hbjson-stats.js';
+import * as energyExport from './energy-export-bridge.js';
+import { callExportLandXmlTerrain, type LandXmlTerrainExport, type LandXmlTerrainExportOptions } from './landxml-terrain-export.js';
+import type { GeometryDiagnostics } from './diagnostics.js';
+import type { ExtrusionDefinitions, SweptDiskDescriptions } from './analytic-descriptions.js';
+import { IfcLiteBridgeOverlays } from './ifc-lite-bridge-overlays.js';
+import type {
   IfcAPI,
-  MeshCollection,
-  MeshDataJs,
-  InstancedMeshCollection,
-  InstancedGeometry,
-  InstanceData,
   SymbolicRepresentationCollection,
   SymbolicPolyline,
   SymbolicCircle,
   ProfileCollection,
   ProfileEntryJs,
+  GridAxisCollection,
 } from '@ifc-lite/wasm';
+
 export type {
-  MeshCollection,
-  MeshDataJs,
-  InstancedMeshCollection,
-  InstancedGeometry,
-  InstanceData,
   SymbolicRepresentationCollection,
   SymbolicPolyline,
   SymbolicCircle,
   ProfileCollection,
   ProfileEntryJs,
+  GridAxisCollection,
 };
 
 const log = createLogger('Geometry');
-const FATAL_WASM_RELOAD_REQUIRED_MESSAGE = 'IFC-Lite WASM cannot recover from a fatal runtime error within the same document lifetime. Reload the page or recreate the worker process before calling init() again.';
-let fatalWasmRuntimeError: Error | null = null;
 
-export interface StreamingProgress {
-  percent: number;
-  processed: number;
-  total: number;
-  phase: 'simple' | 'simple_complete' | 'complex';
-}
-
-export interface StreamingStats {
-  totalMeshes: number;
-  totalVertices: number;
-  totalTriangles: number;
-}
-
-export interface InstancedStreamingStats {
-  totalGeometries: number;
-  totalInstances: number;
-}
-
-export interface ParseMeshesAsyncOptions {
-  batchSize?: number;
-  // NOTE: WASM automatically defers style building for faster first frame
-  onBatch?: (meshes: MeshDataJs[], progress: StreamingProgress) => void;
-  onComplete?: (stats: StreamingStats) => void;
-  onColorUpdate?: (updates: Map<number, [number, number, number, number]>) => void;
-}
-
-export interface ParseMeshesInstancedAsyncOptions {
-  batchSize?: number;
-  onBatch?: (geometries: InstancedGeometry[], progress: StreamingProgress) => void;
-  onComplete?: (stats: InstancedStreamingStats) => void;
-}
-
-export class IfcLiteBridge {
-  private ifcApi: IfcAPI | null = null;
-  private initialized: boolean = false;
-
-  private isWasmRuntimeError(error: unknown): boolean {
-    return error instanceof WebAssembly.RuntimeError;
-  }
-
-  private markFatalWasmRuntimeError(): void {
-    fatalWasmRuntimeError = new Error(FATAL_WASM_RELOAD_REQUIRED_MESSAGE);
-    this.reset();
-  }
-
-  /**
-   * Initialize IFC-Lite WASM
-   * The WASM binary is automatically resolved from the same location as the JS module
-   */
-  async init(): Promise<void> {
-    if (this.initialized) return;
-    if (fatalWasmRuntimeError) {
-      throw fatalWasmRuntimeError;
-    }
-
-    try {
-      // Initialize WASM module - wasm-bindgen automatically resolves the WASM URL
-      // from import.meta.url, no need to manually construct paths
-      await init();
-
-      // Thread pool initialization is DISABLED.
-      // wasm-bindgen-rayon's initThreadPool creates workers that import the WASM
-      // module via ../../.. — this path doesn't resolve in Vite production builds,
-      // causing workers to hang forever and corrupt the WASM closure state.
-      // Without the thread pool, rayon's par_iter() falls back to sequential.
-      log.warn('Geometry processing: single-threaded mode (thread pool disabled for Vite compatibility)');
-
-      this.ifcApi = new IfcAPI();
-      this.initialized = true;
-      log.info('WASM geometry engine initialized');
-    } catch (error) {
-      log.error('Failed to initialize WASM geometry engine', error, {
-        operation: 'init',
-      });
-      if (this.isWasmRuntimeError(error)) {
-        this.markFatalWasmRuntimeError();
-      } else {
-        this.reset();
-      }
-      throw error;
-    }
-  }
-
-  /**
-   * Reset the JS wrapper state.
-   * This does not reload wasm-bindgen's module singleton after a fatal WASM panic.
-   */
-  reset(): void {
-    this.initialized = false;
-    this.ifcApi = null;
-  }
-
-  /**
-   * Parse IFC content and return mesh collection (blocking)
-   * Returns individual meshes with express IDs and colors
-   */
-  parseMeshes(content: string): MeshCollection {
-    if (!this.ifcApi) {
-      throw new Error('IFC-Lite not initialized. Call init() first.');
-    }
-    try {
-      const collection = this.ifcApi.parseMeshes(content);
-      log.debug(`Parsed ${collection.length} meshes`, { operation: 'parseMeshes' });
-      return collection;
-    } catch (error) {
-      log.error('Failed to parse IFC geometry', error, {
-        operation: 'parseMeshes',
-        data: { contentLength: content.length },
-      });
-      if (this.isWasmRuntimeError(error)) {
-        this.markFatalWasmRuntimeError();
-      }
-      throw error;
-    }
-  }
-
-  /**
-   * Parse IFC content and return instanced geometry collection (blocking)
-   * Groups identical geometries by hash and returns instances with transforms
-   * Reduces draw calls significantly for buildings with repeated elements
-   */
-  parseMeshesInstanced(content: string): InstancedMeshCollection {
-    if (!this.ifcApi) {
-      throw new Error('IFC-Lite not initialized. Call init() first.');
-    }
-    try {
-      const collection = this.ifcApi.parseMeshesInstanced(content);
-      log.debug(`Parsed ${collection.length} instanced geometries`, { operation: 'parseMeshesInstanced' });
-      return collection;
-    } catch (error) {
-      log.error('Failed to parse instanced IFC geometry', error, {
-        operation: 'parseMeshesInstanced',
-        data: { contentLength: content.length },
-      });
-      if (this.isWasmRuntimeError(error)) {
-        this.markFatalWasmRuntimeError();
-      }
-      throw error;
-    }
-  }
-
-  /**
-   * Parse IFC content with streaming (non-blocking)
-   * Yields batches progressively for fast first frame
-   * Simple geometry (walls, slabs, beams) processed first
-   */
-  async parseMeshesAsync(content: string, options: ParseMeshesAsyncOptions = {}): Promise<void> {
-    if (!this.ifcApi) {
-      throw new Error('IFC-Lite not initialized. Call init() first.');
-    }
-    try {
-      return await this.ifcApi.parseMeshesAsync(content, options);
-    } catch (error) {
-      log.error('Failed to parse IFC geometry (streaming)', error, {
-        operation: 'parseMeshesAsync',
-        data: { contentLength: content.length },
-      });
-      if (this.isWasmRuntimeError(error)) {
-        this.markFatalWasmRuntimeError();
-      }
-      throw error;
-    }
-  }
-
-  /**
-   * Parse IFC content with streaming instanced geometry (non-blocking)
-   * Groups identical geometries and yields batches progressively
-   * Simple geometry (walls, slabs, beams) processed first
-   * Reduces draw calls significantly for buildings with repeated elements
-   */
-  async parseMeshesInstancedAsync(content: string, options: ParseMeshesInstancedAsyncOptions = {}): Promise<void> {
-    if (!this.ifcApi) {
-      throw new Error('IFC-Lite not initialized. Call init() first.');
-    }
-    try {
-      return await this.ifcApi.parseMeshesInstancedAsync(content, options);
-    } catch (error) {
-      log.error('Failed to parse instanced IFC geometry (streaming)', error, {
-        operation: 'parseMeshesInstancedAsync',
-        data: { contentLength: content.length },
-      });
-      if (this.isWasmRuntimeError(error)) {
-        this.markFatalWasmRuntimeError();
-      }
-      throw error;
-    }
-  }
-
-  /**
-   * Parse IFC content and return symbolic representations (Plan, Annotation, FootPrint)
-   * These are pre-authored 2D curves for architectural drawings
-   */
-  parseSymbolicRepresentations(content: string): SymbolicRepresentationCollection {
-    if (!this.ifcApi) {
-      throw new Error('IFC-Lite not initialized. Call init() first.');
-    }
-    try {
-      const collection = this.ifcApi.parseSymbolicRepresentations(content);
-      log.debug(`Parsed ${collection.totalCount} symbolic items (${collection.polylineCount} polylines, ${collection.circleCount} circles)`, { operation: 'parseSymbolicRepresentations' });
-      return collection;
-    } catch (error) {
-      log.error('Failed to parse symbolic representations', error, {
-        operation: 'parseSymbolicRepresentations',
-        data: { contentLength: content.length },
-      });
-      if (this.isWasmRuntimeError(error)) {
-        this.markFatalWasmRuntimeError();
-      }
-      throw error;
-    }
-  }
-
+export class IfcLiteBridge extends IfcLiteBridgeOverlays {
   /**
    * Extract raw profile polygons from all IfcExtrudedAreaSolid building elements.
    *
@@ -273,58 +65,318 @@ export class IfcLiteBridge {
         data: { contentLength: content.length },
       });
       if (this.isWasmRuntimeError(error)) {
-        this.markFatalWasmRuntimeError();
+        this.recordWasmRuntimeTrap();
       }
       throw error;
     }
   }
 
+  /** Exact authored swept-disk definitions and measurements in IFC world metres. */
+  extractSweptDiskDescriptions(content: Uint8Array, ids?: Uint32Array): SweptDiskDescriptions {
+    return this.runExport('extractSweptDiskDescriptions', content, (api) => api.extractSweptDiskDescriptions(content, ids) as SweptDiskDescriptions);
+  }
+
+  /** Exact authored extrusion sources and their world-space product occurrences. */
+  extractExtrusionDefinitions(content: Uint8Array, ids?: Uint32Array): ExtrusionDefinitions {
+    return this.runExport('extractExtrusionDefinitions', content, (api) => api.extrusionDefinitions(content, ids));
+  }
+
   /**
-   * Parse a subset of IFC geometry entities by index range.
-   * Performs the full pre-pass but only processes entities in [startIdx, endIdx).
-   * Designed for Web Worker parallelization where each worker handles a slice.
+   * Export the render geometry in `content` as a Wavefront OBJ string.
+   * `isolated`: `undefined` ⇒ no filter; empty `Uint32Array` ⇒ active but matching nothing.
+   * Throws `NO_RENDER_GEOMETRY` when no mesh is written.
    */
-  parseMeshesSubset(content: string, startIdx: number, endIdx: number, skipExpensive: boolean = false): MeshCollection {
+  exportObj(
+    content: Uint8Array,
+    includeNormals = true,
+    hidden: Uint32Array = new Uint32Array(),
+    isolated: Uint32Array | undefined = undefined,
+  ): Uint8Array {
+    return this.runExport('exportObj', content, (api) =>
+      api.exportObj(content, includeNormals, hidden, isolated),
+    );
+  }
+
+  /** Run the Rust geometry pass and return its diagnostics. */
+  diagnoseGeometry(content: Uint8Array): GeometryDiagnostics | undefined {
+    return this.runExport('diagnoseGeometry', content,
+      (api) => (api.diagnoseGeometry(content) as GeometryDiagnostics | undefined) ?? undefined);
+  }
+
+  doorTopology(content: Uint8Array, from?: number, to?: number, spatial = false): string {
+    return this.runExport('doorTopology', content, (api) => api.doorTopology(content, from, to, spatial));
+  }
+
+  /**
+   * Export render geometry as binary glTF (GLB). `emissive` self-illuminates each
+   * material (#1427); `nameByGlobalId` names one node per element by GlobalId (#9011,
+   * wasm `exportGlbNamedByGlobalId`).
+   * `isolated`: `undefined` ⇒ no filter; empty `Uint32Array` ⇒ active but
+   * matching nothing, i.e. hide every mesh — don't collapse the two (#4328).
+   */
+  exportGlb(
+    content: Uint8Array,
+    includeMetadata = false,
+    hidden: Uint32Array = new Uint32Array(),
+    isolated: Uint32Array | undefined = undefined,
+    hiddenTypesCsv = '',
+    lit = true, emissive = false, nameByGlobalId = false,
+  ): Uint8Array {
+    return this.runExport('exportGlb', content, (api) =>
+      (nameByGlobalId ? api.exportGlbNamedByGlobalId : api.exportGlb).call(api, content, includeMetadata, hidden, isolated, hiddenTypesCsv, lit, emissive),
+    );
+  }
+
+  /**
+   * Export tabular CSV. `mode` ∈ {`'entities'`, `'properties'`, `'quantities'`};
+   * empty `delimiter` ⇒ `,`; `includeProperties` adds flattened `Pset_Prop` columns.
+   */
+  exportCsv(
+    content: Uint8Array,
+    mode: 'entities' | 'properties' | 'quantities' | 'spatial' = 'entities',
+    delimiter = ',',
+    includeProperties = false,
+  ): Uint8Array {
+    return this.runExport('exportCsv', content, (api) =>
+      api.exportCsv(content, mode, delimiter, includeProperties),
+    );
+  }
+
+  /** Export structured JSON (array of entity objects with typed property values). */
+  exportJson(
+    content: Uint8Array,
+    pretty = false,
+    includeProperties = true,
+    includeQuantities = true,
+  ): Uint8Array {
+    return this.runExport('exportJson', content, (api) =>
+      api.exportJson(content, pretty, includeProperties, includeQuantities),
+    );
+  }
+
+  planSectionExport(content: Uint8Array, planes: string, trim: boolean): string {
+    return this.runExport('planSectionExport', content, api => api.planSectionExport(content, planes, trim));
+  }
+  /** Plan coordinate compatibility patches; all domain math remains in Rust. */
+  planMapConversionNormalization(content: Uint8Array): string {
+    return this.runExport('planMapConversionNormalization', content, api => api.planMapConversionNormalization(content));
+  }
+
+  /**
+   * Re-serialize the model in `content` to a STEP/IFC string (P1: base
+   * re-serialization + reference-closed subset). Empty `schema` preserves the source;
+   * `included` distinguishes no filter (`undefined`) from an active empty filter (#4659).
+   */
+  exportStep(
+    content: Uint8Array,
+    schema = '',
+    included: Uint32Array | undefined = undefined,
+    mutationsJson = '',
+  ): Uint8Array {
+    return this.runExport('exportStep', content, (api) =>
+      api.exportStep(content, schema, included, mutationsJson),
+    );
+  }
+
+  /** Merge several IFC models into one STEP/IFC string (flat bytes + per-model lengths). */
+  exportMerged(concatenated: Uint8Array, lengths: Uint32Array, schema = ''): Uint8Array {
     if (!this.ifcApi) {
       throw new Error('IFC-Lite not initialized. Call init() first.');
     }
     try {
-      const collection = this.ifcApi.parseMeshesSubset(content, startIdx, endIdx, skipExpensive);
-      log.debug(`Parsed subset [${startIdx}, ${endIdx}) → ${collection.length} meshes`, { operation: 'parseMeshesSubset' });
-      return collection;
+      return this.ifcApi.exportMerged(concatenated, lengths, schema);
     } catch (error) {
-      log.error('Failed to parse IFC geometry subset', error, {
-        operation: 'parseMeshesSubset',
-        data: { contentLength: content.length, startIdx, endIdx },
-      });
+      log.error('Failed to exportMerged', error, { operation: 'exportMerged' });
       if (this.isWasmRuntimeError(error)) {
-        this.markFatalWasmRuntimeError();
+        this.recordWasmRuntimeTrap();
+      }
+      throw error;
+    }
+  }
+
+  /** Export IFC5/IFCX (USD-style node graph). */
+  exportIfcx(content: Uint8Array, onlyKnownProperties = true, pretty = false): Uint8Array {
+    return this.runExport('exportIfcx', content, (api) =>
+      api.exportIfcx(content, onlyKnownProperties, pretty),
+    );
+  }
+
+  /** Export OpenUSD (`.usda` ASCII) — a real Z-up USD stage (geometry-backed).
+   * Throws `NO_RENDER_GEOMETRY` for a model with no render geometry. */
+  exportUsd(content: Uint8Array): Uint8Array {
+    return this.runExport('exportUsd', content, (api) => api.exportUsd(content));
+  }
+
+  /**
+   * Export JSON-LD (`@graph` of `ifc:` nodes). Empty `context` ⇒ buildingSMART IFC4 OWL.
+   * `included` distinguishes no filter (`undefined`) from an active empty filter and
+   * otherwise applies an express-id allowlist like the OBJ/glTF/STEP exporters (#4659).
+   */
+  exportJsonld(
+    content: Uint8Array,
+    context = '',
+    includeProperties = true,
+    includeQuantities = false,
+    pretty = false,
+    included: Uint32Array | undefined = undefined,
+  ): Uint8Array {
+    return this.runExport('exportJsonld', content, (api) =>
+      api.exportJsonld(content, context, includeProperties, includeQuantities, pretty, included),
+    );
+  }
+
+  /**
+   * Assemble a GLB from already-produced meshes (flattened parallel arrays) — no
+   * re-meshing. Used by the viewer, which already holds the meshes on the GPU.
+   *
+   * `worldMatrix` is the frame the meshes were baked in (#7734): 16 finite
+   * numbers, a column-major 4x4 in IFC Z-up metres with `world = M * baked`
+   * (`renderFrameWorldMatrix` in `@ifc-lite/geometry/world-frame`). The GLB root
+   * carries it so a georeferenced model exports where the from-bytes export
+   * puts it. Omit it for a model that was not shifted.
+   */
+  exportGlbFromMeshes(
+    positions: Float32Array,
+    normals: Float32Array,
+    indices: Uint32Array,
+    vertexCounts: Uint32Array,
+    indexCounts: Uint32Array,
+    colors: Float32Array,
+    origins: Float64Array,
+    expressIds: Uint32Array,
+    includeMetadata: boolean,
+    lit = true,
+    emissive = false,
+    worldMatrix?: ArrayLike<number>,
+    finishes?: Float32Array,
+  ): Uint8Array {
+    const api = this.getApi();
+    try {
+      return api.exportGlbFromMeshes(
+        positions, normals, indices, vertexCounts, indexCounts, colors, origins, expressIds, includeMetadata, lit, emissive,
+        worldMatrix ? Float64Array.from(worldMatrix) : undefined,
+        finishes,
+      );
+    } catch (error) {
+      log.error('Failed to exportGlbFromMeshes', error, { operation: 'exportGlbFromMeshes' });
+      if (this.isWasmRuntimeError(error)) {
+        this.recordWasmRuntimeTrap();
       }
       throw error;
     }
   }
 
   /**
-   * Get IFC-Lite API instance
+   * Demesher: simplify already-produced element meshes (flattened parallel
+   * arrays, one record per MeshData entry) at per-element levels 1-5. Returns
+   * the wasm `SimplifiedMeshes` result object (render meshes in the boundary
+   * Y-up convention + IFC-local file-unit geometry per element).
    */
-  getApi(): IfcAPI {
+  simplifyMeshes(
+    expressIds: Uint32Array,
+    levels: Uint8Array,
+    positions: Float32Array,
+    normals: Float32Array,
+    indices: Uint32Array,
+    vertexCounts: Uint32Array,
+    indexCounts: Uint32Array,
+    origins: Float64Array,
+    localToWorld: Float64Array,
+    localToWorldPresent: Uint8Array,
+    rtcX: number,
+    rtcY: number,
+    rtcZ: number,
+    unitScale: number,
+    yUp: boolean,
+  ) {
     if (!this.ifcApi) {
       throw new Error('IFC-Lite not initialized. Call init() first.');
     }
-    return this.ifcApi;
+    try {
+      return this.ifcApi.simplifyMeshes(
+        expressIds, levels, positions, normals, indices, vertexCounts, indexCounts,
+        origins, localToWorld, localToWorldPresent, rtcX, rtcY, rtcZ, unitScale, yUp,
+      );
+    } catch (error) {
+      log.error('Failed to simplifyMeshes', error, { operation: 'simplifyMeshes' });
+      if (this.isWasmRuntimeError(error)) {
+        this.recordWasmRuntimeTrap();
+      }
+      throw error;
+    }
   }
 
   /**
-   * Check if initialized
+   * Build a Google-Earth-ready KMZ directly from already-produced meshes (flattened
+   * parallel arrays). The model is embedded as COLLADA (`model.dae`) — the only
+   * `<Model>` format Google Earth loads — with emission-lit, double-sided materials
+   * (#1427). `xAxisAbscissa`/`xAxisOrdinate` are the `IfcMapConversion` grid-north
+   * components (pass `undefined` for heading 0). `altitudeMode` selects the KML
+   * vertical placement (`'clampToGround'` default rests on the terrain and ignores
+   * `altitude`; `'absolute'` places the origin at `altitude` metres MSL).
    */
-  isInitialized(): boolean {
-    return this.initialized;
+  exportKmzFromMeshes(
+    positions: Float32Array,
+    normals: Float32Array,
+    indices: Uint32Array,
+    vertexCounts: Uint32Array,
+    indexCounts: Uint32Array,
+    colors: Float32Array,
+    origins: Float64Array,
+    latitude: number,
+    longitude: number,
+    altitude: number,
+    xAxisAbscissa: number | undefined,
+    xAxisOrdinate: number | undefined,
+    name: string,
+    altitudeMode?: KmzAltitudeMode,
+  ): Uint8Array {
+    if (!this.ifcApi) {
+      throw new Error('IFC-Lite not initialized. Call init() first.');
+    }
+    try {
+      return this.ifcApi.exportKmzFromMeshes(
+        positions, normals, indices, vertexCounts, indexCounts, colors, origins,
+        latitude, longitude, altitude, xAxisAbscissa, xAxisOrdinate, name, altitudeMode,
+      );
+    } catch (error) {
+      log.error('Failed to exportKmzFromMeshes', error, { operation: 'exportKmzFromMeshes' });
+      if (this.isWasmRuntimeError(error)) {
+        this.recordWasmRuntimeTrap();
+      }
+      throw error;
+    }
+  }
+
+  /** HBJSON (Honeybee) export; see `energy-export-bridge.ts` for the contract. */
+  exportHbjson(content: Uint8Array, name: string): Uint8Array {
+    return this.runExport('exportHbjson', content, (api) => energyExport.callExportHbjson(api, content, name));
+  }
+
+  /** Like {@link exportHbjson}; also returns `HbjsonStats` coverage counts (see `energy-export-bridge.ts`). */
+  exportHbjsonWithStats(content: Uint8Array, name: string): { content: Uint8Array; stats: HbjsonStats } {
+    return this.runExport('exportHbjsonWithStats', content, (api) =>
+      energyExport.callExportHbjsonWithStats(api, content, name),
+    );
+  }
+
+  /** IFC terrain → LandXML 1.2; see `landxml-terrain-export.ts`. Refusals throw `TERRAIN_REFUSED:`. */
+  exportLandXmlTerrain(content: Uint8Array, productIds: Uint32Array, options: LandXmlTerrainExportOptions): LandXmlTerrainExport {
+    return this.runExport('exportLandXmlTerrain', content, (api) => callExportLandXmlTerrain(api, content, productIds, options));
+  }
+
+  /** DFJSON (Dragonfly) export; see `energy-export-bridge.ts` for the contract. */
+  exportDfjson(content: Uint8Array, name: string): string {
+    return this.runExport('exportDfjson', content, (api) => energyExport.callExportDfjson(api, content, name));
   }
 
   /**
-   * Get version
+   * Shared wrapper for the domain-format exporters: init guard + structured error
+   * logging + fatal-wasm-error marking, mirroring the other bridge entry points.
    */
-  getVersion(): string {
-    return this.ifcApi?.version ?? 'unknown';
+  private runExport<T>(op: string, content: Uint8Array, run: (api: IfcAPI) => T): T {
+    return runDomainExport(this.ifcApi, op, content, run, error => {
+      if (this.isWasmRuntimeError(error)) this.recordWasmRuntimeTrap();
+    });
   }
 }

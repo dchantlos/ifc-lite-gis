@@ -15,15 +15,20 @@
  * open can edit `XDim` without consulting the script panel.
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, ChevronRight, FileBox, Info, Sparkles } from 'lucide-react';
+import { useCallback, useMemo, useState } from 'react';
+import { ArrowLeft, ChevronRight, FileBox, Info } from 'lucide-react';
 import { getAttributeNames } from '@ifc-lite/parser';
 import type { EntityRef } from '@ifc-lite/parser';
 import type { IfcDataStore } from '@ifc-lite/parser';
-import type { IfcAttributeValue } from '@ifc-lite/mutations';
+import type { IfcAttributeValue, MutablePropertyView } from '@ifc-lite/mutations';
+import { PlainButton } from '@/components/ui/plain-button';
+import { TEXT_LINK_CLASS } from '@/components/ui/text-link';
+import { cn } from '@/lib/utils';
 import { useViewerStore } from '@/store';
+import { useChanged } from '@/hooks/useChanged';
 import { RawStepRow } from './RawStepRow';
 import { extractRawStepTokens, serializeStepToken } from './raw-step-format';
+import { useTranslation } from '@/i18n';
 
 /** Max wrappers to skip when auto-following a `#N` click. Caps the
  *  loop in case of cyclic STEP graphs (shouldn't happen in valid
@@ -56,9 +61,30 @@ function applyOverlayTokens(
  */
 function readSourceTokens(dataStore: IfcDataStore | null, expressId: number): string[] | null {
   if (!dataStore?.source) return null;
+  // @raw-entity-enumeration-ok source byte span for one entity; readEffectiveTokens applies overlay edits and creations
   const ref: EntityRef | undefined = dataStore.entityIndex.byId.get(expressId);
   if (!ref || ref.byteLength <= 0) return null;
   return extractRawStepTokens(dataStore.source, ref.byteOffset, ref.byteLength);
+}
+
+/** The same token view is used for display and wrapper navigation. */
+function readEffectiveTokens(
+  dataStore: IfcDataStore | null,
+  expressId: number,
+  view: MutablePropertyView | null | undefined,
+): { tokens: string[] | null; isOverlayOnly: boolean; overlayMap: Map<number, IfcAttributeValue> | null } {
+  if (view?.isDeleted(expressId)) return { tokens: null, isOverlayOnly: false, overlayMap: null };
+  const overlayMap = view?.getPositionalMutationsForEntity(expressId) ?? null;
+  const sourceTokens = readSourceTokens(dataStore, expressId);
+  if (sourceTokens) {
+    return { tokens: applyOverlayTokens(sourceTokens, overlayMap), isOverlayOnly: false, overlayMap };
+  }
+  const created = view?.getNewEntity(expressId);
+  if (created) {
+    const base = (created.attributes as IfcAttributeValue[]).map(serializeStepToken);
+    return { tokens: applyOverlayTokens(base, overlayMap), isOverlayOnly: true, overlayMap };
+  }
+  return { tokens: null, isOverlayOnly: false, overlayMap };
 }
 
 /**
@@ -70,13 +96,11 @@ function readSourceTokens(dataStore: IfcDataStore | null, expressId: number): st
  */
 function autoFollowWrappers(
   startId: number,
-  dataStore: IfcDataStore | null,
-  isDeleted: (id: number) => boolean,
+  readTokens: (id: number) => string[] | null,
 ): number {
   let current = startId;
   for (let i = 0; i < AUTO_FOLLOW_DEPTH; i++) {
-    if (isDeleted(current)) return current;
-    const tokens = readSourceTokens(dataStore, current);
+    const tokens = readTokens(current);
     if (!tokens || tokens.length !== 1) return current;
     const m = tokens[0].match(/^#(\d+)$/);
     if (!m) return current;
@@ -104,6 +128,7 @@ export function RawStepCard({
   dataStore,
   enableEditing,
 }: RawStepCardProps) {
+  const { t } = useTranslation();
   // Subscribe to the mutation version so overlay overrides re-render
   // here exactly when they would in the Properties tab.
   const mutationVersion = useViewerStore((s) => s.mutationVersion);
@@ -114,9 +139,7 @@ export function RawStepCard({
   // Reset whenever the root selection changes — drilling stays scoped
   // to a single 3D click, otherwise the UI feels haunted.
   const [navStack, setNavStack] = useState<number[]>([]);
-  useEffect(() => {
-    setNavStack([]);
-  }, [modelId, entityId]);
+  if (useChanged([modelId, entityId])) setNavStack([]);
 
   const currentId = navStack.length > 0 ? navStack[navStack.length - 1] : entityId;
   const isAtRoot = navStack.length === 0;
@@ -144,30 +167,7 @@ export function RawStepCard({
   // NewEntity records otherwise. Per-index overrides land on top.
   const { tokens, isOverlayOnly, overlayMap } = useMemo(() => {
     const view = getMutationView(modelId);
-    const overlay = view?.getPositionalMutationsForEntity(currentId) ?? null;
-
-    const sourceTokens = readSourceTokens(dataStore, currentId);
-    if (sourceTokens) {
-      return {
-        tokens: applyOverlayTokens(sourceTokens, overlay),
-        isOverlayOnly: false,
-        overlayMap: overlay,
-      };
-    }
-
-    if (view) {
-      const overlayEntity = view.getNewEntity(currentId);
-      if (overlayEntity) {
-        const baseTokens = (overlayEntity.attributes as IfcAttributeValue[]).map(serializeStepToken);
-        return {
-          tokens: applyOverlayTokens(baseTokens, overlay),
-          isOverlayOnly: true,
-          overlayMap: overlay,
-        };
-      }
-    }
-
-    return { tokens: null as string[] | null, isOverlayOnly: false, overlayMap: overlay };
+    return readEffectiveTokens(dataStore, currentId, view);
     // mutationVersion forces this hook to re-run when any overlay
     // (positional or overlay-entity) changes — overlay maps are
     // mutated in place, so identity-based memoization isn't enough.
@@ -178,7 +178,7 @@ export function RawStepCard({
   // "Arg N" for entities the generated registry doesn't know.
   const attributeNames = useMemo(() => getAttributeNames(currentType) ?? [], [currentType]);
 
-  // Per-row mutation indicator — drives the purple dot.
+  // Per-row mutation indicator — drives the accent dot.
   const mutatedIndices = useMemo(() => {
     if (!overlayMap) return new Set<number>();
     return new Set(overlayMap.keys());
@@ -191,8 +191,7 @@ export function RawStepCard({
   const handleNavigate = useCallback(
     (refId: number) => {
       const view = getMutationView(modelId);
-      const isDeleted = (id: number) => view?.isDeleted?.(id) ?? false;
-      const target = autoFollowWrappers(refId, dataStore, isDeleted);
+      const target = autoFollowWrappers(refId, (id) => readEffectiveTokens(dataStore, id, view).tokens);
       setNavStack((prev) => {
         // No-op if the user is already viewing the target — refs that
         // self-loop or land on the current node would otherwise grow
@@ -215,70 +214,66 @@ export function RawStepCard({
 
   if (!tokens || tokens.length === 0) {
     return (
-      <div className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-6 text-center">
-        <FileBox className="h-5 w-5 mx-auto mb-2 text-zinc-400" />
-        <p className="text-xs font-mono text-zinc-500 dark:text-zinc-500">
+      <div className="rounded-md border border-border bg-card p-6 text-center">
+        <FileBox className="h-5 w-5 mx-auto mb-2 text-muted-foreground" />
+        <p className="text-xs font-mono text-muted-foreground">
           {dataStore
-            ? `Entity #${currentId} has no positional STEP arguments`
-            : 'Raw STEP is unavailable for this model'}
+            ? t('properties.rawStep.noPositionalArgs', { id: currentId })
+            : t('properties.rawStep.unavailable')}
         </p>
         {!isAtRoot && (
-          <button
-            type="button"
+          <PlainButton
             onClick={handleResetToRoot}
-            className="mt-3 text-[10px] font-mono text-emerald-600 dark:text-emerald-400 hover:underline"
+            className={cn(TEXT_LINK_CLASS, 'mt-3 font-mono text-2xs')}
           >
-            ← Back to {entityType} #{entityId}
-          </button>
+            {t('properties.rawStep.backToRoot', { type: entityType, id: entityId })}
+          </PlainButton>
         )}
       </div>
     );
   }
 
   return (
-    <div className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 overflow-hidden">
+    <div className="rounded-md border border-border bg-card overflow-hidden">
       {/* Breadcrumb (only when drilled in) */}
       {!isAtRoot && (
-        <div className="flex items-center gap-1 px-2 py-1.5 border-b border-zinc-200 dark:border-zinc-800 bg-emerald-50/40 dark:bg-emerald-950/15 text-[10px] font-mono">
-          <button
-            type="button"
+        <div className="flex items-center gap-1 px-2 py-1.5 border-b border-border bg-muted text-2xs font-mono">
+          <PlainButton
             onClick={handleBack}
-            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded hover:bg-emerald-100 dark:hover:bg-emerald-900/40 text-emerald-700 dark:text-emerald-400"
-            title="Back one step"
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded hover:bg-background text-foreground"
+            title={t('properties.rawStep.backOneStepTooltip')}
           >
             <ArrowLeft className="h-3 w-3" />
-            <span>back</span>
-          </button>
-          <button
-            type="button"
+            <span>{t('properties.rawStep.back')}</span>
+          </PlainButton>
+          <PlainButton
             onClick={handleResetToRoot}
-            className="px-1 py-0.5 rounded text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 truncate"
-            title={`Back to selected entity ${entityType} #${entityId}`}
+            className="px-1 py-0.5 rounded text-muted-foreground hover:bg-background hover:text-foreground truncate"
+            title={t('properties.rawStep.backToSelectedTooltip', { type: entityType, id: entityId })}
           >
             {entityType} #{entityId}
-          </button>
+          </PlainButton>
           {navStack.map((id, i) => (
             <span key={`${id}-${i}`} className="flex items-center gap-1 min-w-0">
-              <ChevronRight className="h-3 w-3 text-zinc-400 shrink-0" />
-              <button
-                type="button"
+              <ChevronRight className="h-3 w-3 text-muted-foreground shrink-0" />
+              <PlainButton
                 onClick={() => setNavStack(navStack.slice(0, i + 1))}
                 disabled={i === navStack.length - 1}
-                className="px-1 py-0.5 rounded text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:hover:bg-transparent disabled:text-emerald-700 dark:disabled:text-emerald-400 disabled:font-semibold truncate"
+                className="px-1 py-0.5 rounded text-muted-foreground hover:bg-background hover:text-foreground disabled:cursor-default disabled:hover:bg-transparent disabled:text-foreground disabled:font-semibold truncate"
               >
                 #{id}
-              </button>
+              </PlainButton>
             </span>
           ))}
         </div>
       )}
 
       {/* Header */}
-      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/40">
+      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-border bg-muted/50">
         <div className="flex items-center gap-2 min-w-0">
-          <FileBox className="h-3.5 w-3.5 text-purple-600 dark:text-purple-400 shrink-0" />
+          <FileBox className="h-3.5 w-3.5 text-overlay-accent shrink-0" />
           <span
-            className="font-mono text-[11px] font-semibold tracking-wide text-zinc-700 dark:text-zinc-200 truncate"
+            className="font-mono text-2xs font-semibold tracking-wide text-muted-foreground dark:text-foreground truncate"
             title={`${currentType} #${currentId}`}
           >
             {currentType} #{currentId}
@@ -286,11 +281,10 @@ export function RawStepCard({
         </div>
         {isOverlayOnly && (
           <span
-            className="inline-flex items-center gap-1 rounded-sm border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 px-1.5 py-0.5 text-[9px] font-mono uppercase tracking-wider text-emerald-700 dark:text-emerald-300"
-            title="This entity was added through the overlay (bim.store.addEntity / addColumn)."
+            className="inline-flex items-center gap-1 rounded-sm border border-line-strong bg-muted px-1.5 py-0.5 text-2xs font-mono uppercase tracking-wider text-foreground"
+            title={t('properties.rawStep.overlayAddedTooltip')}
           >
-            <Sparkles className="h-2.5 w-2.5" />
-            New
+            {t('properties.rawStep.newBadge')}
           </span>
         )}
       </div>
@@ -298,7 +292,9 @@ export function RawStepCard({
       {/* Rows */}
       <div className="divide-y-0">
         {tokens.map((token, idx) => {
-          const name = attributeNames[idx] || `Arg ${idx}`;
+          // Fallback name uses the 1-based position so it stays aligned with
+          // the bracketed index shown in each row (which is also 1-based).
+          const name = attributeNames[idx] || t('properties.rawStep.argN', { n: idx + 1 });
           return (
             <RawStepRow
               key={idx}
@@ -316,15 +312,10 @@ export function RawStepCard({
       </div>
 
       {/* Help footer */}
-      <div className="flex items-start gap-2 px-3 py-2 border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-900/30">
-        <Info className="h-3 w-3 mt-0.5 text-zinc-400 dark:text-zinc-500 shrink-0" />
-        <p className="text-[10.5px] font-mono leading-relaxed text-zinc-500 dark:text-zinc-500">
-          STEP literals: numbers, <code className="px-0.5 rounded bg-zinc-200/60 dark:bg-zinc-800/60">$</code> for null,{' '}
-          <code className="px-0.5 rounded bg-zinc-200/60 dark:bg-zinc-800/60">.T.</code>/
-          <code className="px-0.5 rounded bg-zinc-200/60 dark:bg-zinc-800/60">.F.</code> for booleans,{' '}
-          <code className="px-0.5 rounded bg-zinc-200/60 dark:bg-zinc-800/60">#42</code> for refs (click to drill),{' '}
-          <code className="px-0.5 rounded bg-zinc-200/60 dark:bg-zinc-800/60">.AREA.</code> for enums. Edits
-          land on the export overlay — undo/redo via the toolbar.
+      <div className="flex items-start gap-2 px-3 py-2 border-t border-border bg-muted/40">
+        <Info className="h-3 w-3 mt-0.5 text-muted-foreground shrink-0" />
+        <p className="text-2xs font-mono leading-relaxed text-muted-foreground">
+          {t('properties.rawStep.footerHelp')}
         </p>
       </div>
     </div>

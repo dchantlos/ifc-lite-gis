@@ -34,11 +34,20 @@
 
 export { HeadlessLikeBackend, expandTypes, isProductType } from './headless-backend.js';
 export { InMemoryModelRegistry } from './context.js';
+// Blank/whitespace-only name handling (a present-but-blank
+// IFCBUILDINGSTOREY/IFCMATERIAL Name should fall through to the caller's
+// own placeholder the same way a null/undefined one does): shared with
+// every other MCP call site with the same shape, node-free so it belongs
+// on this browser-safe entrypoint too.
+export { isBlank, firstNonBlank } from './material-naming.js';
 export type {
   LoadedModel,
   ModelRegistry,
 } from './context.js';
 export { ToolErrorCode, ToolExecutionError, toolError } from './errors.js';
+// The same JSON Schema validator the server runs, so an in-page dispatcher
+// enforces exactly what its advertised tool schemas say (node-free).
+export { validateInput } from './validate.js';
 export type { ToolErrorCodeValue, ToolErrorOptions } from './errors.js';
 export {
   PROTOCOL_VERSION,

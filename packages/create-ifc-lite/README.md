@@ -1,25 +1,27 @@
 # create-ifc-lite
 
-Scaffolds an IFClite project in seconds. One command, working code.
+Scaffolds an IFClite project with runnable code and a resolved dependency lock.
 
 ## Usage
 
 ```bash
-npx create-ifc-lite <project-name> [--template <type>]
+npx create-ifc-lite [project-name] [--template <type>]
 ```
 
-That's it — no install step. The scaffolder picks `basic` if you don't pass a template.
+The project name defaults to `my-ifc-app`.
+
+The scaffolder picks `basic` by default. It pins inspected IFClite releases, skips releases whose required worker files are missing, and checks their transitive IFClite dependencies. It resolves the complete dependency set with npm, checks peer constraints, and writes `package-lock.json` without running dependency install scripts. Run `npm ci` in the generated project to install that exact set; commit the lockfile so teammates and CI use the same versions.
 
 ## Templates
 
 ```bash
 # Minimal TypeScript project — parse an IFC file from a script
 npx create-ifc-lite my-app
-cd my-app && npm install && npm run parse ./model.ifc
+cd my-app && npm ci && npm run parse ./model.ifc
 
 # WebGPU 3D viewer (React + Vite + drag-and-drop)
 npx create-ifc-lite my-viewer --template react
-cd my-viewer && npm install && npm run dev
+cd my-viewer && npm ci && npm run dev
 
 # Three.js (WebGL) viewer
 npx create-ifc-lite my-viewer --template threejs
@@ -49,11 +51,12 @@ Each template ships with a `README.md` documenting what it does and how to exten
 
 | Flag | Description |
 |------|-------------|
-| `--template <type>` | One of `basic`, `react`, `threejs`, `babylonjs`, `server`, `server-native` |
-| `--help` | Show help |
+| `-t`, `--template <type>` | One of `basic`, `react`, `threejs`, `babylonjs`, `server`, `server-native` |
+| `-v`, `--version` | Print the create-ifc-lite version |
+| `-h`, `--help` | Show help |
 
 ## Learn more
 
-- [IFClite docs](https://louistrue.github.io/ifc-lite/)
-- [GitHub repo](https://github.com/louistrue/ifc-lite)
-- [Quick Start guide](https://github.com/louistrue/ifc-lite/blob/main/https://louistrue.github.io/ifc-lite/guide/quickstart/)
+- [IFClite docs](https://ifclite.dev/docs/)
+- [GitHub repo](https://github.com/LTplus-AG/ifc-lite)
+- [Quick Start guide](https://ifclite.dev/docs/guide/quickstart/)

@@ -1,0 +1,365 @@
+#!/usr/bin/env node
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+/**
+ * Run the model as a PURE FUNCTION: delimited text in, strict JSON out, nothing
+ * else. This is the only file that knows which backend runs.
+ *
+ * WHY NO TOOLS, NO SHELL, NO MCP, NO REPOSITORY ACCESS. Prompt injection through
+ * PR content is not theoretical here: a bash instruction planted in a PR TITLE
+ * was executed against Anthropic's own review action (CVSS 9.4), and CodeRabbit
+ * had an RCE via a `rubocop.yml` in a pull request that leaked an App key with
+ * write access to roughly a million repositories. A reviewer that can execute
+ * repository content is an RCE surface. This one cannot: the model has no
+ * engine to fire. The worst a malicious diff can do is make it emit a lying
+ * finding, which is the failure mode every reviewer already has and which
+ * validate-findings.mjs bounds mechanically.
+ *
+ * WHY NOT `anthropics/claude-code-action`. Its value-add over a bare CLI call is
+ * progress tracking and comment posting, and posting is exactly its broken
+ * layer: #1679 (open) exits 0 after failing to post every comment, reported as
+ * forty consecutive runs logging `Posted 0/N`. We keep its auth mechanism -- the
+ * same `CLAUDE_CODE_OAUTH_TOKEN`, the same subscription -- and own the posting.
+ *
+ * WHAT THIS FILE MUST NEVER DO, and it is the reason it exists as a separate
+ * step: EMIT A CLEAN VERDICT IT DID NOT EARN. The review gate one layer up
+ * cannot tell "the model had nothing to say" from "the model was throttled into
+ * saying nothing but something still posted" (that gate's stated hole 3). So the
+ * distinction has to be made HERE, while the exit code and stderr still exist:
+ *
+ *   - ANY non-zero exit, or `is_error: true`, or an unparseable envelope, is a
+ *     job failure. Full stop. There is no "degrade to clean" path in this file.
+ *     An unknown error shape therefore still fails loudly; classification below
+ *     only improves the label a human reads.
+ *   - A drained subscription pool surfaces as an error, not as a short answer.
+ *     `QUOTA_DRAINED` is a distinct class because its remedy is distinct: do NOT
+ *     re-run, the pool refills on a clock and a retry spends nothing but time.
+ *
+ * THE HOLE THAT REMAINS, STATED: a throttle that manifests as a syntactically
+ * valid but degraded answer is invisible to this file. No API reports it. The
+ * backstop is downstream and mechanical -- validate-findings.mjs requires
+ * `files_reviewed` to name every file we sent and requires verbatim quotes from
+ * the patches, so a model that did not actually read the diff cannot pass. A
+ * model that read it and reviewed it badly is not caught by anything here; that
+ * is the precision instrument's job, not this one's.
+ *
+ * FAILURE CLASSES:
+ *
+ *   QUOTA_DRAINED    Usage limit hit. REMEDY: do not re-run until the pool
+ *                    resets. A retry burns time and changes nothing.
+ *   AUTH_FAILED      Token missing, expired or rejected. REMEDY: refresh
+ *                    CLAUDE_CODE_OAUTH_TOKEN with `claude setup-token`.
+ *   MODEL_ERROR      Any other non-zero exit or `is_error`. REMEDY: read the
+ *                    captured stderr, which is printed verbatim.
+ *   CLI_SILENT_EXIT  Non-zero with no diagnostic stderr. The live session-limit
+ *                    shape may still leave an opaque JSON envelope on stdout.
+ *   EMPTY_RESPONSE   The CLI succeeded and produced nothing. Treated as failure
+ *                    rather than as an empty review.
+ *   BAD_ENVELOPE     The CLI's own JSON wrapper did not parse.
+ *
+ * STATED HOLES:
+ *
+ *   1. The classifier matches on message TEXT, which is a third party's wording
+ *      and can change. The catch-all is what makes that safe: an unrecognised
+ *      error is MODEL_ERROR and still fails. Only the label degrades, never the
+ *      verdict.
+ *   2. The exact wording of an OAuth quota exhaustion in headless mode is
+ *      UNVERIFIED. It is captured the first time it happens and the pattern list
+ *      updated then. Guessing a pattern now and calling it measured would be the
+ *      kind of claim this repository's gates exist to catch.
+ */
+
+import { readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { isMainEntry } from '../lib/is-main-entry.mjs';
+export { fenceUntrusted } from './prompt-paths.mjs';
+import { buildUserPrompt } from './review-prompt.mjs';
+import { resolveProviderFallbacks, describeProviderFallbacks } from './provider-fallbacks.mjs';
+import { RunReviewerError } from './lib/run-reviewer-error.mjs';
+import { checkToken, resolveTokens } from './lib/credentials.mjs';
+import { maybeRunEnsemble } from './ensemble-reviewer.mjs';
+import { redactSecrets } from './lib/redact-secrets.mjs';
+import { buildClaudeCliArgs } from './lib/prompt-parts.mjs';
+import { normalizeClaudeEffort } from './lib/review-reasoning.mjs';
+
+export { RunReviewerError, checkToken, resolveTokens };
+
+/**
+ * A DENY-LIST, and it cannot promise completeness -- an earlier comment here
+ * claimed it named "every tool the CLI could offer", which no deny-list can
+ * guarantee: a tool added in a future CLI version is absent from this list and
+ * therefore allowed. What actually bounds the blast radius is `--max-turns 1`
+ * plus an empty MCP config and an empty cwd. The list is defence in depth over
+ * those, not the defence itself. An allow-list would be stronger; it is not used
+ * because the CLI's allow-list spelling is unverified at the pinned version, and
+ * asserting an unverified flag works is how a guard ends up inert.
+ */
+export const DISALLOWED_TOOLS = [
+  'Bash', 'Edit', 'Write', 'Read', 'Glob', 'Grep',
+  'WebFetch', 'WebSearch', 'Task', 'NotebookEdit', 'TodoWrite',
+].join(',');
+
+/**
+ * Matched against the CLI's stderr and error text, most specific first.
+ * Order matters: an auth failure often also mentions a limit.
+ */
+const CLASSES = [
+  ['AUTH_FAILED', /invalid[_ -]?api[_ -]?key|unauthor|authentication|401|expired token|not logged in/i],
+  ['QUOTA_DRAINED', /usage limit|rate.?limit|quota|429|overloaded|capacity|insufficient credit/i],
+];
+
+/** @param {string} text */
+export function classify(text) {
+  for (const [reason, re] of CLASSES) {
+    if (re.test(String(text))) return reason;
+  }
+  return 'MODEL_ERROR';
+}
+
+/**
+ * @param {object} opts
+ * @param {(cmd: string, args: string[], stdin: string) => {status: number|null, stdout: string, stderr: string, error?: Error}} opts.spawn
+ *   Injected so every branch is reachable in tests without a model, a token, or
+ *   a network. The shipped caller passes a real spawnSync wrapper.
+ */
+/** `checkToken`/`resolveTokens` moved to ./lib/credentials.mjs (module-size budget); re-exported above. */
+
+/**
+ * How this lane actually invokes the CLI. It lived as an anonymous lambda inside
+ * `main` below, which meant the second CLI that needed it -- the judge -- could
+ * not import it and silently ran with `spawn === undefined`: `spawn is not a
+ * function`, swallowed by the judge's fail-soft catch, exit 0, every review
+ * posted unjudged while the log said the judge had run. Exported so there is one
+ * definition and the maxBuffer cannot drift between two callers.
+ *
+ * It is also the DEFAULT below, because the failure it caused was invisible
+ * exactly because the parameter was optional and every test injected a fake.
+ */
+export const realSpawn = (cmd, a, stdin, env) =>
+  spawnSync(cmd, a, { input: stdin, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env });
+
+export function runReviewer({ prompt, systemPrompt = null, model, effort = null, spawn = realSpawn, token = null }) {
+  const { args, systemPromptPassed } = buildClaudeCliArgs({ model, disallowedTools: DISALLOWED_TOOLS, effort, systemPrompt });
+  const stdinPrompt = systemPrompt && !systemPromptPassed ? `${systemPrompt}\n\n${prompt}` : prompt;
+  const env = token === null ? undefined : { ...process.env, CLAUDE_CODE_OAUTH_TOKEN: token };
+  const r = spawn('claude', args, stdinPrompt, env);
+
+  if (r.error) {
+    throw new RunReviewerError(
+      'MODEL_ERROR',
+      `Could not spawn the reviewer CLI: ${r.error.message}. REMEDY: check the CLI is installed on ` +
+        'the runner and on PATH.',
+    );
+  }
+  const stderr = String(r.stderr ?? '');
+  if (r.status !== 0) {
+    const output = `${stderr}\n${r.stdout ?? ''}`;
+    const classified = classify(output);
+    // Run 33802488121 measured the second early-exit shape: exit 1 and empty
+    // stderr, but an opaque stdout envelope that contains no recognised
+    // diagnostic. It is still an exit before a usable review, and treating the
+    // envelope's mere bytes as MODEL_ERROR prevents the independent provider
+    // from taking over. Preserve specific auth/quota text wherever the CLI
+    // writes it; only the otherwise-unclassified, stderr-empty shape is silent.
+    const reason = classified !== 'MODEL_ERROR'
+      ? classified
+      : stderr.trim() === ''
+        ? 'CLI_SILENT_EXIT'
+        : 'MODEL_ERROR';
+    // CLI_SILENT_EXIT carries the CLI's own stdout excerpt on top of the
+    // remedy: with stderr empty there is otherwise nothing to diagnose from,
+    // and run 33802488121's opaque envelope is exactly the shape this is for.
+    // Capped at 1500 chars, read from `r.stdout` alone, and `redactSecrets`-ed
+    // as a backstop should a future CLI version echo its own env into stdout.
+    const rawStdout = redactSecrets(String(r.stdout ?? '').slice(0, 1500).trim());
+    const stdoutNote = reason === 'CLI_SILENT_EXIT' ? `\n--- stdout ---\n${rawStdout || '(empty)'}` : '';
+    throw new RunReviewerError(
+      reason,
+      `The reviewer CLI exited ${r.status}. ${remedyFor(reason)}\n--- stderr ---\n${stderr.trim() || '(empty)'}${stdoutNote}`,
+      { stdoutExcerpt: reason === 'CLI_SILENT_EXIT' ? rawStdout : null },
+    );
+  }
+
+  let envelope;
+  try {
+    envelope = JSON.parse(String(r.stdout ?? ''));
+  } catch (err) {
+    throw new RunReviewerError(
+      'BAD_ENVELOPE',
+      `The CLI exited 0 but its JSON envelope did not parse: ${err.message}. Treated as a failure ` +
+        'rather than as an empty review, because a review nobody can read is not a clean review.',
+    );
+  }
+  // `is_error: true` alongside exit 0 is the shape claude-code-action #1644
+  // describes, and the reason an exit code alone is not evidence here either.
+  if (envelope?.is_error === true) {
+    const reason = classify(`${envelope?.result ?? ''}\n${stderr}`);
+    throw new RunReviewerError(
+      reason,
+      `The CLI reported is_error while exiting 0. ${remedyFor(reason)}\n` +
+        `--- result ---\n${String(envelope?.result ?? '(none)').slice(0, 2000)}`,
+    );
+  }
+  const text = String(envelope?.result ?? '').trim();
+  if (text === '') {
+    throw new RunReviewerError(
+      'EMPTY_RESPONSE',
+      'The CLI succeeded and produced no text. An empty response is NOT a clean review: it is ' +
+        'indistinguishable from a model that never read the diff, which is the whole reason this ' +
+        'lane exists. REMEDY: re-run once; if it recurs, capture the envelope and treat it as a ' +
+        'CLI defect rather than a verdict.',
+    );
+  }
+  return { text, envelope };
+}
+
+function remedyFor(reason) {
+  if (reason === 'QUOTA_DRAINED') {
+    return 'QUOTA_DRAINED: the subscription pool is spent. REMEDY: do NOT re-run until it resets; a retry costs time and changes nothing.';
+  }
+  if (reason === 'AUTH_FAILED') {
+    return 'AUTH_FAILED. REMEDY: refresh the token with `claude setup-token` and update the CLAUDE_CODE_OAUTH_TOKEN secret.';
+  }
+  if (reason === 'CLI_SILENT_EXIT') {
+    return 'CLI_SILENT_EXIT: the CLI exited before producing a usable review. REMEDY: use an independent provider or inspect the captured process output.';
+  }
+  return 'MODEL_ERROR. REMEDY: read the captured stderr below.';
+}
+
+/**
+ * Retry only credential-specific failures: first across independent Claude
+ * accounts, then across providers. Request/model/output failures stay failed.
+ *
+ * `providerFallback` accepts EITHER shape, for backward compatibility with
+ * every existing caller and test that passes a single function:
+ *   - a plain `(prompt) => text` function, treated as one provider labelled
+ *     `'openai-fallback'` (the label existing tests and logs already assert);
+ *   - an array of `{ label, run, supportsSystemPrompt? }`, tried IN ORDER. A
+ *     provider receives `(prompt, { systemPrompt })` only when it opts in via
+ *     `supportsSystemPrompt: true` or declares a 2-argument `run(prompt, opts)`;
+ *     single-argument fallbacks receive the combined `systemPrompt + prompt` so
+ *     legacy callers never lose the rubric. The first to succeed wins; if every
+ *     one throws, the final error names all of their messages so a misconfigured
+ *     second provider is never hidden behind a first failure.
+ */
+export function runReviewerWithFailover({ prompt, systemPrompt = null, model, effort = null, tokens, spawn, providerFallback = null }) {
+  const hasTokens = Array.isArray(tokens) && tokens.length > 0;
+  const noCredential = new RunReviewerError('AUTH_MISSING', 'No usable credential was resolved.');
+  if (!hasTokens && !providerFallback) throw noCredential;
+  const RETRYABLE = new Set(['AUTH_FAILED', 'QUOTA_DRAINED', 'CLI_SILENT_EXIT']);
+  let last = noCredential;
+  for (const [i, t] of hasTokens ? tokens.entries() : []) {
+    try {
+      const r = runReviewer({ prompt, systemPrompt, model, effort, token: t.token, spawn });
+      if (i > 0) console.log(`auth: succeeded on ${t.label} after ${tokens[0].label} failed.`);
+      return r;
+    } catch (err) {
+      last = err;
+      const more = i + 1 < tokens.length;
+      if (!(err instanceof RunReviewerError) || !RETRYABLE.has(err.reason)) throw err;
+      if (err.reason === 'CLI_SILENT_EXIT' && err.stdoutExcerpt !== null) {
+        console.log(`auth: ${t.label} CLI_SILENT_EXIT stdout (first 800 chars): ${err.stdoutExcerpt.slice(0, 800) || '(empty)'}`);
+      }
+      if (!more) break;
+      console.log(`auth: ${t.label} failed with ${err.reason}; trying ${tokens[i + 1].label}.`);
+    }
+  }
+  if (providerFallback) {
+    const providers = Array.isArray(providerFallback)
+      ? providerFallback
+      : [{ label: 'openai-fallback', run: (p) => providerFallback(p) }];
+    const failures = [];
+    for (const provider of providers) {
+      console.log(`auth: Claude failed with ${last.reason}; trying ${provider.label}.`);
+      try {
+        const supportsSplit = provider.supportsSystemPrompt === true || provider.run.length >= 2;
+        const outcome = systemPrompt && supportsSplit
+          ? provider.run(prompt, { systemPrompt })
+          : provider.run(systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt);
+        const text = typeof outcome === 'string' ? outcome : outcome.text;
+        const usedModel = typeof outcome === 'string' ? undefined : outcome.model;
+        console.log(`auth: ${provider.label} succeeded${usedModel ? ` (model=${usedModel})` : ''}.`);
+        return { text, envelope: { provider: provider.label, ...(usedModel ? { model: usedModel } : {}) } };
+      } catch (error) {
+        console.log(`auth: ${provider.label} failed: ${error.message}`);
+        failures.push(`${provider.label}: ${error.message}`);
+      }
+    }
+    if (failures.length > 0) {
+      throw new RunReviewerError(
+        'FALLBACK_ERROR',
+        `Claude failed with ${last.reason}, and every independent provider failed:\n${failures.join('\n')}`,
+      );
+    }
+  }
+  throw last;
+}
+
+async function main() {
+  const args = { rubric: null, input: null, out: null, model: 'sonnet', retryNote: null, retryReason: null };
+  const FLAGS = new Map([['--rubric', 'rubric'], ['--input', 'input'], ['--out', 'out'], ['--model', 'model'], ['--retry-note', 'retryNote'], ['--retry-reason', 'retryReason']]); // optional: retry-prompt.mjs
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i += 1) {
+    const key = FLAGS.get(argv[i]);
+    if (!key) throw new RunReviewerError('BAD_ARGS', `Unrecognised argument \`${argv[i]}\`.`);
+    if (argv[i + 1] === undefined) throw new RunReviewerError('BAD_ARGS', `\`${argv[i]}\` needs a value.`);
+    args[key] = argv[i + 1];
+    i += 1;
+  }
+  for (const k of ['rubric', 'input', 'out']) {
+    if (!args[k]) throw new RunReviewerError('BAD_ARGS', `Pass \`--${k} <path>\`.`);
+  }
+
+  const rubric = readFileSync(args.rubric, 'utf8');
+  const input = JSON.parse(readFileSync(args.input, 'utf8'));
+  const userPrompt = buildUserPrompt(input, { retryNote: args.retryNote ? readFileSync(args.retryNote, 'utf8') : null, retryReason: args.retryReason ?? 'PROOF_OF_WORK_FAILED' });
+
+  // The configured parallel ensemble runs before the Claude/failover path.
+  // Both OpenRouter and OpenAI paths append paid attempts to the output sidecar.
+  process.env.OPENROUTER_TELEMETRY_PATH = `${args.out}.telemetry.jsonl`;
+  if (await maybeRunEnsemble({ env: process.env, input, prompt: userPrompt, systemPrompt: rubric, outPath: args.out })) return;
+
+  const tokens = resolveTokens(process.env);
+  const providers = resolveProviderFallbacks(process.env, { cacheKey: 'ifc-lite-review-v1' });
+  const effort = normalizeClaudeEffort(process.env.REVIEW_CLAUDE_EFFORT, 'high');
+  if (tokens.length === 0 && providers.length === 0) checkToken(process.env.CLAUDE_CODE_OAUTH_TOKEN);
+  console.log(tokens.length === 0
+    ? 'auth: no Claude credential configured; relying on the provider chain.'
+    : `auth: ${tokens[0].note}` + (tokens.length > 1
+      ? `, plus ${tokens.length - 1} fallback credential(s)`
+      : ', NO fallback configured (set CLAUDE_CODE_OAUTH_TOKEN_2 from a second account)'));
+  console.log(describeProviderFallbacks(providers));
+
+  const { text, envelope } = runReviewerWithFailover({
+    prompt: userPrompt,
+    systemPrompt: rubric,
+    model: args.model,
+    effort,
+    tokens,
+    spawn: realSpawn,
+    providerFallback: providers.length > 0 ? providers : null,
+  });
+
+  writeFileSync(args.out, text);
+  console.log(
+    `reviewer: ${input.files.length} file(s) reviewed, ${text.length} chars returned` +
+      (envelope?.num_turns !== undefined ? `, num_turns=${envelope.num_turns}` : ''),
+  );
+}
+
+if (isMainEntry(import.meta.url)) {
+  try {
+    await main();
+  } catch (err) {
+    if (err instanceof RunReviewerError) {
+      console.error(`❌ ${err.reason}: ${err.message}`);
+      if (err.reason === 'QUOTA_DRAINED') {
+        console.error('::error::QUOTA_DRAINED - the review pool is spent. Do not re-run until it resets.');
+      }
+      process.exit(1);
+    }
+    throw err;
+  }
+}

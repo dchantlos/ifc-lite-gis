@@ -1,6 +1,6 @@
 # @ifc-lite/bcf
 
-BCF (BIM Collaboration Format) support for IFClite. Reads and writes BCF 2.1 and 3.0 files — the issue-tracking format every BIM tool speaks (Revit, Archicad, Solibri, BIMcollab, etc.).
+BCF (BIM Collaboration Format) support for IFClite. Reads and writes BCF 2.1 and 3.0 files — the topic-tracking format every BIM tool speaks (Revit, Archicad, Solibri, BIMcollab, etc.).
 
 ## Installation
 
@@ -16,11 +16,11 @@ import { readBCF } from '@ifc-lite/bcf';
 const buffer = await fetch('coordination.bcf').then(r => r.arrayBuffer());
 const project = await readBCF(buffer);
 
-console.log(`${project.topics.length} topics, version ${project.version}`);
+console.log(`${project.topics.size} topics, version ${project.version}`);
 
-for (const topic of project.topics) {
+for (const topic of project.topics.values()) {
   console.log(`[${topic.priority}] ${topic.title}`);
-  console.log(`  by ${topic.author}, status: ${topic.status}`);
+  console.log(`  by ${topic.creationAuthor}, status: ${topic.topicStatus}`);
   console.log(`  ${topic.comments.length} comments, ${topic.viewpoints.length} viewpoints`);
 }
 ```
@@ -39,9 +39,9 @@ const topic = createBCFTopic({
   title: 'Missing fire rating on east-facade walls',
   author: 'reviewer@example.com',
   priority: 'High',
-  status: 'Open',
+  topicStatus: 'Open',
   topicType: 'Issue',
-  description: 'Walls on grid F1–F6 have no Pset_WallCommon.FireRating set.',
+  description: 'Walls on grid F1-F6 have no Pset_WallCommon.FireRating set.',
 });
 
 addTopicToProject(project, topic);
@@ -54,19 +54,30 @@ const url = URL.createObjectURL(blob);
 ## Add a viewpoint with selection
 
 ```typescript
-import { createViewpoint, addViewpointToTopic } from '@ifc-lite/bcf';
+import { createBCFTopic, createViewpoint, addViewpointToTopic } from '@ifc-lite/bcf';
+
+const topic = createBCFTopic({
+  title: 'Missing fire rating on east-facade walls',
+  author: 'reviewer@example.com',
+});
 
 const viewpoint = createViewpoint({
   camera: {
     position: { x: 50, y: 30, z: 12 },
     target: { x: 0, y: 0, z: 0 },
     up: { x: 0, y: 0, z: 1 },
-    fov: 60,
+    fov: Math.PI / 3, // field of view in radians (60 degrees)
+    // Required for BCF 3.0 (viewport width / height, must be > 0). v3_0's
+    // visinfo.xsd makes `<AspectRatio>` mandatory on every camera and this
+    // package will not invent one, so `writeBCF` throws for the whole archive
+    // on the first camera that lacks it. Omit it only when writing 2.1, which
+    // has no such element.
+    aspectRatio: 16 / 9,
   },
   // Highlight specific entities by their IFC GlobalId
-  selection: ['1abc2def3GhI4jKlM5nOpQ', '2bcd3efg4HiJ5kLmN6oPqR'],
-  // Hide unrelated context
-  visibility: { defaultVisibility: false, exceptions: ['1abc2def3GhI4jKlM5nOpQ'] },
+  selectedGuids: ['1abc2def3GhI4jKlM5nOpQ', '2bcd3efg4HiJ5kLmN6oPqR'],
+  // Isolate: show only these entities (isolation mode, defaultVisibility=false)
+  visibleGuids: ['1abc2def3GhI4jKlM5nOpQ'],
 });
 
 addViewpointToTopic(topic, viewpoint);
@@ -80,15 +91,27 @@ BCF identifies elements by IFC GlobalId (22-char base64). The package ships util
 import { ifcGuidToUuid, uuidToIfcGuid } from '@ifc-lite/bcf';
 
 const uuid = ifcGuidToUuid('1abc2def3GhI4jKlM5nOpQ');
-// → 'bd6f5b13-4c9d-4...'
+// → '649660a7-a290-d0ad-212d-52f585c58cda'
 
 const back = uuidToIfcGuid(uuid);
 // → '1abc2def3GhI4jKlM5nOpQ'
 ```
 
+## Also included
+
+- `createBCFFromIDSReport` - turn an IDS validation report into a BCF file, one topic per failing spec
+- `computeMarkerPositions` - viewer-agnostic 3D topic marker positions for any renderer to draw
+- Camera round-trip helpers (`cameraToPerspective`, `orthogonalToCamera`, ...) and section-plane conversion
+- Comments and status: `createBCFComment`, `addCommentToTopic`, `updateTopicStatus`
+- `extractViewpointState` - read camera, selection, visibility and section planes back out of a viewpoint
+- `translateViewpoint` / `viewpointFromWorld` - move a viewpoint between world coordinates and a shifted render frame
+- `fillMissingSnapshots` / `placeholderSnapshotPng` - give snapshot-less viewpoints a placeholder image for tools that require one
+- `toARGBColor` / `parseARGBColor` - BCF `ARGB` hex colours
+- `generateIfcGuid`, `generateUuid`, `isValidIfcGuid`, `isValidUuid`
+
 ## API
 
-See the [BCF Guide](https://louistrue.github.io/ifc-lite/guide/bcf/) and [API Reference](https://louistrue.github.io/ifc-lite/api/typescript/#ifc-litebcf).
+See the [BCF Guide](https://ifclite.dev/docs/guide/bcf/) and [API Reference](https://ifclite.dev/docs/api/typescript/#ifc-litebcf).
 
 ## License
 

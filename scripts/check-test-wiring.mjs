@@ -1,0 +1,395 @@
+#!/usr/bin/env node
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+/**
+ * Guard: nothing in this repo may LOOK enforced while never executing.
+ *
+ * Part 1 (the original) — every workspace package that contains test files
+ * must have a `test` script in its package.json, otherwise `turbo test`
+ * silently skips it and the suite never runs in CI (this happened to
+ * @ifc-lite/ifcx and @ifc-lite/renderer — 13 test files dark for months).
+ *
+ * Part 2 — the same absence one directory over. `PACKAGE_PARENTS` is
+ * `packages` + `apps`, and `scripts/` is neither — yet `scripts/` is where
+ * this repo keeps its gates. PR #3062 shipped a gate script AND its test
+ * with no workflow step, no package.json script and no turbo task, and
+ * nothing flagged it: a guard that is never invoked is the same absence as a
+ * guard that finds nothing, and it is invisible in exactly the same way.
+ * Parts 2a/2b below make each half of that a hard failure.
+ *
+ *   2a. GATE SCRIPTS. Every `check-*` / `verify-*` script under `scripts/`
+ *       — at ANY depth, and in `.mjs`, `.js` or `.cjs` — must be reachable
+ *       from a GitHub Actions workflow: a workflow naming `scripts/<file>`
+ *       directly, or a root package.json script that runs it where that
+ *       script name is itself reachable from a workflow through `pnpm <name>`
+ *       (transitively: check-changesets.mjs is run by `lint`, and the Lint
+ *       job runs `pnpm lint`), or a workspace package's script reached by a
+ *       task CI fans out, or — one layer below all of those — a file that a
+ *       script already reached imports or spawns. A package.json entry ALONE
+ *       is not wiring: an entry nobody calls executes exactly as often as no
+ *       entry at all, which is the vacuity this part exists to reject.
+ *
+ *   2b. GATE TESTS. Every `*.test.mjs` under `scripts/` must be named by a
+ *       workflow `node --test` invocation, literally or through a
+ *       single-level `<dir>/*.test.mjs` glob. #3038 added such a catch-all,
+ *       which has since grown to `scripts/`, `scripts/lib/`,
+ *       `scripts/fixtures/` and `scripts/docs/`, so tests in those
+ *       directories are wired by construction — but only those: a bare shell
+ *       glob has no `**` behaviour, so a test landing in any other
+ *       subdirectory of `scripts/` is unrun and unreported, and this is what
+ *       notices. The directory list is not restated in the failure message —
+ *       that message is derived from the workflow text, because the list here
+ *       drifted once already. It is checked SEPARATELY from 2a on purpose: #3038's
+ *       catch-all would otherwise let a gate whose test runs, but whose
+ *       script never executes, pass as "wired" — still the #3062 failure.
+ *
+ * A gate that deliberately does not run in CI (a local pre-push convenience,
+ * a developer-facing report, an unadopted proposal) declares itself with an
+ * `@unwired-by-design <reason>` line in its own header. Those are listed in
+ * this checker's OK output rather than hidden, because an undeclared
+ * exception and a declared one differ only in whether anyone can see it. The
+ * marker is a BLANKET escape and nothing here judges the reason's quality —
+ * see `unwiredReason` for what that does and does not buy.
+ *
+ * The workflow-text readers live in lib/test-wiring-workflows.mjs, whose
+ * header says what reading workflows lexically cannot see. Part 2a's scripts/
+ * reference graph lives in lib/test-wiring-script-reach.mjs.
+ *
+ * `--root <dir>` points every read at an alternate tree, exactly like
+ * scripts/check-test-glob-coverage.mjs's `--root`; the regression harness
+ * (scripts/check-test-wiring.test.mjs) uses it to drive the unmodified
+ * checker against synthetic fixture trees, never real repo state.
+ *
+ * Run via `pnpm check:test-wiring` (wired into the CI node-test job); its own
+ * regression harness runs in .github/workflows/test.yml.
+ */
+
+import { readdirSync, readFileSync, existsSync, statSync } from 'node:fs';
+import { join, dirname, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { stripYamlComments } from './lib/server-bin-targets-parse.mjs';
+import { listWorkspacePackages } from './lib/list-workspace-packages.mjs';
+import { isMainEntry } from './lib/is-main-entry.mjs';
+import {
+  reachableScriptNames,
+  reachableTaskNames,
+  testRunnerTargets,
+  workflowExecutableText,
+} from './lib/test-wiring-workflows.mjs';
+import {
+  findScriptFiles,
+  reachableScriptFiles,
+  SKIP_DIRS,
+  TEST_SUFFIX_RE,
+} from './lib/test-wiring-script-reach.mjs';
+
+// Deliberately a literal here rather than imported from the shared walk.
+// `scripts/lib/ci-path-coverage.mjs`'s `deriveInputs` reads only THIS file's own
+// source text and does not follow imports, so these two strings are what put
+// `packages/` and `apps/` into the CI-path-coverage census for this gate. Move
+// them into the lib and the ratchet silently stops checking that this gate can
+// be triggered by the paths it reads. (#3347)
+const PACKAGE_PARENTS = ['packages', 'apps'];
+
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+
+export class FailError extends Error {}
+
+export function fail(message) {
+  console.error(`\ncheck-test-wiring: ${message}\n`);
+  process.exitCode = 1;
+  throw new FailError(message);
+}
+
+const TEST_FILE_RE = /\.(test|spec)\.(ts|tsx|mts|js|mjs)$/;
+
+/**
+ * A script whose name declares it a gate. `audit-*` reports, it does not gate.
+ *
+ * `.js`/`.cjs` are included because this repo HAS gate-named ones —
+ * `scripts/verify-npm-publish.js` (release.yml) and
+ * `scripts/check-benchmark-regression.js` (benchmark.yml) — so an `.mjs`-only
+ * pattern would have let an unwired `scripts/check-anything.js` through by
+ * file extension alone. Nothing non-gate is swept in: the only other
+ * `scripts/**` file with either extension is `sync-versions.js`, which the
+ * `check-`/`verify-` prefix already excludes.
+ */
+const GATE_NAME_RE = /^(?:check|verify)-[\w-]+\.(?:mjs|js|cjs)$/;
+/** 2b's scope: `node --test scripts/*.test.mjs` globs, so `.mjs` specifically. */
+const SCRIPT_TEST_RE = /\.test\.mjs$/;
+
+/** `@unwired-by-design <reason>` — the declared, visible exception to 2a. */
+const UNWIRED_MARKER_RE = /@unwired-by-design\s+(\S[^\n]*)/;
+const MIN_REASON_LENGTH = 12;
+
+function findTestFiles(dir, found = []) {
+  if (found.length > 0) return found; // one hit is enough
+  for (const entry of readdirSync(dir)) {
+    if (SKIP_DIRS.has(entry) || entry.startsWith('.')) continue;
+    const full = join(dir, entry);
+    const stat = statSync(full);
+    if (stat.isDirectory()) {
+      findTestFiles(full, found);
+      if (found.length > 0) return found;
+    } else if (TEST_FILE_RE.test(entry)) {
+      found.push(full);
+      return found;
+    }
+  }
+  return found;
+}
+
+/* ------------------------------------------------------------------ *
+ * Part 1: packages/ and apps/ — and the package discovery Part 2 shares  *
+ * ------------------------------------------------------------------ */
+
+export function auditPackages(root) {
+  const offenders = [];
+  const { packages, seenParents } = listWorkspacePackages(root, fail, PACKAGE_PARENTS);
+
+  for (const { rel, dir, pkgJson } of packages) {
+    if (pkgJson.scripts?.test) continue;
+    const testFiles = findTestFiles(dir);
+    if (testFiles.length > 0) {
+      offenders.push({
+        name: pkgJson.name ?? rel,
+        example: relative(root, testFiles[0]).split('\\').join('/'),
+      });
+    }
+  }
+
+  // Anti-vacuity: "0 offenders" must mean "looked and found none", never
+  // "looked in the wrong tree". Both of these are silent greens otherwise.
+  if (seenParents.length === 0) {
+    fail(`no search root found: none of ${PACKAGE_PARENTS.map((d) => `${root}/${d}`).join(', ')} exists`);
+  }
+  if (packages.length === 0) {
+    fail(`found no package.json under ${PACKAGE_PARENTS.join('/ or ')}/ in ${root} — the package scan cannot be trusted`);
+  }
+
+  return { offenders, examined: packages.length };
+}
+
+/* ------------------------------------------------------------------ *
+ * Part 2: scripts/                                                     *
+ * ------------------------------------------------------------------ */
+
+/** Every workflow file, comment-stripped so a commented-out step cannot count as wiring. */
+export function readWorkflows(root) {
+  const dir = join(root, '.github', 'workflows');
+  if (!existsSync(dir)) fail(`no workflow directory at ${dir} — cannot tell what CI runs`);
+  const names = readdirSync(dir).filter((n) => /\.ya?ml$/.test(n)).sort();
+  if (names.length === 0) fail(`${dir} contains no .yml/.yaml files — cannot tell what CI runs`);
+  return names.map((name) => {
+    let source;
+    try {
+      source = readFileSync(join(dir, name), 'utf8');
+    } catch (err) {
+      fail(`${join(dir, name)} could not be read: ${err.message}`);
+      throw err;
+    }
+    return { name, text: stripYamlComments(source) };
+  });
+}
+
+/**
+ * `{ [pkgRelPath]: scripts }` for every workspace package under packages/ and
+ * apps/. A PROJECTION of the same `listWorkspacePackages` function the audit
+ * uses: one discovery FUNCTION with two readers. Still called once per reader,
+ * so it is a second walk of the same tree at run time. That is deliberate and
+ * cheap at this size (two parents, ~50 entries); the thing worth keeping is
+ * that both readers now agree on WHAT a package is, not that they share a pass.
+ */
+export function readWorkspaceScripts(root) {
+  return listWorkspacePackages(root, fail, PACKAGE_PARENTS).packages.map(({ rel, pkgJson }) => ({
+    rel,
+    scripts: pkgJson.scripts ?? {},
+  }));
+}
+
+/**
+ * The declared `@unwired-by-design` reason for a script, or null.
+ *
+ * The reason runs to end of line, so a one-line block comment
+ * (`/** @unwired-by-design because X *\/`) carries the comment terminator into
+ * the captured text; it is stripped so the OK output prints the reason and not
+ * the syntax around it.
+ *
+ * Known property, not an oversight: this marker is a BLANKET escape. Nothing
+ * here can judge whether a stated reason is a good one — `@unwired-by-design
+ * because I said so` satisfies the length floor and passes. The only thing
+ * that makes it safer than silence is that every declaration is printed in the
+ * OK output and lives in the diff, so an exception is reviewable rather than
+ * invisible. That visibility is the whole of the mitigation.
+ */
+export function unwiredReason(source) {
+  const m = source.match(UNWIRED_MARKER_RE);
+  if (!m) return null;
+  return m[1].trim().replace(/\s*\*\/\s*$/, '').trim();
+}
+
+export function auditGateScripts(root, workflows, pkgScripts) {
+  const workflowRun = workflowExecutableText(workflows);
+  const reachedNames = reachableScriptNames(pkgScripts, workflowRun);
+  const tasks = reachableTaskNames([workflowRun, ...[...reachedNames].map((n) => pkgScripts[n])]);
+  const workspaces = readWorkspaceScripts(root);
+  const context = { workflows, pkgScripts, reachedNames, tasks, workspaces };
+
+  const all = findScriptFiles(root, fail);
+  const reached = reachableScriptFiles(root, all, context);
+  const gates = all.filter((rel) => {
+    const base = rel.slice(rel.lastIndexOf('/') + 1);
+    return GATE_NAME_RE.test(base) && !TEST_SUFFIX_RE.test(base);
+  });
+  if (gates.length === 0) {
+    // This join is also what keeps `scripts/` in this gate's CI-path-coverage
+    // census (deriveInputs reads only this file); the walk lives in the lib.
+    fail(`found no check-* / verify-* script under ${join(root, 'scripts')} — the gate scan cannot be trusted`);
+  }
+
+  const offenders = [];
+  const declared = [];
+  for (const rel of gates) {
+    if (reached.has(rel)) continue;
+
+    let source;
+    try {
+      source = readFileSync(join(root, rel), 'utf8');
+    } catch (err) {
+      fail(`${join(root, rel)} could not be read: ${err.message}`);
+      throw err;
+    }
+    const reason = unwiredReason(source);
+    if (reason === null) {
+      const named = Object.keys(pkgScripts).filter((n) => pkgScripts[n].includes(rel));
+      offenders.push({ rel, named });
+    } else if (reason.length < MIN_REASON_LENGTH) {
+      fail(`${rel}: @unwired-by-design needs a reason of at least ${MIN_REASON_LENGTH} characters, got "${reason}"`);
+    } else {
+      declared.push({ rel, reason });
+    }
+  }
+  return { offenders, declared, examined: gates.length };
+}
+
+/**
+ * Every `*.test.mjs` under `scripts/`, relative to `root`, POSIX-separated.
+ *
+ * A FILTER over `findScriptFiles`, not a second walk. The two halves of this
+ * checker having their own traversals is what let them disagree about whether
+ * `scripts/` has subdirectories; one walk, filtered twice, cannot drift.
+ */
+export function findScriptTests(root) {
+  return findScriptFiles(root, fail).filter((rel) => SCRIPT_TEST_RE.test(rel));
+}
+
+export function auditScriptTests(root, workflows) {
+  const tests = findScriptTests(root);
+  if (tests.length === 0) {
+    fail(`found no *.test.mjs under ${join(root, 'scripts')} — the gate-test scan cannot be trusted`);
+  }
+  const { literals, globDirs } = testRunnerTargets(workflows);
+  const offenders = tests.filter((rel) => {
+    if (literals.has(rel)) return false;
+    return !globDirs.has(rel.slice(0, rel.lastIndexOf('/')));
+  });
+  return { offenders, examined: tests.length, globDirs: [...globDirs].sort() };
+}
+
+/* ------------------------------------------------------------------ */
+
+export function audit(root) {
+  const pkgJsonPath = join(root, 'package.json');
+  if (!existsSync(pkgJsonPath)) fail(`no ${pkgJsonPath} — cannot resolve what \`pnpm <name>\` runs`);
+  let pkgScripts;
+  try {
+    pkgScripts = JSON.parse(readFileSync(pkgJsonPath, 'utf8')).scripts ?? {};
+  } catch (err) {
+    fail(`${pkgJsonPath} is not valid JSON: ${err.message}`);
+    throw err;
+  }
+  const workflows = readWorkflows(root);
+  return {
+    packages: auditPackages(root),
+    gates: auditGateScripts(root, workflows, pkgScripts),
+    gateTests: auditScriptTests(root, workflows),
+  };
+}
+
+function main(root) {
+  const { packages, gates, gateTests } = audit(root);
+  let failed = false;
+
+  if (packages.offenders.length > 0) {
+    failed = true;
+    console.error('❌ Packages with test files but no `test` script (these tests NEVER run in CI):\n');
+    for (const { name, example } of packages.offenders) console.error(`   ${name}  (e.g. ${example})`);
+    console.error('\nAdd a `test` script to the package.json (vitest run / tsx --test) or remove the dead test files.');
+  }
+
+  if (gates.offenders.length > 0) {
+    failed = true;
+    console.error('\n❌ Gate scripts nothing in CI runs (these NEVER execute — #3062):\n');
+    for (const { rel, named } of gates.offenders) {
+      const detail = named.length > 0
+        ? `package.json "${named.join('", "')}" runs it, but no workflow runs that script`
+        : 'no workflow step and no package.json script runs it';
+      console.error(`   ${rel}  (${detail})`);
+    }
+    console.error(
+      '\nAdd a step to .github/workflows/ that runs it (directly, or via a `pnpm <name>`\n' +
+        'the workflow already invokes). If it is deliberately not a CI gate, say so in its\n' +
+        'header with `@unwired-by-design <reason>` so the exception is visible.',
+    );
+  }
+
+  if (gateTests.offenders.length > 0) {
+    failed = true;
+    console.error('\n❌ scripts/ test files no workflow runs (these NEVER execute):\n');
+    for (const rel of gateTests.offenders) console.error(`   ${rel}`);
+    // Derived, not restated. This advice named `scripts/` and `scripts/lib/`
+    // as a fixed pair from #3038; the workflow glob later grew
+    // `scripts/fixtures/` and `scripts/docs/` and the sentence did not, so it
+    // was sending developers to two of the four directories that would have
+    // worked. Reading the same `globDirs` the verdict above is computed from
+    // makes the two structurally incapable of disagreeing.
+    const covered = gateTests.globDirs.map((d) => `\`${d}/*.test.mjs\``);
+    console.error(
+      covered.length === 0
+        ? '\nNo workflow runs a `<dir>/*.test.mjs` catch-all at all, so every scripts/ test\n' +
+            'must be named by its own `node --test` step. Add one.'
+        : `\nThe glob catch-alls in .github/workflows/ cover ${covered.join(', ')}\n` +
+            'only — a shell glob has no `**`. Move the file into one of those directories, or\n' +
+            'add a `node --test` step naming it.',
+    );
+  }
+
+  if (failed) {
+    process.exitCode = 1;
+    return;
+  }
+
+  console.log(
+    `✅ check-test-wiring: OK (${packages.examined} packages, ${gates.examined} gate scripts, ` +
+      `${gateTests.examined} scripts/ test files).`,
+  );
+  for (const { rel, reason } of gates.declared) {
+    console.log(`   not a CI gate by declaration: ${rel} — ${reason}`);
+  }
+}
+
+if (isMainEntry(import.meta.url)) {
+  const rootFlagIdx = process.argv.indexOf('--root');
+  if (rootFlagIdx !== -1 && !process.argv[rootFlagIdx + 1]) {
+    console.error('\ncheck-test-wiring: --root requires a directory argument\n');
+    process.exit(1);
+  }
+  const arg = rootFlagIdx === -1 ? null : process.argv[rootFlagIdx + 1];
+  const root = arg === null ? join(SCRIPT_DIR, '..') : (arg.startsWith('/') ? arg : join(process.cwd(), arg));
+  try {
+    main(root);
+  } catch (err) {
+    if (!(err instanceof FailError)) throw err;
+  }
+}

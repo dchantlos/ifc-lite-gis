@@ -1,0 +1,106 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+import type { TessellationQuality } from '@ifc-lite/geometry';
+import type { LandXmlGeorefAssumptions } from './ingest/landXmlGeorefAssumptions.js';
+
+/** Terminal Gaussian load result; publication alone is not completion. */
+export type GaussianLoadOutcome = 'completed' | 'cancelled' | 'failed';
+/** How a federated IFCX composition ended: `failed` covers a reported failure, a cancel, and a newer load superseding it before it registered (#12335). */
+export type CompositionOutcome = 'loaded' | 'failed';
+
+export interface CompositionReplacement {
+  /** Refuse to supersede a primary load that started during layer reads. */
+  requireIdle?: boolean;
+  /** Called only after this primary load has cleared the previous scene. */
+  onPrimaryReset?: () => void;
+}
+
+export interface IfcxOverlayAddOptions extends CompositionReplacement {
+  /** Disable card Retry when the caller owns the work that follows a successful load. */
+  offerRetry?: boolean;
+  /** Guard the exact base and selection after overlay reads, before replacing the scene. */
+  beforePrimaryReset?: () => void;
+}
+
+export interface ModelLoadOptions {
+  sourceHandle?: FileSystemFileHandle;
+  /** Synchronous guard that may abort a primary load before it commits to replacing the scene. */
+  beforePrimaryReset?: () => void;
+  /** Called only after this primary load has cleared the previous scene. */
+  onPrimaryReset?: () => void;
+  /** Override the default load Retry with an owning operation, or pass null to disable it. */
+  retryOperation?: (() => void) | null;
+  /** IFCX layers composed over the loaded file (its base layer), strongest last; set even when empty for a one-layer stack (#12217). */
+  ifcxOverlays?: Array<{ buffer: ArrayBuffer; name: string }>;
+  workflowOwner?: string;
+  // Auto-retry-at-lower-detail (resource-retry.ts): when a resource-limit
+  // failure re-invokes loadFile, it forces this tier and marks the attempt
+  // so a second failure surfaces instead of looping.
+  tierOverride?: TessellationQuality;
+  isResourceRetry?: boolean;
+  // #5175: a LandXML source with no declared `<Units>` refuses by
+  // default. The viewer supplies this only after the user picks a
+  // linear unit from the refusal prompt; never inferred or defaulted.
+  assumedLinearUnit?: string;
+  // The LandXML georeferencing assumptions for THIS load (the refusal
+  // prompt's retry). Absent: the user's standing settings
+  // (`landXmlGeorefAssumptionSettings`) apply. Never inferred.
+  landXmlAssumptions?: LandXmlGeorefAssumptions;
+  // Caller placement after the chosen axis conversion, before automatic IFC
+  // origin subtraction. An explicit matrix without gaussianUpAxis retains its
+  // own axis mapping (Y-up). No units or survey registration are inferred.
+  gaussianUpAxis?: 'z' | 'y';
+  gaussianPlacement?: readonly number[];
+  gaussianAttribution?: string;
+  /** Internal reload: reserve against the scene excluding this source model. */
+  gaussianReplacingModelId?: string;
+  /** Transfer the reload hold to the swap transaction, including post-publication metadata. */
+  onGaussianBudgetReserved?: (release: () => void) => void;
+  /** Report settlement after awaited Gaussian source metadata, including cancellation. */
+  onGaussianLoadSettled?: (outcome: GaussianLoadOutcome) => void;
+  /** THIS load's user-visible failure message; the store's `error` may belong to another load by the time the caller reads it. */
+  onLoadError?: (message: string) => void;
+  /** Internal: earlier attempts' geometry-processor frees, carried by a resource retry; a scene restore waits for them too. */
+  freedBefore?: Promise<unknown>;
+  /** Internal: the supersession watch of the work that started this load, which it and its resource retry do not abort (a scene restore). */
+  supersessionExempt?: AbortSignal;
+  /** Internal: the scene a failed primary replacement reopens, carried by its resource retry (ingest/primaryReplacement.ts). */
+  replacedScene?: import('./ingest/primaryReplacement.js').ReplacedScene;
+  /** Internal: load with the exact kernel whatever the setting (a reopened model keeps the kernel it loaded with). */
+  exactKernel?: boolean;
+  /** Internal: skip optional < 2 GiB unbounded streaming (used when restoring a multi-model federation). */
+  disableOptionalStreaming?: boolean;
+  /** A federated target: THIS load registered its model (another load may reuse an explicit id). */
+  onModelRegistered?: () => void;
+  /** A site-context model loaded by the panel's fetch run (absent for a dropped site-context GLB). */
+  siteContextArrival?: SiteContextArrival;
+}
+
+/** Which fetch run a site-context load belongs to, so the one arrival step can tell a live run from a cancelled one. */
+export interface SiteContextArrival {
+  /** The run's identity in the slice (`siteContextAbort`). */
+  run: AbortController;
+  /** The model the site context was fetched around. */
+  anchorModelId: string;
+  /** False once the run was cancelled, replaced or detached: its model is then not adopted. */
+  isCurrent(): boolean;
+}
+
+/** Federation placement/display options share loader ownership and source handles. */
+export interface FederationAddModelOptions extends Pick<ModelLoadOptions, 'siteContextArrival' | 'sourceHandle' | 'retryOperation' | 'workflowOwner' | 'gaussianPlacement' | 'gaussianUpAxis' | 'gaussianAttribution' | 'gaussianReplacingModelId' | 'onGaussianBudgetReserved' | 'onGaussianLoadSettled'> {
+  name?: string;
+  modelId?: string;
+  loadedAt?: number;
+  visible?: boolean;
+  collapsed?: boolean;
+  /** Why THIS add failed (load or federation error); never another overlapping load's. Not called on cancel. */
+  onError?: (message: string) => void;
+  /**
+   * A replacement transaction (Gaussian reload, #8566): a newer add that starts
+   * before this one settles cancels it, so it resolves `null` even if its model
+   * registered. The caller owns cleanup of that model by its explicit id.
+   */
+  failIfSuperseded?: boolean;
+}

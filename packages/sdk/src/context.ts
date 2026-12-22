@@ -12,7 +12,7 @@
  *   bim.viewer.colorize(refs, '#ff0000')
  */
 
-import type { BimBackend, BimContextOptions, Transport, EntityData, EntityRef, EntityAttributeData, PropertySetData, QuantitySetData, ClassificationData, MaterialData, TypePropertiesData, DocumentData, EntityRelationshipsData } from './types.js';
+import type { BimBackend, BimContextOptions, EntityData, EntityRef, EntityAttributeData, PropertySetData, QuantitySetData, ClassificationData, MaterialData, TypePropertiesData, DocumentData, EntityRelationshipsData } from './types.js';
 import { ModelNamespace } from './namespaces/model.js';
 import { QueryNamespace, QueryBuilder } from './namespaces/query.js';
 import { ViewerNamespace } from './namespaces/viewer.js';
@@ -31,6 +31,12 @@ import { BsddNamespace } from './namespaces/bsdd.js';
 import { SandboxNamespace } from './namespaces/sandbox.js';
 import { FilesNamespace } from './namespaces/files.js';
 import { ScheduleNamespace } from './namespaces/schedule.js';
+import { StructuralNamespace } from './namespaces/structural.js';
+import { ClashNamespace } from './namespaces/clash.js';
+import { SpacesNamespace } from './namespaces/spaces.js';
+import { StyleNamespace } from './namespaces/style.js';
+import { CostNamespace } from './namespaces/cost.js';
+import { GeorefNamespace } from './namespaces/georef.js';
 import { RemoteBackend } from './transport/remote-backend.js';
 
 export class BimContext {
@@ -51,6 +57,12 @@ export class BimContext {
   readonly sandbox: SandboxNamespace;
   readonly files: FilesNamespace;
   readonly schedule: ScheduleNamespace;
+  readonly structural: StructuralNamespace;
+  readonly clash: ClashNamespace;
+  readonly spaces: SpacesNamespace;
+  readonly style: StyleNamespace;
+  readonly cost: CostNamespace;
+  readonly georef: GeorefNamespace;
 
   private _queryNamespace: QueryNamespace;
   private _backend: BimBackend;
@@ -72,8 +84,8 @@ export class BimContext {
     this.store = new StoreNamespace(this._backend);
     this.lens = new LensNamespace();
     this.export = new ExportNamespace(this._backend);
-    this.ids = new IDSNamespace();
-    this.bcf = new BCFNamespace();
+    this.ids = new IDSNamespace(this._backend);
+    this.bcf = new BCFNamespace(this._backend);
     this.drawing = new DrawingNamespace();
     this.list = new ListNamespace();
     this.spatial = new SpatialNamespace(this._backend);
@@ -83,6 +95,12 @@ export class BimContext {
     this.sandbox = new SandboxNamespace(this);
     this.files = new FilesNamespace(this._backend);
     this.schedule = new ScheduleNamespace(this._backend);
+    this.structural = new StructuralNamespace(this._backend);
+    this.clash = new ClashNamespace();
+    this.spaces = new SpacesNamespace(this._backend);
+    this.style = new StyleNamespace(this._backend);
+    this.cost = new CostNamespace(this._backend);
+    this.georef = new GeorefNamespace(this._backend);
     // Cache the bound function so every access returns the same reference
     this._boundOn = this.events.on.bind(this.events);
   }
@@ -95,6 +113,14 @@ export class BimContext {
    */
   query(): QueryBuilder {
     return this._queryNamespace.create();
+  }
+
+  /**
+   * Entities matching the host's active advanced filter, or `null` when no
+   * filter is active. Use for "export only the current filtered view" flows.
+   */
+  matchingActiveFilter(): EntityData[] | null {
+    return this._queryNamespace.matchingActiveFilter();
   }
 
   /**

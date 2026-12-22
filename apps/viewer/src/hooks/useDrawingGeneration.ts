@@ -5,7 +5,7 @@
 /**
  * useDrawingGeneration - Custom hook for 2D drawing generation logic
  *
- * Extracts the drawing generation pipeline from Section2DPanel, including:
+ * Extracts the drawing generation pipeline from the 2D drawing view, including:
  * - Section cut generation via Drawing2DGenerator
  * - Symbolic representation parsing and caching
  * - Hybrid drawing creation (symbolic + section cut)
@@ -14,78 +14,114 @@
  * - Section plane change detection with overlap protection
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
+import type { IfcDataStore } from '@ifc-lite/parser';
+import type { Drawing2DGenerator, ProfileEntry } from '@ifc-lite/drawing-2d';
+import type { GeometryResult } from '@ifc-lite/geometry';
+import { loadDrawing2DHeavy } from '@/lib/drawing/load-drawing-2d-heavy';
+import { useDrawingRequests } from './useDrawingRequests.js';
+import { getWholeSourceForWorker, parseProfilesFlat } from '@/lib/overlay-parse/index.js';
+import { captureDrawingTrueNorth } from '@/lib/drawing/sheet-north-arrow';
+import { placedConstructionProfiles } from '@/lib/model-placement/construction-profiles';
+import { buildProfileEntries, warnAboutSkippedProfiles } from '@/lib/overlay-parse/profile-entries.js';
+import { useViewerStore } from '@/store';
+import { saveGeneratedSectionConfig, useRestoredSectionPlane } from './useDrawing2DPersistence.js';
+import { buildModelViewIdFilter, modelMeshGate } from '@/lib/type-view-visibility';
+import { useRetypedClasses } from './useViewerSelectors.js';
+import { useMaterialJoinMutationKey } from './useMaterialJoinMutationKey.js';
+import { drawingRenderShift } from './drawingRenderShift.js';
+import { useDrawingRtcContext } from './useDrawingRtcContext.js';
+import { usePlanOpeningMetadataSync } from './usePlanOpeningMetadataSync.js';
+import { constructionProjectionEnabled } from '@/lib/drawing/construction-projection';
+import { isGeometryHeld } from '@/lib/pick-gating';
 import {
-  Drawing2DGenerator,
-  createSectionConfig,
-  type Drawing2D,
-  type DrawingLine,
-  type SectionConfig,
-} from '@ifc-lite/drawing-2d';
-import { GeometryProcessor, type GeometryResult } from '@ifc-lite/geometry';
+  assertInstancedReady,
+  DrawingGeometryPendingError,
+  drawingHasGeometry,
+  instancedEpoch,
+  useInstancedDrawingRevision,
+} from '@/lib/drawing/drawing-instanced-presence';
+import { getGlobalRenderer } from '@/lib/renderer-ref';
+import {
+  resolveCachedSymbolicLines,
+  type DrawingProfileCacheEntry,
+  type DrawingStoreyFloorsCacheEntry,
+  type DrawingSymbolicCacheEntry,
+  type UseDrawingGenerationParams,
+  type UseDrawingGenerationResult,
+} from './drawingGenerationTypes.js';
+import {
+  buildDrawingCutFilters,
+  executeDrawingCutAndOverlays,
+  resolveDrawingSectionConfig,
+} from './drawingSectionSetup.js';
 
-// Axis conversion from semantic (down/front/side) to geometric (x/y/z)
-export const AXIS_MAP: Record<'down' | 'front' | 'side', 'x' | 'y' | 'z'> = {
-  down: 'y',
-  front: 'z',
-  side: 'x',
-};
+export { AXIS_MAP } from './drawingSectionAxis.js';
 
-interface UseDrawingGenerationParams {
-  geometryResult: GeometryResult | null | undefined;
-  ifcDataStore: { source: Uint8Array } | null;
-  sectionPlane: { axis: 'down' | 'front' | 'side'; position: number; flipped: boolean };
-  displayOptions: { showHiddenLines: boolean; useSymbolicRepresentations: boolean; show3DOverlay: boolean; scale: number };
-  combinedHiddenIds: Set<number>;
-  combinedIsolatedIds: Set<number> | null;
-  computedIsolatedIds?: Set<number> | null;
-  models: Map<string, { id: string; visible: boolean; idOffset?: number }>;
-  panelVisible: boolean;
-  drawing: Drawing2D | null;
-  // Store actions
-  setDrawing: (d: Drawing2D | null) => void;
-  setDrawingStatus: (s: 'idle' | 'generating' | 'ready' | 'error') => void;
-  setDrawingProgress: (p: number, phase: string) => void;
-  setDrawingError: (e: string | null) => void;
-}
-
-interface UseDrawingGenerationResult {
-  generateDrawing: (isRegenerate?: boolean) => Promise<void>;
-  doRegenerate: () => Promise<void>;
-  isRegenerating: boolean;
-}
+// Depth of the slab IN FRONT of the section plane (in shifted-world
+// metres) within which IFC annotation/grid primitives are kept. Beyond
+// the slab they're culled — matches a typical plan-view "view depth"
+// where dimensions for the next storey shouldn't bleed through. The
+// shifted-bounds coordinate system the centroids and `position` both
+// live in is already in metres (WASM applies `unit_scale` upstream).
+export const ANNOTATION_VIEW_DEPTH = 1.2;
 
 export function useDrawingGeneration({
   geometryResult,
   ifcDataStore,
   sectionPlane,
   displayOptions,
+  typeVisibility,
   combinedHiddenIds,
   combinedIsolatedIds,
   computedIsolatedIds,
   models,
   panelVisible,
+  activeTool,
   drawing,
   setDrawing,
   setDrawingStatus,
   setDrawingProgress,
   setDrawingError,
 }: UseDrawingGenerationParams): UseDrawingGenerationResult {
-  // Track if this is a regeneration (vs initial generation)
-  const isRegeneratingRef = useRef(false);
+  const structuralViewMode = useViewerStore((s) => s.structuralViewMode);
+  const retypedClasses = useRetypedClasses();
+  const materialMutationKey = useMaterialJoinMutationKey((ifcDataStore as IfcDataStore | null) ?? null);
+  const publishDrawingWithPlanSymbols = usePlanOpeningMetadataSync(drawing, setDrawing);
+  const symbolicStore = useViewerStore((s) => {
+    if (ifcDataStore) return ifcDataStore;
+    if (models.size === 0) return null;
+    const active = s.activeModelId ? s.models.get(s.activeModelId) : undefined;
+    if (active?.visible && active.ifcDataStore) return active.ifcDataStore;
+    for (const m of s.models.values()) if (m.visible && m.ifcDataStore) return m.ifcDataStore;
+    return null;
+  });
+  // Subscribe to all provenance channels so pending → standalone/explicit retriggers the drawing.
+  const { context: drawingRtcContext, key: drawingRtcContextKey } =
+    useDrawingRtcContext(symbolicStore);
 
   // Cache for symbolic representations - these don't change with section position
-  // Only re-parse when model or display options change
-  const symbolicCacheRef = useRef<{
-    lines: DrawingLine[];
-    entities: Set<number>;
-    sourceId: string | null;
-    useSymbolic: boolean;
-  } | null>(null);
+  const symbolicCacheRef = useRef<DrawingSymbolicCacheEntry | null>(null);
 
-  // Generate drawing when panel opens
-  const generateDrawing = useCallback(async (isRegenerate = false) => {
-    if (!geometryResult?.meshes || geometryResult.meshes.length === 0) {
+  // Cache for extracted extruded-solid profiles (issue #979 construction projection).
+  // Typed arrays are plain JS-heap copies with no view into any WASM heap (#2183).
+  const profileCacheRef = useRef<DrawingProfileCacheEntry | null>(null);
+
+  // Cache for per-storey floor levels used to scope construction projection to
+  // the current floor (#4332). Weak keys avoid retaining unloaded model buffers.
+  const storeyFloorsCacheRef = useRef(new WeakMap<GeometryResult, DrawingStoreyFloorsCacheEntry>());
+
+  // Only a single (legacy) model may draw a meshless, annotation-only plan (#12725); a federated
+  // meshless model still clears the drawing.
+  const symbolicPlanPossible = displayOptions.useSymbolicRepresentations && !!ifcDataStore?.source && models.size === 0;
+
+  const computeDrawing = useCallback(async (isRegenerate: boolean, isCurrent: () => boolean, signal: AbortSignal) => {
+    if (isGeometryHeld(useViewerStore.getState())) return;
+    // An instanced-only model has no flat meshes but still draws (#10264). A single model whose
+    // symbolic representations are on may still draw curve-only IfcAnnotation linework, which
+    // needs no mesh (#12725): the annotation check below decides once the symbols are parsed.
+    const meshless = !!geometryResult?.meshes && !drawingHasGeometry(geometryResult.meshes.length, useViewerStore.getState(), getGlobalRenderer());
+    if (!geometryResult?.meshes || (meshless && !symbolicPlanPossible)) {
       // Clear the drawing when no geometry is available (e.g., all models hidden)
       setDrawing(null);
       setDrawingStatus('idle');
@@ -93,170 +129,108 @@ export function useDrawingGeneration({
       return;
     }
 
+    const recordTrueNorth = captureDrawingTrueNorth();
+
+    // Type-library geometry is dropped (issue #2058) by `drawingMeshFilter` and,
+    // for floor scoping, by the same `modelMeshGate`.
+    const modelMesh = modelMeshGate(geometryResult.meshes);
+
+    // Mirror of the same gate, keyed by express id, for construction-projection
+    // profiles (issue #2070 review).
+    const isModelViewExpressId = buildModelViewIdFilter(geometryResult.meshes);
+
     // Only show full loading overlay for initial generation, not regeneration
     if (!isRegenerate) {
       setDrawingStatus('generating');
       setDrawingProgress(0, 'Initializing...');
     }
-    isRegeneratingRef.current = isRegenerate;
 
-    // Parse symbolic representations if enabled (for hybrid mode)
-    // OPTIMIZATION: Cache symbolic data - it doesn't change with section position
-    let symbolicLines: DrawingLine[] = [];
-    let entitiesWithSymbols = new Set<number>();
+    // Cache by source identity plus the exact parse frame. Equal byte lengths
+    // and sibling federation models are intentionally not interchangeable.
+    const modelCacheKey = drawingRtcContextKey;
+    const useSymbolic = displayOptions.useSymbolicRepresentations && !!symbolicStore?.source;
+    const { symbolicLines, entitiesWithSymbols } = await resolveCachedSymbolicLines({
+      symbolicCacheRef,
+      modelCacheKey,
+      useSymbolic,
+      symbolicStore,
+      drawingRtcContext,
+      isRegenerate,
+      setDrawingProgress,
+    });
 
-    // For multi-model: create cache key from model count and visible model IDs
-    // For single-model: use source byteLength as before
-    const modelCacheKey = models.size > 0
-      ? `${models.size}-${[...models.values()].filter(m => m.visible).map(m => m.id).sort().join(',')}`
-      : (ifcDataStore?.source ? String(ifcDataStore.source.byteLength) : null);
+    // Construction projection runs on any CARDINAL cut (plan 'down' + vertical
+    // 'front'/'side'), but NOT a face-picked custom plane.
+    const projectionSupported = !sectionPlane.custom;
+    const manualDepth = displayOptions.constructionProjectionDepth;
+    const boundedProjection = typeof manualDepth === 'number' && Number.isFinite(manualDepth) && manualDepth >= 0;
+    const projectionOn = projectionSupported && constructionProjectionEnabled(displayOptions.showConstructionProjection, sectionPlane)
+      && (!boundedProjection || manualDepth > 0);
 
-    const useSymbolic = displayOptions.useSymbolicRepresentations && !!ifcDataStore?.source;
-
-    // Check if we can use cached symbolic data
-    const cache = symbolicCacheRef.current;
-    const cacheValid = cache &&
-      cache.sourceId === modelCacheKey &&
-      cache.useSymbolic === useSymbolic;
-
-    if (useSymbolic) {
-      if (cacheValid) {
-        // Use cached data - FAST PATH
-        symbolicLines = cache.lines;
-        entitiesWithSymbols = cache.entities;
+    // ── Construction projection profiles (issue #979) ────────────────────────
+    const profilesNeeded = projectionOn && !boundedProjection && sectionPlane.axis === 'down';
+    let profiles: ProfileEntry[] = [];
+    if (profilesNeeded && ifcDataStore?.source && modelCacheKey !== null) {
+      const pcache = profileCacheRef.current;
+      if (pcache && pcache.sourceId === modelCacheKey) {
+        profiles = pcache.profiles;
       } else {
-        // Need to parse - only on first load or when model changes
+        if (!isRegenerate) {
+          setDrawingProgress(10, 'Extracting profiles...');
+        }
         try {
-          if (!isRegenerate) {
-            setDrawingProgress(5, 'Parsing symbolic representations...');
-          }
+          const flat = await parseProfilesFlat(getWholeSourceForWorker(ifcDataStore));
 
-          const processor = new GeometryProcessor();
-          try {
-            await processor.init();
-
-            const symbolicCollection = processor.parseSymbolicRepresentations(ifcDataStore!.source);
-            // For single-model (legacy) mode, model index is always 0
-            // Multi-model symbolic parsing would require iterating over each model separately
-            const symbolicModelIndex = 0;
-
-            if (symbolicCollection && !symbolicCollection.isEmpty) {
-              // Process polylines
-              for (let i = 0; i < symbolicCollection.polylineCount; i++) {
-                const poly = symbolicCollection.getPolyline(i);
-                if (!poly) continue;
-
-                entitiesWithSymbols.add(poly.expressId);
-                const points = poly.points;
-                const pointCount = poly.pointCount;
-
-                for (let j = 0; j < pointCount - 1; j++) {
-                  symbolicLines.push({
-                    line: {
-                      start: { x: points[j * 2], y: points[j * 2 + 1] },
-                      end: { x: points[(j + 1) * 2], y: points[(j + 1) * 2 + 1] }
-                    },
-                    category: 'silhouette',
-                    visibility: 'visible',
-                    entityId: poly.expressId,
-                    ifcType: poly.ifcType,
-                    modelIndex: symbolicModelIndex,
-                    depth: 0,
-                  });
-                }
-
-                if (poly.isClosed && pointCount > 2) {
-                  symbolicLines.push({
-                    line: {
-                      start: { x: points[(pointCount - 1) * 2], y: points[(pointCount - 1) * 2 + 1] },
-                      end: { x: points[0], y: points[1] }
-                    },
-                    category: 'silhouette',
-                    visibility: 'visible',
-                    entityId: poly.expressId,
-                    ifcType: poly.ifcType,
-                    modelIndex: symbolicModelIndex,
-                    depth: 0,
-                  });
-                }
-              }
-
-              // Process circles/arcs
-              for (let i = 0; i < symbolicCollection.circleCount; i++) {
-                const circle = symbolicCollection.getCircle(i);
-                if (!circle) continue;
-
-                entitiesWithSymbols.add(circle.expressId);
-                const numSegments = circle.isFullCircle ? 32 : 16;
-
-                for (let j = 0; j < numSegments; j++) {
-                  const t1 = j / numSegments;
-                  const t2 = (j + 1) / numSegments;
-                  const a1 = circle.startAngle + t1 * (circle.endAngle - circle.startAngle);
-                  const a2 = circle.startAngle + t2 * (circle.endAngle - circle.startAngle);
-
-                  symbolicLines.push({
-                    line: {
-                      start: {
-                        x: circle.centerX + circle.radius * Math.cos(a1),
-                        y: circle.centerY + circle.radius * Math.sin(a1),
-                      },
-                      end: {
-                        x: circle.centerX + circle.radius * Math.cos(a2),
-                        y: circle.centerY + circle.radius * Math.sin(a2),
-                      },
-                    },
-                    category: 'silhouette',
-                    visibility: 'visible',
-                    entityId: circle.expressId,
-                    ifcType: circle.ifcType,
-                    modelIndex: symbolicModelIndex,
-                    depth: 0,
-                  });
-                }
-              }
-            }
-          } finally {
-            processor.dispose();
-          }
-
-          // Cache the parsed data
-          symbolicCacheRef.current = {
-            lines: symbolicLines,
-            entities: entitiesWithSymbols,
-            sourceId: modelCacheKey,
-            useSymbolic,
-          };
+          // Profiles come back in UNSHIFTED WebGL world space, but the meshes
+          // and the section position live in the render frame (issue #945 RTC /
+          // large-coordinate shift). Subtract the same shift so projection lines
+          // land on the cut geometry for georeferenced models — a no-op for
+          // small-coordinate models (AC20). The WASM mesh path subtracts the RTC
+          // offset in IFC Z-up then converts to Y-up via (x,y,z)→(x,z,−y), so
+          // the Y-up shift is (rtc.x, rtc.z, −rtc.y); the TS path instead
+          // subtracts `originShift`, already in Y-up. It stays main-side because
+          // `coordinateInfo` is main-thread state the worker cannot see.
+          const ci = geometryResult.coordinateInfo;
+          const shift = drawingRenderShift(ci);
+          profiles = buildProfileEntries(flat, shift, 0);
+          profileCacheRef.current = { profiles, sourceId: modelCacheKey };
+          warnAboutSkippedProfiles(flat); // #3691-class silent-drop signal, one layer over
         } catch (error) {
-          console.warn('Symbolic parsing failed:', error);
-          symbolicLines = [];
-          entitiesWithSymbols = new Set<number>();
+          // Degrade gracefully: the drawing still renders without projection.
+          console.warn('Profile extraction failed:', error);
+          profiles = [];
         }
       }
-    } else {
-      // Clear cache if symbolic is disabled
-      if (cache && cache.useSymbolic) {
-        symbolicCacheRef.current = null;
-      }
+    } else if (!projectionOn && profileCacheRef.current) {
+      profileCacheRef.current = null;
     }
+
+    profiles = placedConstructionProfiles(profiles, ifcDataStore);
 
     let generator: Drawing2DGenerator | null = null;
     try {
+      const [{ Drawing2DGenerator }, { drawingWithGrid }] = await Promise.all([
+        loadDrawing2DHeavy(),
+        import('@/lib/drawing/drawing-with-grid'),
+      ]);
+      if (!isCurrent()) return;
       generator = new Drawing2DGenerator();
       await generator.initialize();
+      if (!isCurrent()) return;
+      // Resident meshes as they are, released ones read back chunk by chunk (#10264); the source loads on first drawing.
+      const instancedAtStart = instancedEpoch(), drawingSource = await import('@/lib/drawing/drawing-geometry-context');
+      if (!isCurrent()) return;
+      assertInstancedReady(useViewerStore.getState(), getGlobalRenderer()); // every instanced occurrence is visible to it
+      const geometry = await drawingSource.liveDrawingGeometry(geometryResult.meshes, isCurrent);
+      if (!isCurrent()) return;
 
-      // Convert semantic axis to geometric
-      const axis = AXIS_MAP[sectionPlane.axis];
-
-      // Calculate section position from percentage using coordinateInfo bounds
-      const bounds = geometryResult.coordinateInfo.shiftedBounds;
-
-      const axisMin = bounds.min[axis];
-      const axisMax = bounds.max[axis];
-      const position = axisMin + (sectionPlane.position / 100) * (axisMax - axisMin);
-
-      // Calculate max depth as half the model extent
-      const maxDepth = (axisMax - axisMin) * 0.5;
+      const { axis, position, config } = await resolveDrawingSectionConfig({
+        sectionPlane, displayOptions, geometryResult, geometry, modelMesh, meshless, symbolicLines,
+        projectionOn, boundedProjection, manualDepth, modelsSize: models.size,
+        combinedIsolatedIds, computedIsolatedIds,
+        spatialHierarchy: ifcDataStore?.spatialHierarchy, storeyFloorsCache: storeyFloorsCacheRef.current,
+      });
+      if (!isCurrent()) return;
 
       // Adjust progress to account for symbolic parsing phase (0-20%)
       const progressOffset = symbolicLines.length > 0 ? 20 : 0;
@@ -265,229 +239,53 @@ export function useDrawingGeneration({
         setDrawingProgress(progressOffset + prog * 100 * progressScale, stage);
       };
 
-      // Create section config
-      const config: SectionConfig = createSectionConfig(axis, position, {
-        projectionDepth: maxDepth,
-        includeHiddenLines: displayOptions.showHiddenLines,
-        scale: displayOptions.scale,
+      const { keep, inAnnotationSlab, toGlobal, annotationInPlan } = buildDrawingCutFilters({
+        drawingMeshFilter: drawingSource.drawingMeshFilter, meshes: geometryResult.meshes,
+        typeVisibility, structuralViewMode, retypedClasses, combinedHiddenIds, combinedIsolatedIds,
+        computedIsolatedIds, sectionPlane, axis, position, annotationViewDepth: ANNOTATION_VIEW_DEPTH,
+        symbolicStore,
       });
 
-      // Override the flipped setting
-      config.plane.flipped = sectionPlane.flipped;
-
-      // Filter meshes by visibility (respect 3D hiding/isolation)
-      let meshesToProcess = geometryResult.meshes;
-
-      // Filter out hidden entities (using combined multi-model set)
-      if (combinedHiddenIds.size > 0) {
-        meshesToProcess = meshesToProcess.filter(
-          mesh => !combinedHiddenIds.has(mesh.expressId)
-        );
-      }
-
-      // Filter by isolation (if active, using combined multi-model set)
-      if (combinedIsolatedIds !== null) {
-        meshesToProcess = meshesToProcess.filter(
-          mesh => combinedIsolatedIds.has(mesh.expressId)
-        );
-      }
-
-      // Also filter by computedIsolatedIds (storey selection)
-      if (computedIsolatedIds !== null && computedIsolatedIds !== undefined && computedIsolatedIds.size > 0) {
-        const isolatedSet = computedIsolatedIds;
-        meshesToProcess = meshesToProcess.filter(
-          mesh => isolatedSet.has(mesh.expressId)
-        );
-      }
-
-      // If all meshes were filtered out by visibility, clear the drawing
-      if (meshesToProcess.length === 0) {
+      // If visibility filtered every mesh out, clear the drawing, unless a visible in-slab plan
+      // annotation remains to be drawn (it has no mesh to cut).
+      if (geometry.isEmpty(keep, { instanced: true }) && !symbolicLines.some((line) => annotationInPlan(line) && inAnnotationSlab(line))) {
         setDrawing(null);
         setDrawingStatus('idle');
-        setDrawingError(null);
+        setDrawingError(meshless ? 'No visible geometry' : null);
         return;
       }
 
-      const result = await generator.generate(meshesToProcess, config, {
-        includeHiddenLines: false,  // Disable - causes internal mesh edges
-        includeProjection: false,   // Disable - causes triangulation lines
-        includeEdges: false,        // Disable - causes triangulation lines
-        mergeLines: true,
-        onProgress: progressCallback,
+      const projectionProfiles = projectionOn
+        ? profiles.filter((p) => isModelViewExpressId(p.expressId) && keep(p)) : profiles;
+
+      const generated = await executeDrawingCutAndOverlays({
+        generator, geometry, geometryResult, config, axis, position, sectionPlane, keep,
+        projectionOn, projectionProfiles, symbolicLines, entitiesWithSymbols, inAnnotationSlab,
+        annotationInPlan, toGlobal, combinedHiddenIds, symbolicStore, ifcDataStore,
+        instancedAtStart, signal, isCurrent, onProgress: progressCallback, drawingWithGrid,
       });
+      if (!generated || !isCurrent()) return;
+      assertInstancedReady(useViewerStore.getState(), getGlobalRenderer(), instancedAtStart);
+      publishDrawingWithPlanSymbols(
+        generated.drawing, generated.planSymbols,
+        { store: symbolicStore, entities: generated.authoredSymbols }, sectionPlane, recordTrueNorth,
+      );
 
-      // If we have symbolic representations, create a hybrid drawing
-      if (symbolicLines.length > 0 && entitiesWithSymbols.size > 0) {
-        // Get entity IDs that actually appear in the section cut (these are being cut by the plane)
-        const cutEntityIds = new Set<number>();
-        for (const line of result.lines) {
-          if (line.entityId !== undefined) {
-            cutEntityIds.add(line.entityId);
-          }
-        }
-        // Also check cut polygons for entity IDs
-        for (const poly of result.cutPolygons ?? []) {
-          if ((poly as { entityId?: number }).entityId !== undefined) {
-            cutEntityIds.add((poly as { entityId?: number }).entityId!);
-          }
-        }
-
-        // Only include symbolic lines for entities that are ACTUALLY being cut
-        // This filters out symbols from other floors/levels not intersected by the section plane
-        const relevantSymbolicLines = symbolicLines.filter(line =>
-          line.entityId !== undefined && cutEntityIds.has(line.entityId)
-        );
-
-        // Get the set of entities that have both symbols AND are being cut
-        const entitiesWithRelevantSymbols = new Set<number>();
-        for (const line of relevantSymbolicLines) {
-          if (line.entityId !== undefined) {
-            entitiesWithRelevantSymbols.add(line.entityId);
-          }
-        }
-
-        // Align symbolic geometry with section cut geometry using bounding box matching
-        // Plan representations often have different local origins than Body representations
-        // So we compute per-entity transforms to align Plan bbox center with section cut bbox center
-
-        // Build per-entity bounding boxes for section cut
-        const sectionCutBounds = new Map<number, { minX: number; minY: number; maxX: number; maxY: number }>();
-        const updateBounds = (entityId: number, x: number, y: number) => {
-          const bounds = sectionCutBounds.get(entityId) ?? { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
-          bounds.minX = Math.min(bounds.minX, x);
-          bounds.minY = Math.min(bounds.minY, y);
-          bounds.maxX = Math.max(bounds.maxX, x);
-          bounds.maxY = Math.max(bounds.maxY, y);
-          sectionCutBounds.set(entityId, bounds);
-        };
-        for (const line of result.lines) {
-          if (line.entityId === undefined) continue;
-          updateBounds(line.entityId, line.line.start.x, line.line.start.y);
-          updateBounds(line.entityId, line.line.end.x, line.line.end.y);
-        }
-        // Include cut polygon vertices in bounds computation
-        for (const poly of result.cutPolygons ?? []) {
-          const entityId = (poly as { entityId?: number }).entityId;
-          if (entityId === undefined) continue;
-          for (const pt of poly.polygon.outer) {
-            updateBounds(entityId, pt.x, pt.y);
-          }
-          for (const hole of poly.polygon.holes) {
-            for (const pt of hole) {
-              updateBounds(entityId, pt.x, pt.y);
-            }
-          }
-        }
-
-        // Build per-entity bounding boxes for symbolic
-        const symbolicBounds = new Map<number, { minX: number; minY: number; maxX: number; maxY: number }>();
-        for (const line of relevantSymbolicLines) {
-          if (line.entityId === undefined) continue;
-          const bounds = symbolicBounds.get(line.entityId) ?? { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
-          bounds.minX = Math.min(bounds.minX, line.line.start.x, line.line.end.x);
-          bounds.minY = Math.min(bounds.minY, line.line.start.y, line.line.end.y);
-          bounds.maxX = Math.max(bounds.maxX, line.line.start.x, line.line.end.x);
-          bounds.maxY = Math.max(bounds.maxY, line.line.start.y, line.line.end.y);
-          symbolicBounds.set(line.entityId, bounds);
-        }
-
-        // Compute per-entity alignment transforms (center-to-center offset)
-        const alignmentOffsets = new Map<number, { dx: number; dy: number }>();
-        for (const entityId of entitiesWithRelevantSymbols) {
-          const scBounds = sectionCutBounds.get(entityId);
-          const symBounds = symbolicBounds.get(entityId);
-          if (scBounds && symBounds) {
-            const scCenterX = (scBounds.minX + scBounds.maxX) / 2;
-            const scCenterY = (scBounds.minY + scBounds.maxY) / 2;
-            const symCenterX = (symBounds.minX + symBounds.maxX) / 2;
-            const symCenterY = (symBounds.minY + symBounds.maxY) / 2;
-            alignmentOffsets.set(entityId, {
-              dx: scCenterX - symCenterX,
-              dy: scCenterY - symCenterY,
-            });
-          }
-        }
-
-        // Apply alignment offsets to symbolic lines
-        const alignedSymbolicLines = relevantSymbolicLines.map(line => {
-          const offset = line.entityId !== undefined ? alignmentOffsets.get(line.entityId) : undefined;
-          if (offset) {
-            return {
-              ...line,
-              line: {
-                start: { x: line.line.start.x + offset.dx, y: line.line.start.y + offset.dy },
-                end: { x: line.line.end.x + offset.dx, y: line.line.end.y + offset.dy },
-              },
-            };
-          }
-          return line;
-        });
-
-        // Filter out section cut lines for entities that have relevant symbolic representations
-        const filteredLines = result.lines.filter((line: DrawingLine) =>
-          line.entityId === undefined || !entitiesWithRelevantSymbols.has(line.entityId)
-        );
-
-        // Also filter cut polygons for entities with relevant symbols
-        const filteredCutPolygons = result.cutPolygons?.filter((poly: { entityId?: number }) =>
-          poly.entityId === undefined || !entitiesWithRelevantSymbols.has(poly.entityId)
-        ) ?? [];
-
-        // Combine filtered section cuts with aligned symbolic lines
-        const combinedLines = [...filteredLines, ...alignedSymbolicLines];
-
-        // Recalculate bounds with combined lines and polygons
-        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-        for (const line of combinedLines) {
-          minX = Math.min(minX, line.line.start.x, line.line.end.x);
-          minY = Math.min(minY, line.line.start.y, line.line.end.y);
-          maxX = Math.max(maxX, line.line.start.x, line.line.end.x);
-          maxY = Math.max(maxY, line.line.start.y, line.line.end.y);
-        }
-        // Include polygon vertices in bounds
-        for (const poly of filteredCutPolygons) {
-          for (const pt of poly.polygon.outer) {
-            minX = Math.min(minX, pt.x);
-            minY = Math.min(minY, pt.y);
-            maxX = Math.max(maxX, pt.x);
-            maxY = Math.max(maxY, pt.y);
-          }
-          for (const hole of poly.polygon.holes) {
-            for (const pt of hole) {
-              minX = Math.min(minX, pt.x);
-              minY = Math.min(minY, pt.y);
-              maxX = Math.max(maxX, pt.x);
-              maxY = Math.max(maxY, pt.y);
-            }
-          }
-        }
-
-        // Create hybrid drawing
-        const hybridDrawing: Drawing2D = {
-          ...result,
-          lines: combinedLines,
-          cutPolygons: filteredCutPolygons,
-          bounds: {
-            min: { x: isFinite(minX) ? minX : result.bounds.min.x, y: isFinite(minY) ? minY : result.bounds.min.y },
-            max: { x: isFinite(maxX) ? maxX : result.bounds.max.x, y: isFinite(maxY) ? maxY : result.bounds.max.y },
-          },
-          stats: {
-            ...result.stats,
-            cutLineCount: combinedLines.length,
-          },
-        };
-
-        setDrawing(hybridDrawing);
-      } else {
-        setDrawing(result);
-      }
+      // Remember the SectionConfig that produced this view for markup persistence (#4153).
+      const generatedForModelId = useViewerStore.getState().activeModelId;
+      if (generatedForModelId) saveGeneratedSectionConfig(generatedForModelId, config);
 
       // Always set status to ready (whether initial generation or regeneration)
       setDrawingStatus('ready');
-      isRegeneratingRef.current = false;
     } catch (error) {
+      // Instanced shards still queued: the request waits for the queue to move and cuts again
+      // (`useDrawingRequests`), or ends in an error when it stops moving.
+      if (error instanceof DrawingGeometryPendingError) {
+        if (isCurrent()) setDrawingProgress(0, 'Waiting for instanced geometry...');
+        throw error;
+      }
       console.error('Drawing generation failed:', error);
-      setDrawingError(error instanceof Error ? error.message : 'Generation failed');
+      if (isCurrent()) setDrawingError(error instanceof Error ? error.message : 'Generation failed');
     } finally {
       // Always cleanup generator to prevent resource leaks
       generator?.dispose();
@@ -495,127 +293,71 @@ export function useDrawingGeneration({
   }, [
     geometryResult,
     ifcDataStore,
+    symbolicStore,
     sectionPlane,
     displayOptions,
+    typeVisibility, structuralViewMode, retypedClasses,
     combinedHiddenIds,
     combinedIsolatedIds,
     computedIsolatedIds,
     models,
-    setDrawing,
+    symbolicPlanPossible,
+    drawingRtcContext,
+    drawingRtcContextKey,
+    setDrawing, publishDrawingWithPlanSymbols,
     setDrawingStatus,
     setDrawingProgress,
     setDrawingError,
   ]);
 
-  // Track panel visibility and geometry for detecting changes
-  const prevPanelVisibleRef = useRef(false);
-  const prevOverlayEnabledRef = useRef(false);
-  const prevMeshCountRef = useRef(0);
+  // All entry points share one queue; superseded cuts cannot publish over newer inputs (#3921).
+  const { queue, generateDrawing, doRegenerate, isRegenerating } =
+    useDrawingRequests({ computeDrawing, drawing, setDrawingStatus, setDrawingError });
 
-  // Auto-generate when panel opens (or 3D overlay is enabled) and no drawing exists
-  // Also regenerate when geometry changes significantly (e.g., models hidden/shown)
+  // Restore persisted section cut on reload (#4153, see `useDrawing2DPersistence.ts`).
+  useRestoredSectionPlane(geometryResult, displayOptions);
+
+  // Match useRenderUpdates: a saved overlay preference needs the section tool.
+  // Compare actual inputs, not callback identities or the drawing we publish.
+  const drawingActive = panelVisible || (activeTool === 'section' && displayOptions.show3DOverlay);
+  const instancedRevision = useInstancedDrawingRevision();
+  const previousInputs = useRef<unknown[]>([]);
+  const wasActive = useRef(false);
+  const wasPanelVisible = useRef(false);
+  const previousPlane = useRef('');
+  useEffect(() => () => {
+    queue.cancel();
+    wasActive.current = false; wasPanelVisible.current = false;
+    previousInputs.current = [];
+  }, [queue]);
   useEffect(() => {
-    const wasVisible = prevPanelVisibleRef.current;
-    const wasOverlayEnabled = prevOverlayEnabledRef.current;
-    const prevMeshCount = prevMeshCountRef.current;
-    const currentMeshCount = geometryResult?.meshes?.length ?? 0;
-    const hasGeometry = currentMeshCount > 0;
-
-    // Track panel visibility separately from overlay
-    const panelJustOpened = panelVisible && !wasVisible;
-    const overlayJustEnabled = displayOptions.show3DOverlay && !wasOverlayEnabled;
-    const isNowActive = panelVisible || displayOptions.show3DOverlay;
-    const geometryChanged = currentMeshCount !== prevMeshCount;
-
-    // Always update refs
-    prevPanelVisibleRef.current = panelVisible;
-    prevOverlayEnabledRef.current = displayOptions.show3DOverlay;
-    prevMeshCountRef.current = currentMeshCount;
-
-    if (isNowActive) {
-      if (!hasGeometry) {
-        // No geometry available - clear the drawing
-        if (drawing) {
-          setDrawing(null);
-          setDrawingStatus('idle');
-        }
-      } else if (panelJustOpened || overlayJustEnabled || !drawing || geometryChanged) {
-        // Generate if:
-        // 1. Panel just opened, OR
-        // 2. Overlay just enabled, OR
-        // 3. No drawing exists, OR
-        // 4. Geometry changed significantly (models hidden/shown)
-        generateDrawing();
-      }
-    }
-  }, [panelVisible, displayOptions.show3DOverlay, drawing, geometryResult, generateDrawing, setDrawing, setDrawingStatus]);
-
-  // Auto-regenerate when section plane changes
-  // Strategy: INSTANT - no debounce, but prevent overlapping computations
-  // The generation time itself acts as natural batching for fast slider movements
-  const sectionRef = useRef({ axis: sectionPlane.axis, position: sectionPlane.position, flipped: sectionPlane.flipped });
-  const isGeneratingRef = useRef(false);
-  const latestSectionRef = useRef({ axis: sectionPlane.axis, position: sectionPlane.position, flipped: sectionPlane.flipped });
-  const [isRegenerating, setIsRegenerating] = useState(false);
-
-  // Stable regenerate function that handles overlapping calls
-  const doRegenerate = useCallback(async () => {
-    if (isGeneratingRef.current) {
-      // Already generating - the latest position is already tracked in latestSectionRef
-      // When current generation finishes, it will check if another is needed
+    const plane = JSON.stringify([sectionPlane.axis, sectionPlane.position, sectionPlane.flipped,
+      sectionPlane.custom]);
+    const inputs = [geometryResult, geometryResult?.meshes.length, ifcDataStore,
+      displayOptions, typeVisibility, structuralViewMode, retypedClasses, materialMutationKey, combinedHiddenIds, combinedIsolatedIds,
+      computedIsolatedIds, models, drawingRtcContextKey, isGeometryHeld(useViewerStore.getState()), instancedRevision];
+    const changed = inputs.some((value, index) => value !== previousInputs.current[index]);
+    const planeChanged = plane !== previousPlane.current;
+    const activated = drawingActive && !wasActive.current;
+    const deactivated = !drawingActive && wasActive.current;
+    const openedEmpty = panelVisible && !wasPanelVisible.current && !drawing && !queue.busy(); // #9026: the 2D button clears then opens; no input moved.
+    previousInputs.current = inputs;
+    previousPlane.current = plane;
+    wasActive.current = drawingActive; wasPanelVisible.current = panelVisible;
+    if (!drawingActive || isGeometryHeld(useViewerStore.getState())) { if (deactivated || isGeometryHeld(useViewerStore.getState())) queue.cancel(); return; }
+    if (!geometryResult?.meshes || (!symbolicPlanPossible && !drawingHasGeometry(geometryResult.meshes.length, useViewerStore.getState(), getGlobalRenderer()))) {
+      queue.cancel();
+      if (drawing) { setDrawing(null); setDrawingStatus('idle'); }
       return;
     }
-
-    isGeneratingRef.current = true;
-    setIsRegenerating(true);
-
-    // Capture position at start of generation
-    const targetSection = { ...latestSectionRef.current };
-
-    try {
-      await generateDrawing(true);
-    } finally {
-      isGeneratingRef.current = false;
-      setIsRegenerating(false);
-
-      // Check if section changed while we were generating
-      const current = latestSectionRef.current;
-      if (
-        current.axis !== targetSection.axis ||
-        current.position !== targetSection.position ||
-        current.flipped !== targetSection.flipped
-      ) {
-        // Position changed during generation - regenerate immediately with latest
-        // Use microtask to avoid blocking
-        queueMicrotask(() => doRegenerate());
-      }
+    if (activated || changed || planeChanged || openedEmpty) {
+      const regenerate = !activated && !changed && !openedEmpty && planeChanged;
+      // useDrawingRequests reports a current failure; a stale one must not overwrite the status.
+      void generateDrawing(regenerate).catch(error => {
+        console.error('Automatic drawing request failed:', error);
+      });
     }
-  }, [generateDrawing]);
-
-  useEffect(() => {
-    // Always update latest section ref (even if generating)
-    latestSectionRef.current = { axis: sectionPlane.axis, position: sectionPlane.position, flipped: sectionPlane.flipped };
-
-    // Check if section plane actually changed from last processed
-    const prev = sectionRef.current;
-    if (
-      prev.axis === sectionPlane.axis &&
-      prev.position === sectionPlane.position &&
-      prev.flipped === sectionPlane.flipped
-    ) {
-      return;
-    }
-
-    // Update processed ref
-    sectionRef.current = { axis: sectionPlane.axis, position: sectionPlane.position, flipped: sectionPlane.flipped };
-
-    // If panel is visible OR 3D overlay is enabled, and we have geometry, regenerate INSTANTLY
-    if ((panelVisible || displayOptions.show3DOverlay) && geometryResult?.meshes) {
-      // Start immediately - no debounce
-      // doRegenerate handles preventing overlaps and will auto-regenerate with latest when done
-      doRegenerate();
-    }
-  }, [panelVisible, displayOptions.show3DOverlay, sectionPlane.axis, sectionPlane.position, sectionPlane.flipped, geometryResult, combinedHiddenIds, combinedIsolatedIds, computedIsolatedIds, doRegenerate]);
+  });
 
   return {
     generateDrawing,
@@ -623,5 +365,3 @@ export function useDrawingGeneration({
     isRegenerating,
   };
 }
-
-export default useDrawingGeneration;

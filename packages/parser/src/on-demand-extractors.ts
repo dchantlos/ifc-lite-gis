@@ -10,22 +10,35 @@
  * rather than pre-building all data upfront during initial parse.
  */
 
-import type { IfcEntity } from './types.js';
-import { EntityExtractor } from './entity-extractor.js';
-import {
-    RelationshipType,
-    PropertyValueType,
-} from '@ifc-lite/data';
-import type { PropertyValue } from '@ifc-lite/data';
+import { readPropertySets, readTypeProperties } from './current-property-sets.js';
+import { propertyRecord, propertyReference } from './current-property-record.js';
+import type { MetadataReadView } from './effective-metadata-record.js';
+import { getEntityRefFromStore } from './columnar-parser-root-attributes.js';
+import { EntityExtractor, type IfcEntity } from './entity-extractor.js';
+import { RelationshipType } from '@ifc-lite/data';
 import type { IfcDataStore } from './columnar-parser.js';
-import { extractGeoreferencing as extractGeorefFromEntities, type GeoreferenceInfo } from './georef-extractor.js';
+import type { CollectedQuantity } from './quantity-collect.js';
+import { PREDEFINED_PROPERTY_SET_CLASSES, extractedPredefinedSet } from './predefined-property-set.js';
+import { appendSetsFromSecondSource, setIdentityKey } from './property-set-merge.js';
+import type { GeoreferenceInfo } from './georef-extractor.js';
+export type { EntityRelationships } from './exact-relationship-edges.js';
+export { extractExactRelatedIds } from './exact-relationship-edges.js';
 
 // Re-export classification and material resolvers
-export { extractClassificationsOnDemand } from './classification-resolver.js';
-export type { ClassificationInfo } from './classification-resolver.js';
+export { extractClassificationsOnDemand, extractClassificationSystemsOnDemand } from './classification-resolver.js';
+export type { ClassificationInfo, ClassificationSystemNames } from './classification-resolver.js';
 
-export { extractMaterialsOnDemand } from './material-resolver.js';
+export { extractMaterialsOnDemand, extractAllMaterialsOnDemand } from './material-resolver.js';
 export type { MaterialInfo, MaterialLayerInfo, MaterialProfileInfo, MaterialConstituentInfo } from './material-resolver.js';
+
+export {
+    resolveMaterialDefId,
+    resolveAllMaterialDefIds,
+    collectMaterialLeaves,
+    buildMaterialUsageIndex,
+    getMaterialDisplay,
+} from './material-resolver.js';
+export type { MaterialLeaf, MaterialUsage } from './material-resolver.js';
 
 // ============================================================================
 // Remaining Interfaces
@@ -37,232 +50,165 @@ export type { MaterialInfo, MaterialLayerInfo, MaterialProfileInfo, MaterialCons
 export interface TypePropertyInfo {
     typeName: string;
     typeId: number;
-    properties: Array<{ name: string; globalId?: string; properties: Array<{ name: string; type: number; value: PropertyValue }> }>;
+    properties: Array<{ name: string; globalId?: string; properties: Array<ExtractedProperty>; predefined?: true }>;
 }
 
 /**
- * Structured document info from IFC document references.
+ * Result of type-level quantity extraction (IfcElementQuantity sets on the
+ * element's IfcTypeProduct, e.g. Qto_WallBaseQuantities defined once on
+ * IfcWallType). Mirrors {@link TypePropertyInfo} for quantities.
  */
-export interface DocumentInfo {
-    name?: string;
-    description?: string;
-    location?: string;
-    identification?: string;
-    purpose?: string;
-    intendedUse?: string;
-    revision?: string;
-    confidentiality?: string;
+export interface TypeQuantityInfo {
+    typeName: string;
+    typeId: number;
+    quantities: Array<{ name: string; globalId?: string; quantities: CollectedQuantity[] }>;
 }
 
-/**
- * Structured relationship info for an entity.
- */
-export interface EntityRelationships {
-    voids: Array<{ id: number; name?: string; type: string }>;
-    fills: Array<{ id: number; name?: string; type: string }>;
-    groups: Array<{ id: number; name?: string }>;
-    connections: Array<{ id: number; name?: string; type: string }>;
-}
+export { extractDocumentsOnDemand, type DocumentInfo } from './document-resolver.js';
 
 export type { GeoreferenceInfo as GeorefInfo };
 
 // ============================================================================
 // Property Value Parsing Helpers
 // ============================================================================
+//
+// Moved to ./property-value-parser.ts to stay under the module-size budget;
+// re-exported here so every existing import of this module keeps resolving.
 
-/**
- * Parse a property entity's value based on its IFC type.
- * Handles all 6 IfcProperty subtypes:
- * - IfcPropertySingleValue: direct value
- * - IfcPropertyEnumeratedValue: list of enum values → joined string
- * - IfcPropertyBoundedValue: upper/lower bounds → "value [min – max]"
- * - IfcPropertyListValue: list of values → joined string
- * - IfcPropertyTableValue: defining/defined value pairs → "Table(N rows)"
- * - IfcPropertyReferenceValue: entity reference → "Reference #ID"
- */
-export function parsePropertyValue(propEntity: IfcEntity): { type: number; value: PropertyValue } {
-    const attrs = propEntity.attributes || [];
-    const typeUpper = propEntity.type.toUpperCase();
-
-    switch (typeUpper) {
-        case 'IFCPROPERTYENUMERATEDVALUE': {
-            // [Name, Description, EnumerationValues (list), EnumerationReference]
-            const enumValues = attrs[2];
-            if (Array.isArray(enumValues)) {
-                const values = enumValues.map(v => {
-                    if (Array.isArray(v) && v.length === 2) return String(v[1]); // Typed value
-                    return String(v);
-                }).filter(v => v !== 'null' && v !== 'undefined');
-                return { type: 0, value: values.join(', ') };
-            }
-            return { type: 0, value: null };
-        }
-
-        case 'IFCPROPERTYBOUNDEDVALUE': {
-            // [Name, Description, UpperBoundValue, LowerBoundValue, Unit, SetPointValue]
-            const upper = extractNumericValue(attrs[2]);
-            const lower = extractNumericValue(attrs[3]);
-            const setPoint = extractNumericValue(attrs[5]);
-            const displayValue = setPoint ?? upper ?? lower;
-            let display = displayValue != null ? String(displayValue) : '';
-            if (lower != null && upper != null) {
-                display += ` [${lower} – ${upper}]`;
-            }
-            return { type: displayValue != null ? 1 : 0, value: display || null };
-        }
-
-        case 'IFCPROPERTYLISTVALUE': {
-            // [Name, Description, ListValues (list), Unit]
-            const listValues = attrs[2];
-            if (Array.isArray(listValues)) {
-                const values = listValues.map(v => {
-                    if (Array.isArray(v) && v.length === 2) return String(v[1]);
-                    return String(v);
-                }).filter(v => v !== 'null' && v !== 'undefined');
-                return { type: 0, value: values.join(', ') };
-            }
-            return { type: 0, value: null };
-        }
-
-        case 'IFCPROPERTYTABLEVALUE': {
-            // [Name, Description, DefiningValues, DefinedValues, ...]
-            const definingValues = attrs[2];
-            const definedValues = attrs[3];
-            const rowCount = Array.isArray(definingValues) ? definingValues.length : 0;
-            if (rowCount > 0 && Array.isArray(definedValues)) {
-                return { type: 0, value: `Table (${rowCount} rows)` };
-            }
-            return { type: 0, value: null };
-        }
-
-        case 'IFCPROPERTYREFERENCEVALUE': {
-            // [Name, Description, PropertyReference]
-            const refValue = attrs[2];
-            if (typeof refValue === 'number') {
-                return { type: 0, value: `#${refValue}` };
-            }
-            return { type: 0, value: null };
-        }
-
-        default: {
-            // IfcPropertySingleValue and fallback: [Name, Description, NominalValue, Unit]
-            const nominalValue = attrs[2];
-            let type: number = PropertyValueType.String;
-            let value: PropertyValue = nominalValue as PropertyValue;
-
-            // Handle typed values like IFCBOOLEAN(.T.), IFCREAL(1.5)
-            if (Array.isArray(nominalValue) && nominalValue.length === 2) {
-                const innerValue = nominalValue[1];
-                const typeName = String(nominalValue[0]).toUpperCase();
-
-                if (typeName.includes('BOOLEAN')) {
-                    type = PropertyValueType.Boolean;
-                    value = innerValue === '.T.' || innerValue === true;
-                } else if (typeName.includes('LOGICAL')) {
-                    type = PropertyValueType.Logical;
-                    // Preserve .U. (unknown) as null; .T./.F. as boolean
-                    if (innerValue === '.U.' || innerValue === '.X.') {
-                        value = null;
-                    } else {
-                        value = innerValue === '.T.' || innerValue === true;
-                    }
-                } else if (typeof innerValue === 'number') {
-                    if (Number.isInteger(innerValue)) {
-                        type = PropertyValueType.Integer;
-                    } else {
-                        type = PropertyValueType.Real;
-                    }
-                    value = innerValue;
-                } else {
-                    type = PropertyValueType.String;
-                    value = String(innerValue);
-                }
-            } else if (typeof nominalValue === 'number') {
-                type = Number.isInteger(nominalValue) ? PropertyValueType.Integer : PropertyValueType.Real;
-            } else if (typeof nominalValue === 'boolean') {
-                type = PropertyValueType.Boolean;
-            } else if (nominalValue !== null && nominalValue !== undefined) {
-                // Normalize untagged STEP enumeration tokens. Conformant IFC wraps
-                // booleans as IFCBOOLEAN(.T.) (handled above), but some authoring
-                // tools emit the bare tokens directly in the NominalValue slot.
-                if (nominalValue === '.T.') {
-                    type = PropertyValueType.Boolean;
-                    value = true;
-                } else if (nominalValue === '.F.') {
-                    type = PropertyValueType.Boolean;
-                    value = false;
-                } else if (nominalValue === '.U.' || nominalValue === '.X.') {
-                    type = PropertyValueType.Logical;
-                    value = null;
-                } else {
-                    value = String(nominalValue);
-                }
-            }
-
-            return { type, value };
-        }
-    }
-}
-
-/** Extract a numeric value from a possibly typed STEP value. */
-export function extractNumericValue(attr: unknown): number | null {
-    if (typeof attr === 'number') return attr;
-    if (Array.isArray(attr) && attr.length === 2 && typeof attr[1] === 'number') return attr[1];
-    return null;
-}
-
+export {
+    parsePropertyValue,
+    extractNumericValue,
+    resolveComplexPropertyValue,
+    parsePropertyValueWithComplex,
+} from './property-value-parser.js';
+import { copyParsedExtras, parsePropertyValueWithComplex, type ExtractedProperty } from './property-value-parser.js';
+import { ComplexPropertyBudget } from './property-complex-value.js';
+import { resolvePropertyUnit } from './property-unit.js';
+import { complexPropertyListingValue } from './complex-property-store.js';
 // ============================================================================
 // Property Set Extraction Helpers
 // ============================================================================
 
+/** The row of set `psetId`'s member at `index` (record `propEntity`), listed under `name`. */
+function propertyRow(
+    store: IfcDataStore,
+    extractor: EntityExtractor,
+    psetId: number,
+    index: number,
+    propEntity: IfcEntity,
+    name: string,
+    view?: MetadataReadView,
+    complexBudget?: ComplexPropertyBudget,
+): ExtractedProperty {
+    // A complex property is resolved once per store, against the
+    // model's budget, and shared by every entity listing its set (#7675).
+    const parsed = !view && propEntity.type.toUpperCase() === 'IFCCOMPLEXPROPERTY'
+        ? complexPropertyListingValue(store, extractor, psetId, index)
+        : parsePropertyValueWithComplex(store, extractor, propEntity, complexBudget, view);
+    const entry: ExtractedProperty = { name, type: parsed.type, value: parsed.value };
+    // Preserve record identity for moves without adding a column to serialized property rows.
+    Object.defineProperty(entry, 'expressId', { value: propEntity.expressId });
+    copyParsedExtras(entry, parsed);
+    const unit = resolvePropertyUnit(store, extractor, propEntity.type, propEntity.attributes || [], parsed.dataType, view);
+    if (unit) entry.unit = unit.symbol;
+    if (unit?.siScale !== undefined) entry.unitSiScale = unit.siScale;
+    if (unit?.siOffset !== undefined) entry.unitSiOffset = unit.siOffset;
+    return entry;
+}
+
 /**
- * Extract property sets from a list of pset IDs using the entity index.
- * Shared logic between instance-level and type-level property extraction.
+ * The rows of a property set's members from records the caller already holds
+ * (#12585): each record is one member as the caller reads it, edits included,
+ * and its row is the one `extractPsetsFromIds` reads for such a record, listed
+ * under its Name. A complex member's parts come from set `psetId`'s source
+ * listing where the source set lists it there, or from `view` (sharing the
+ * caller's model-scoped `complexBudget` when supplied) when either the set or
+ * member was overlay-created, else the budget marker.
  */
+export function extractPsetMemberRows(
+    store: IfcDataStore,
+    extractor: EntityExtractor,
+    psetId: number,
+    records: readonly IfcEntity[],
+    view?: MetadataReadView,
+    complexBudget?: ComplexPropertyBudget,
+): ExtractedProperty[] {
+    const pset = propertyRecord(store, psetId, undefined, extractor);
+    const items = pset?.type.toUpperCase() === 'IFCPROPERTYSET' && Array.isArray(pset.attributes?.[4]) ? pset.attributes[4] : [];
+    const firstIndex = new Map<number, number>();
+    for (let i = 0; i < items.length; i++) {
+        const ref = propertyReference(items[i]);
+        if (ref !== null && !firstIndex.has(ref)) firstIndex.set(ref, i);
+    }
+    const setIsCreated = Boolean(view?.getNewEntity?.(psetId));
+    let budget = complexBudget;
+    return records.map((record) => {
+        const index = firstIndex.get(record.expressId) ?? -1;
+        const useView = index < 0 && view !== undefined && (setIsCreated || Boolean(view.getNewEntity?.(record.expressId)));
+        if (useView && record.type.toUpperCase() === 'IFCCOMPLEXPROPERTY') {
+            budget ??= ComplexPropertyBudget.forInput(store.source?.length ?? 0);
+        }
+        return propertyRow(
+            store,
+            extractor,
+            psetId,
+            index,
+            record,
+            String(record.attributes?.[0] ?? ''),
+            useView ? view : undefined,
+            useView ? budget : undefined,
+        );
+    });
+}
+
+/** Extract property sets from IDs, shared by instance- and type-level extraction. */
 export function extractPsetsFromIds(
     store: IfcDataStore,
     extractor: EntityExtractor,
-    psetIds: number[]
-): Array<{ name: string; globalId?: string; properties: Array<{ name: string; type: number; value: PropertyValue }> }> {
-    const result: Array<{ name: string; globalId?: string; properties: Array<{ name: string; type: number; value: PropertyValue }> }> = [];
+    psetIds: number[], view?: MetadataReadView,
+    includePredefined = true,
+): Array<{ name: string; globalId?: string; properties: Array<ExtractedProperty>; predefined?: true }> {
+    const result: Array<{ name: string; globalId?: string; properties: Array<ExtractedProperty>; predefined?: true }> = [];
 
     for (const psetId of psetIds) {
-        const psetRef = store.entityIndex.byId.get(psetId);
-        if (!psetRef) continue;
-
-        // Only extract IFCPROPERTYSET entities (skip quantity sets etc.)
-        if (psetRef.type.toUpperCase() !== 'IFCPROPERTYSET') continue;
-
-        const psetEntity = extractor.extractEntity(psetRef);
-        if (!psetEntity) continue;
-
+        if (!view) {
+            const refClass = getEntityRefFromStore(store, psetId)?.type.toUpperCase();
+            if (!refClass || (refClass !== 'IFCPROPERTYSET' && (!includePredefined || !PREDEFINED_PROPERTY_SET_CLASSES.has(refClass)))) {
+                continue;
+            }
+        }
+        const psetEntity = propertyRecord(store, psetId, view, extractor);
+        const psetClass = psetEntity?.type.toUpperCase();
+        if (includePredefined && psetClass && PREDEFINED_PROPERTY_SET_CLASSES.has(psetClass)) {
+            const predefined = extractedPredefinedSet(store, psetId, psetClass, psetEntity?.attributes);
+            if (predefined) result.push(predefined);
+            continue;
+        }
+        if (psetClass !== 'IFCPROPERTYSET' || !psetEntity) continue;
         const psetAttrs = psetEntity.attributes || [];
         const psetGlobalId = typeof psetAttrs[0] === 'string' ? psetAttrs[0] : undefined;
-        const psetName = typeof psetAttrs[2] === 'string' ? psetAttrs[2] : `PropertySet #${psetId}`;
+        const psetName = typeof psetAttrs[2] === 'string' ? psetAttrs[2] : ''; // not `PropertySet #<id>` (#3530)
         const hasProperties = psetAttrs[4];
 
-        const properties: Array<{ name: string; type: number; value: PropertyValue }> = [];
+        const properties: Array<ExtractedProperty> = [];
 
         if (Array.isArray(hasProperties)) {
-            for (const propRef of hasProperties) {
-                if (typeof propRef !== 'number') continue;
-
-                const propEntityRef = store.entityIndex.byId.get(propRef);
-                if (!propEntityRef) continue;
-
-                const propEntity = extractor.extractEntity(propEntityRef);
+            for (let index = 0; index < hasProperties.length; index++) {
+                const propRef = propertyReference(hasProperties[index]);
+                if (propRef === null) continue;
+                const propEntity = propertyRecord(store, propRef, view, extractor);
                 if (!propEntity) continue;
-
-                const propAttrs = propEntity.attributes || [];
-                const propName = typeof propAttrs[0] === 'string' ? propAttrs[0] : '';
-                if (!propName) continue;
-
-                const parsed = parsePropertyValue(propEntity);
-                properties.push({ name: propName, type: parsed.type, value: parsed.value });
+                const propName = typeof propEntity.attributes?.[0] === 'string' ? propEntity.attributes[0] : '';
+                if (propName) properties.push(propertyRow(store, extractor, psetId, index, propEntity, propName, view));
             }
         }
 
-        if (properties.length > 0 || psetName) {
+        // Only surface sets that actually carry properties. An empty, named set
+        // contributes nothing and — because extractTypePropertiesOnDemand dedups
+        // by (name, globalId) identity — an empty set from one source could
+        // otherwise suppress a populated same-identity set from another
+        // (symmetric with extractQsetsFromIds).
+        if (properties.length > 0) {
             result.push({ name: psetName, globalId: psetGlobalId, properties });
         }
     }
@@ -274,6 +220,17 @@ export function extractPsetsFromIds(
 // Type Property Extraction
 // ============================================================================
 
+function typeRelatedPropertyIds(store: IfcDataStore, typeId: number): number[] {
+    const fromMap = store.onDemandPropertyMap?.get(typeId) ?? [];
+    const fromRel = store.relationships?.getRelated(typeId, RelationshipType.DefinesByProperties, 'inverse') ?? [];
+    if (fromRel.length === 0) return fromMap;
+    const ids = [...fromMap];
+    for (const id of fromRel) {
+        if (!ids.includes(id)) ids.push(id);
+    }
+    return ids;
+}
+
 /**
  * Extract type-level properties for a single entity ON-DEMAND.
  * Finds the element's type via IfcRelDefinesByType, then extracts property sets from:
@@ -283,8 +240,16 @@ export function extractPsetsFromIds(
  */
 export function extractTypePropertiesOnDemand(
     store: IfcDataStore,
-    entityId: number
+    entityId: number, view?: MetadataReadView,
+    options?: { includePredefined?: boolean },
 ): TypePropertyInfo | null {
+    const includePredefined = options?.includePredefined !== false;
+    if (view) {
+        const info = readTypeProperties(store, entityId, view);
+        if (!info || includePredefined) return info;
+        const properties = info.properties.filter((s) => !s.predefined);
+        return properties.length > 0 ? { ...info, properties } : null;
+    }
     if (!store.relationships) return null;
 
     // Find type entity via DefinesByType relationship (inverse: element → type)
@@ -292,6 +257,7 @@ export function extractTypePropertiesOnDemand(
     if (typeIds.length === 0) return null;
 
     const typeId = typeIds[0]; // An element typically has one type
+    // @raw-entity-enumeration-ok typeIds came from this selected entity's relationship lookup
     const typeRef = store.entityIndex.byId.get(typeId);
     if (!typeRef) return null;
 
@@ -305,34 +271,28 @@ export function extractTypePropertiesOnDemand(
         ? typeEntity.attributes[2]
         : typeRef.type;
 
-    const allPsets: Array<{ name: string; globalId?: string; properties: Array<{ name: string; type: number; value: PropertyValue }> }> = [];
-    const seenPsetNames = new Set<string>();
+    const allPsets: Array<{ name: string; globalId?: string; properties: Array<ExtractedProperty>; predefined?: true }> = [];
+    const seenPsetKeys = new Set<string>();
+    const ownPsetIds = new Set<number>();
 
     // Source 1: HasPropertySets attribute on the type entity (index 5 for IfcTypeObject subtypes)
     // Works for both IFC2X3 and IFC4
     if (typeEntity) {
         const hasPropertySets = typeEntity.attributes?.[5];
         if (Array.isArray(hasPropertySets)) {
-            const psetIds = hasPropertySets.filter((id): id is number => typeof id === 'number');
-            const psets = extractPsetsFromIds(store, extractor, psetIds);
-            for (const pset of psets) {
-                seenPsetNames.add(pset.name);
+            for (const id of hasPropertySets) if (typeof id === 'number') ownPsetIds.add(id);
+            for (const pset of extractPsetsFromIds(store, extractor, [...ownPsetIds], undefined, includePredefined)) {
+                seenPsetKeys.add(setIdentityKey(pset));
                 allPsets.push(pset);
             }
         }
     }
 
-    // Source 2: onDemandPropertyMap for the type entity (IFC4: via IFCRELDEFINESBYPROPERTIES)
-    if (store.onDemandPropertyMap) {
-        const typePsetIds = store.onDemandPropertyMap.get(typeId);
-        if (typePsetIds && typePsetIds.length > 0) {
-            const psets = extractPsetsFromIds(store, extractor, typePsetIds);
-            for (const pset of psets) {
-                if (!seenPsetNames.has(pset.name)) {
-                    allPsets.push(pset);
-                }
-            }
-        }
+    // Source 2: IfcRelDefinesByProperties -> type (ordinary via onDemandPropertyMap + predefined via relationships)
+    const typePsetIds = typeRelatedPropertyIds(store, typeId);
+    if (typePsetIds.length > 0) {
+        appendSetsFromSecondSource(allPsets, ownPsetIds, seenPsetKeys, typePsetIds,
+            (ids) => extractPsetsFromIds(store, extractor, ids, undefined, includePredefined));
     }
 
     if (allPsets.length === 0) return null;
@@ -344,6 +304,7 @@ export function extractTypePropertiesOnDemand(
     };
 }
 
+
 /**
  * Extract properties from a type entity's own HasPropertySets attribute.
  * Used when the type entity itself is selected (e.g., via "By Type" tree).
@@ -351,8 +312,15 @@ export function extractTypePropertiesOnDemand(
  */
 export function extractTypeEntityOwnProperties(
     store: IfcDataStore,
-    typeEntityId: number
-): Array<{ name: string; globalId?: string; properties: Array<{ name: string; type: number; value: PropertyValue }> }> {
+    typeEntityId: number, view?: MetadataReadView,
+    options?: { includePredefined?: boolean },
+): Array<{ name: string; globalId?: string; properties: Array<ExtractedProperty>; predefined?: true }> {
+    const includePredefined = options?.includePredefined !== false;
+    if (view) {
+        const sets = readPropertySets(store, typeEntityId, view);
+        return includePredefined ? sets : sets.filter((s) => !s.predefined);
+    }
+    // @raw-entity-enumeration-ok the caller selected this one source type entity by id
     const ref = store.entityIndex.byId.get(typeEntityId);
     if (!ref || !store.source?.length) return [];
 
@@ -360,261 +328,57 @@ export function extractTypeEntityOwnProperties(
     const typeEntity = extractor.extractEntity(ref);
     if (!typeEntity) return [];
 
-    const allPsets: Array<{ name: string; globalId?: string; properties: Array<{ name: string; type: number; value: PropertyValue }> }> = [];
-    const seenPsetNames = new Set<string>();
+    const allPsets: Array<{ name: string; globalId?: string; properties: Array<ExtractedProperty>; predefined?: true }> = [];
+    const seenPsetKeys = new Set<string>();
+    const ownPsetIds = new Set<number>();
 
     // Source 1: HasPropertySets attribute (index 5 for IfcTypeObject subtypes)
     const hasPropertySets = typeEntity.attributes?.[5];
     if (Array.isArray(hasPropertySets)) {
-        const psetIds = hasPropertySets.filter((id): id is number => typeof id === 'number');
-        const psets = extractPsetsFromIds(store, extractor, psetIds);
-        for (const pset of psets) {
-            seenPsetNames.add(pset.name);
+        for (const id of hasPropertySets) if (typeof id === 'number') ownPsetIds.add(id);
+        for (const pset of extractPsetsFromIds(store, extractor, [...ownPsetIds], undefined, includePredefined)) {
+            seenPsetKeys.add(setIdentityKey(pset));
             allPsets.push(pset);
         }
     }
 
-    // Source 2: onDemandPropertyMap (IFC4: via IFCRELDEFINESBYPROPERTIES)
-    if (store.onDemandPropertyMap) {
-        const typePsetIds = store.onDemandPropertyMap.get(typeEntityId);
-        if (typePsetIds && typePsetIds.length > 0) {
-            const psets = extractPsetsFromIds(store, extractor, typePsetIds);
-            for (const pset of psets) {
-                if (!seenPsetNames.has(pset.name)) {
-                    allPsets.push(pset);
-                }
-            }
-        }
+    // Source 2: IfcRelDefinesByProperties -> type (ordinary via onDemandPropertyMap + predefined via relationships)
+    const typePsetIds = typeRelatedPropertyIds(store, typeEntityId);
+    if (typePsetIds.length > 0) {
+        appendSetsFromSecondSource(allPsets, ownPsetIds, seenPsetKeys, typePsetIds,
+            (ids) => extractPsetsFromIds(store, extractor, ids, undefined, includePredefined));
     }
 
     return allPsets;
 }
 
 // ============================================================================
-// Document Extraction
+// Type Quantity Extraction
 // ============================================================================
 
-/**
- * Extract documents for a single entity ON-DEMAND.
- * Uses the onDemandDocumentMap built during parsing.
- * Falls back to relationship graph when on-demand map is not available.
- * Also checks type-level documents via IfcRelDefinesByType.
- * Returns an array of document info objects.
- */
-export function extractDocumentsOnDemand(
-    store: IfcDataStore,
-    entityId: number
-): DocumentInfo[] {
-    let docRefIds: number[] | undefined;
-
-    if (store.onDemandDocumentMap) {
-        docRefIds = store.onDemandDocumentMap.get(entityId);
-    } else if (store.relationships) {
-        const related = store.relationships.getRelated(entityId, RelationshipType.AssociatesDocument, 'inverse');
-        if (related.length > 0) docRefIds = related;
-    }
-
-    // Also check type-level documents via IfcRelDefinesByType
-    if (store.relationships) {
-        const typeIds = store.relationships.getRelated(entityId, RelationshipType.DefinesByType, 'inverse');
-        for (const typeId of typeIds) {
-            let typeDocRefs: number[] | undefined;
-            if (store.onDemandDocumentMap) {
-                typeDocRefs = store.onDemandDocumentMap.get(typeId);
-            } else {
-                const related = store.relationships.getRelated(typeId, RelationshipType.AssociatesDocument, 'inverse');
-                if (related.length > 0) typeDocRefs = related;
-            }
-            if (typeDocRefs && typeDocRefs.length > 0) {
-                docRefIds = docRefIds ? [...docRefIds, ...typeDocRefs] : [...typeDocRefs];
-            }
-        }
-    }
-
-    if (!docRefIds || docRefIds.length === 0) return [];
-    if (!store.source?.length) return [];
-
-    const extractor = new EntityExtractor(store.source);
-    const results: DocumentInfo[] = [];
-
-    for (const docId of docRefIds) {
-        const docRef = store.entityIndex.byId.get(docId);
-        if (!docRef) continue;
-
-        const docEntity = extractor.extractEntity(docRef);
-        if (!docEntity) continue;
-
-        const typeUpper = docEntity.type.toUpperCase();
-        const attrs = docEntity.attributes || [];
-
-        if (typeUpper === 'IFCDOCUMENTREFERENCE') {
-            // IFC4: [Location, Identification, Name, Description, ReferencedDocument]
-            // IFC2X3: [Location, ItemReference, Name]
-            const info: DocumentInfo = {
-                location: typeof attrs[0] === 'string' ? attrs[0] : undefined,
-                identification: typeof attrs[1] === 'string' ? attrs[1] : undefined,
-                name: typeof attrs[2] === 'string' ? attrs[2] : undefined,
-                description: typeof attrs[3] === 'string' ? attrs[3] : undefined,
-            };
-
-            // Walk to IfcDocumentInformation if ReferencedDocument is set (IFC4 attr[4])
-            if (typeof attrs[4] === 'number') {
-                const docInfoRef = store.entityIndex.byId.get(attrs[4]);
-                if (docInfoRef) {
-                    const docInfoEntity = extractor.extractEntity(docInfoRef);
-                    if (docInfoEntity && docInfoEntity.type.toUpperCase() === 'IFCDOCUMENTINFORMATION') {
-                        const ia = docInfoEntity.attributes || [];
-                        // IfcDocumentInformation: [Identification, Name, Description, Location, Purpose, IntendedUse, Scope, Revision, ...]
-                        if (!info.identification && typeof ia[0] === 'string') info.identification = ia[0];
-                        if (!info.name && typeof ia[1] === 'string') info.name = ia[1];
-                        if (!info.description && typeof ia[2] === 'string') info.description = ia[2];
-                        if (!info.location && typeof ia[3] === 'string') info.location = ia[3];
-                        if (typeof ia[4] === 'string') info.purpose = ia[4];
-                        if (typeof ia[5] === 'string') info.intendedUse = ia[5];
-                        if (typeof ia[7] === 'string') info.revision = ia[7];
-                    }
-                }
-            }
-
-            if (info.name || info.location || info.identification) {
-                results.push(info);
-            }
-        } else if (typeUpper === 'IFCDOCUMENTINFORMATION') {
-            // Direct IfcDocumentInformation (less common)
-            const info: DocumentInfo = {
-                identification: typeof attrs[0] === 'string' ? attrs[0] : undefined,
-                name: typeof attrs[1] === 'string' ? attrs[1] : undefined,
-                description: typeof attrs[2] === 'string' ? attrs[2] : undefined,
-                location: typeof attrs[3] === 'string' ? attrs[3] : undefined,
-                purpose: typeof attrs[4] === 'string' ? attrs[4] : undefined,
-                intendedUse: typeof attrs[5] === 'string' ? attrs[5] : undefined,
-                revision: typeof attrs[7] === 'string' ? attrs[7] : undefined,
-            };
-
-            if (info.name || info.location || info.identification) {
-                results.push(info);
-            }
-        }
-    }
-
-    return results;
-}
+export { extractQsetsFromIds, extractTypeQuantitiesOnDemand, extractTypeEntityOwnQuantities } from './type-own-quantity-source.js';
 
 // ============================================================================
 // Relationship Extraction
 // ============================================================================
 
-/**
- * Extract structural relationships for a single entity ON-DEMAND.
- * Finds openings (VoidsElement), fills (FillsElement), groups (AssignsToGroup),
- * and path connections (ConnectsPathElements).
- */
-export function extractRelationshipsOnDemand(
-    store: IfcDataStore,
-    entityId: number
-): EntityRelationships {
-    const result: EntityRelationships = {
-        voids: [],
-        fills: [],
-        groups: [],
-        connections: [],
-    };
+// Moved to ./on-demand-relationships.ts to stay under the module-size budget;
+// re-exported here so every existing import of this module keeps resolving.
+export { extractRelationshipsOnDemand, extractGroupMembersOnDemand, type GroupMember } from './on-demand-relationships.js';
 
-    if (!store.relationships) return result;
-
-    const getEntityInfo = (id: number): { name?: string; type: string } => {
-        const ref = store.entityIndex.byId.get(id);
-        if (!ref) return { type: 'Unknown' };
-        const name = store.entities?.getName(id);
-        return { name: name || undefined, type: ref.type };
-    };
-
-    // VoidsElement: openings that void this element
-    const voidsIds = store.relationships.getRelated(entityId, RelationshipType.VoidsElement, 'forward');
-    for (const id of voidsIds) {
-        const info = getEntityInfo(id);
-        result.voids.push({ id, ...info });
-    }
-
-    // FillsElement: this element fills an opening
-    const fillsIds = store.relationships.getRelated(entityId, RelationshipType.FillsElement, 'inverse');
-    for (const id of fillsIds) {
-        const info = getEntityInfo(id);
-        result.fills.push({ id, ...info });
-    }
-
-    // AssignsToGroup: groups this element belongs to
-    const groupIds = store.relationships.getRelated(entityId, RelationshipType.AssignsToGroup, 'inverse');
-    for (const id of groupIds) {
-        const name = store.entities?.getName(id);
-        result.groups.push({ id, name: name || undefined });
-    }
-
-    // ConnectsPathElements: connected walls
-    const connectedIds = store.relationships.getRelated(entityId, RelationshipType.ConnectsPathElements, 'forward');
-    const connectedInverseIds = store.relationships.getRelated(entityId, RelationshipType.ConnectsPathElements, 'inverse');
-    const allConnected = new Set([...connectedIds, ...connectedInverseIds]);
-    allConnected.delete(entityId);
-    for (const id of allConnected) {
-        const info = getEntityInfo(id);
-        result.connections.push({ id, ...info });
-    }
-
-    return result;
-}
+export { extractGroupAssignmentFactorOnDemand } from './group-assignment-factor.js'; // moved out
 
 // ============================================================================
 // On-Demand Georeferencing Extraction
 // ============================================================================
 
-/**
- * Extract georeferencing info from on-demand store (source buffer + entityIndex).
- * Bridges to the entity-based georef extractor by resolving entities lazily.
- */
-export function extractGeoreferencingOnDemand(store: IfcDataStore): GeoreferenceInfo | null {
-    if (!store.source?.length || !store.entityIndex) return null;
+// The per-store memo now lives in ./on-demand-cache.ts (import it there for
+// any new extract*OnDemand) and the georeferencing extractor in
+// ./on-demand-georeferencing.ts, re-exported here so every existing import
+// of this module keeps resolving.
+export { extractGeoreferencingOnDemand } from './on-demand-georeferencing.js';
 
-    const extractor = new EntityExtractor(store.source);
-    const { byId, byType } = store.entityIndex;
-
-    // Build a lightweight entity map for just the georef-related types
-    const entityMap = new Map<number, { expressId: number; attributes: unknown[] }>();
-    const typeMap = new Map<string, number[]>();
-
-    for (const typeName of ['IFCMAPCONVERSION', 'IFCPROJECTEDCRS']) {
-        const ids = byType.get(typeName);
-        if (!ids?.length) continue;
-
-        // Use mixed-case for the georef extractor's type lookup
-        const displayName = typeName === 'IFCMAPCONVERSION' ? 'IfcMapConversion' : 'IfcProjectedCRS';
-        typeMap.set(displayName, ids);
-
-        for (const id of ids) {
-            const ref = byId.get(id);
-            if (!ref) continue;
-            const entity = extractor.extractEntity(ref);
-            if (entity) {
-                entityMap.set(id, entity);
-
-                // For IfcProjectedCRS, also resolve the MapUnit reference (attribute [6])
-                // so the georef extractor can determine the actual unit scale
-                if (typeName === 'IFCPROJECTEDCRS' && entity.attributes) {
-                    const mapUnitAttr = entity.attributes[6];
-                    const mapUnitRefId = typeof mapUnitAttr === 'number' ? mapUnitAttr : null;
-                    if (mapUnitRefId && !entityMap.has(mapUnitRefId)) {
-                        const unitRef = byId.get(mapUnitRefId);
-                        if (unitRef) {
-                            const unitEntity = extractor.extractEntity(unitRef);
-                            if (unitEntity) entityMap.set(mapUnitRefId, unitEntity);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if (entityMap.size === 0) return null;
-
-    // Cast to IfcEntity (they share the same shape)
-    return extractGeorefFromEntities(entityMap as Parameters<typeof extractGeorefFromEntities>[0], typeMap);
-}
+// Material property sets are isolated here because their reverse index is a
+// separate concern from the other on-demand entity extractors.
+export { extractMaterialPropertiesOnDemand, extractMaterialPropertiesForMaterialId } from './material-properties-extractor.js';
+export type { MaterialPropertiesView, MaterialPsetGroup } from './material-properties-extractor.js';

@@ -1,0 +1,363 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+/**
+ * 64-bit monotonic-run entity block index (`blocks.bin`) for `?perf.unbounded=1`.
+ *
+ * Each 256 KiB monotonic run of STEP entities takes 20 bytes in RAM (`minId`,
+ * `maxId`, `startLo`, `startHi`, `byteLen`) + 4 bytes `prefixMaxId` for exact
+ * interval search even when a file contains out-of-order runs (~9.6 MiB at 100 GB).
+ * Zero `Uint32Array` file-offset truncation — all offsets use exact IEEE-754 f64
+ * integers (safe up to 2^53 = 9 PB).
+ */
+
+export interface EntityBlockSpan {
+  start: number;
+  byteLength: number;
+}
+
+export interface SerializedEntityBlocks {
+  count: number;
+  disjoint: boolean;
+  minIds: Uint32Array;
+  maxIds: Uint32Array;
+  startLo: Uint32Array;
+  startHi: Uint32Array;
+  byteLens: Uint32Array;
+  prefixMaxIds: Uint32Array;
+}
+
+const TWO32 = 4294967296;
+const BLOCKS_PER_LOOKUP_GROUP = 8;
+const COALESCE_GAP_BYTES = 64 * 1024;
+const MAX_COALESCED_READ_BYTES = 2 * 1024 * 1024;
+
+export class EntityBlockIndex {
+  private cap: number;
+  private len = 0;
+  private minIds: Uint32Array;
+  private maxIds: Uint32Array;
+  private startLo: Uint32Array;
+  private startHi: Uint32Array;
+  private byteLens: Uint32Array;
+  private prefixMaxIds: Uint32Array = new Uint32Array(0);
+  private disjoint = true;
+  private lookupTree?: { groupCount: number; maxIds: Uint32Array };
+
+  constructor(initialCap = 4096) {
+    this.cap = Math.max(64, initialCap);
+    this.minIds = new Uint32Array(this.cap);
+    this.maxIds = new Uint32Array(this.cap);
+    this.startLo = new Uint32Array(this.cap);
+    this.startHi = new Uint32Array(this.cap);
+    this.byteLens = new Uint32Array(this.cap);
+  }
+
+  static fromSerialized(s: SerializedEntityBlocks): EntityBlockIndex {
+    const idx = new EntityBlockIndex(Math.max(64, s.count));
+    idx.len = s.count;
+    idx.disjoint = s.disjoint;
+    idx.minIds.set(s.minIds.subarray(0, s.count));
+    idx.maxIds.set(s.maxIds.subarray(0, s.count));
+    idx.startLo.set(s.startLo.subarray(0, s.count));
+    idx.startHi.set(s.startHi.subarray(0, s.count));
+    idx.byteLens.set(s.byteLens.subarray(0, s.count));
+    if (s.prefixMaxIds.length >= s.count) {
+      idx.prefixMaxIds = s.prefixMaxIds.slice(0, s.count);
+    } else {
+      const pmax = new Uint32Array(s.count);
+      let running = 0;
+      for (let i = 0; i < s.count; i++) {
+        const mx = s.maxIds[i]!;
+        if (mx > running) running = mx;
+        pmax[i] = running;
+      }
+      idx.prefixMaxIds = pmax;
+    }
+    return idx;
+  }
+
+  get blockCount(): number { return this.len; }
+  get isDisjoint(): boolean { return this.disjoint; }
+
+  appendBatch(
+    minIds: Uint32Array,
+    maxIds: Uint32Array,
+    startLo: Uint32Array,
+    startHi: Uint32Array,
+    byteLens: Uint32Array,
+  ): void {
+    const n = Math.min(minIds.length, maxIds.length, startLo.length, startHi.length, byteLens.length);
+    if (n === 0) return;
+    this.lookupTree = undefined;
+    if (this.len + n > this.cap) {
+      let next = Math.max(64, this.cap * 2);
+      while (next < this.len + n) next *= 2;
+      this.grow(next);
+    }
+    this.minIds.set(minIds.subarray(0, n), this.len);
+    this.maxIds.set(maxIds.subarray(0, n), this.len);
+    this.startLo.set(startLo.subarray(0, n), this.len);
+    this.startHi.set(startHi.subarray(0, n), this.len);
+    this.byteLens.set(byteLens.subarray(0, n), this.len);
+    this.len += n;
+  }
+
+  private grow(nextCap: number): void {
+    const growU32 = (src: Uint32Array) => { const d = new Uint32Array(nextCap); d.set(src.subarray(0, this.len)); return d; };
+    this.minIds = growU32(this.minIds);
+    this.maxIds = growU32(this.maxIds);
+    this.startLo = growU32(this.startLo);
+    this.startHi = growU32(this.startHi);
+    this.byteLens = growU32(this.byteLens);
+    this.cap = nextCap;
+  }
+
+  /** Sort monotonic runs by `minId` and build `prefixMaxIds` for O(log B) lookup. */
+  finalize(): SerializedEntityBlocks {
+    const n = this.len;
+    const order = new Uint32Array(n);
+    for (let i = 0; i < n; i++) order[i] = i;
+    order.sort((a, b) => (this.minIds[a]! - this.minIds[b]!) || (this.maxIds[a]! - this.maxIds[b]!));
+
+    const minIds = new Uint32Array(n);
+    const maxIds = new Uint32Array(n);
+    const startLo = new Uint32Array(n);
+    const startHi = new Uint32Array(n);
+    const byteLens = new Uint32Array(n);
+    const prefixMaxIds = new Uint32Array(n);
+    let pmax = 0;
+    let disjoint = true;
+
+    for (let i = 0; i < n; i++) {
+      const s = order[i]!;
+      const mn = this.minIds[s]!;
+      const mx = this.maxIds[s]!;
+      minIds[i] = mn;
+      maxIds[i] = mx;
+      startLo[i] = this.startLo[s]!;
+      startHi[i] = this.startHi[s]!;
+      byteLens[i] = this.byteLens[s]!;
+      if (i > 0 && mn <= pmax) disjoint = false;
+      if (mx > pmax) pmax = mx;
+      prefixMaxIds[i] = pmax;
+    }
+    this.minIds = minIds;
+    this.maxIds = maxIds;
+    this.startLo = startLo;
+    this.startHi = startHi;
+    this.byteLens = byteLens;
+    this.prefixMaxIds = prefixMaxIds;
+    this.disjoint = disjoint;
+    this.lookupTree = undefined;
+    this.cap = n;
+    return this.serialize();
+  }
+
+  serialize(): SerializedEntityBlocks {
+    return {
+      count: this.len,
+      disjoint: this.disjoint,
+      minIds: this.minIds.subarray(0, this.len),
+      maxIds: this.maxIds.subarray(0, this.len),
+      startLo: this.startLo.subarray(0, this.len),
+      startHi: this.startHi.subarray(0, this.len),
+      byteLens: this.byteLens.subarray(0, this.len),
+      prefixMaxIds: this.prefixMaxIds.subarray(0, this.len),
+    };
+  }
+
+  private lastStartingBeforeOrAt(uid: number): number {
+    // Upper bound: last block with minIds[i] <= uid.
+    let lo = 0, hi = this.len - 1, right = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.minIds[mid]! <= uid) { right = mid; lo = mid + 1; }
+      else hi = mid - 1;
+    }
+    return right;
+  }
+
+  /** Return all 64-bit byte spans that can contain `expressId` (typically 1 span). */
+  findSpansForId(expressId: number, probes?: { remaining: number }): EntityBlockSpan[] {
+    if (this.len === 0) return [];
+    const uid = expressId >>> 0;
+    if (this.disjoint) {
+      const right = this.lastStartingBeforeOrAt(uid);
+      if (right < 0) return [];
+      if (uid <= this.maxIds[right]!) {
+        return [{ start: this.startLo[right]! + this.startHi[right]! * TWO32, byteLength: this.byteLens[right]! }];
+      }
+      return [];
+    }
+    return [...this.overlappingSpans(Uint32Array.of(uid), probes)];
+  }
+
+  /** Group maxima let a broad range coexist with many unrelated narrow ranges
+   * without making each lookup walk back through the whole prefix. Build only
+   * for overlapping inputs and keep the persisted format unchanged. */
+  private buildLookupTree() {
+    let groupCount = 1;
+    while (groupCount * BLOCKS_PER_LOOKUP_GROUP < this.len) groupCount *= 2;
+    const maxIds = new Uint32Array(groupCount * 2);
+    for (let i = 0; i < this.len; i++) {
+      const leaf = groupCount + Math.floor(i / BLOCKS_PER_LOOKUP_GROUP);
+      maxIds[leaf] = Math.max(maxIds[leaf]!, this.maxIds[i]!);
+    }
+    for (let i = groupCount - 1; i >= 1; i--) {
+      maxIds[i] = Math.max(maxIds[2 * i]!, maxIds[2 * i + 1]!);
+    }
+    return { groupCount, maxIds };
+  }
+
+  /** Visit each candidate block once for a sorted batch of IDs. */
+  *findSpansForSortedIds(sortedIds: Uint32Array, probes: { remaining: number }): Iterable<EntityBlockSpan> {
+    if (this.disjoint) {
+      for (const id of sortedIds) yield* this.findSpansForId(id, probes);
+    } else {
+      yield* this.overlappingSpans(sortedIds, probes);
+    }
+  }
+
+  private *overlappingSpans(sortedIds: Uint32Array, probes?: { remaining: number }): Iterable<EntityBlockSpan> {
+    if (!sortedIds.length || !this.len || this.prefixMaxIds[this.len - 1]! < sortedIds[0]!) return;
+    const charge = () => {
+      if (probes && --probes.remaining < 0) throw new RangeError('IFC block lookup budget exceeded');
+    };
+    // A single overlap makes the whole index non-disjoint. When each prefix
+    // walk fits in one group's worth of blocks, use the original candidate
+    // windows, without charging for tree traversal or unrelated neighbours.
+    // Plan before yielding so a broad window can switch the entire batch to
+    // the tree. The first ID reaching a block is the only one we need to test.
+    const ends = new Int32Array(sortedIds.length);
+    let narrow = true;
+    for (let j = 0; j < sortedIds.length; j++) {
+      const id = sortedIds[j]!;
+      const right = this.lastStartingBeforeOrAt(id);
+      ends[j] = right;
+      if (right >= BLOCKS_PER_LOOKUP_GROUP && this.prefixMaxIds[right - BLOCKS_PER_LOOKUP_GROUP]! >= id) {
+        narrow = false;
+        break;
+      }
+    }
+    if (narrow) {
+      let previous = -1;
+      for (let j = 0; j < sortedIds.length; j++) {
+        const id = sortedIds[j]!;
+        for (let i = ends[j]!; i > previous && this.prefixMaxIds[i]! >= id; i--) {
+          charge();
+          if (this.maxIds[i]! >= id) {
+            yield { start: this.startLo[i]! + this.startHi[i]! * TWO32, byteLength: this.byteLens[i]! };
+          }
+        }
+        previous = ends[j]!;
+      }
+      return;
+    }
+    const { groupCount, maxIds } = this.lookupTree ??= this.buildLookupTree();
+    const lowerBound = (id: number, start: number, end: number) => {
+      while (start < end) {
+        const mid = (start + end) >>> 1;
+        if (sortedIds[mid]! < id) start = mid + 1;
+        else end = mid;
+      }
+      return start;
+    };
+    const pending = [{ node: 1, first: 0, count: groupCount * BLOCKS_PER_LOOKUP_GROUP, start: 0 }];
+    while (pending.length) {
+      const { node, first, count, start } = pending.pop()!;
+      charge();
+      if (first >= this.len || maxIds[node]! < sortedIds[start]!) continue;
+      const lower = lowerBound(this.minIds[first]!, start, sortedIds.length);
+      if (lower === sortedIds.length || sortedIds[lower]! > maxIds[node]!) continue;
+      if (count > BLOCKS_PER_LOOKUP_GROUP) {
+        const half = count / 2;
+        // Process higher min IDs first. Pending depth is bounded by the tree height.
+        pending.push({ node: node * 2, first, count: half, start: lower });
+        pending.push({ node: node * 2 + 1, first: first + half, count: half, start: lower });
+        continue;
+      }
+      for (let i = Math.min(this.len, first + count) - 1; i >= first; i--) {
+        // The leaf visit already paid for up to eight range checks. Only
+        // probe blocks inside a requested prefix window, including misses.
+        const hit = lowerBound(this.minIds[i]!, lower, sortedIds.length);
+        if (hit === sortedIds.length || sortedIds[hit]! > this.prefixMaxIds[i]!) continue;
+        charge();
+        if (sortedIds[hit]! <= this.maxIds[i]!) {
+          yield { start: this.startLo[i]! + this.startHi[i]! * TWO32, byteLength: this.byteLens[i]! };
+        }
+      }
+    }
+  }
+
+  /** Resolve a sorted list of `expressId`s into coalesced 64-bit file read spans (`<= 2 MiB` each). */
+  coalesceSpansForSortedIds(sortedIds: Uint32Array): EntityBlockSpan[] {
+    const raw: EntityBlockSpan[] = [];
+    const seenStarts = new Set<number>();
+    for (let i = 0; i < sortedIds.length; i++) {
+      const id = sortedIds[i]! >>> 0;
+      if (i > 0 && id === (sortedIds[i - 1]! >>> 0)) continue;
+      for (const sp of this.findSpansForId(id)) {
+        if (!seenStarts.has(sp.start)) {
+          seenStarts.add(sp.start);
+          raw.push(sp);
+        }
+      }
+    }
+    const pushBounded = (out: EntityBlockSpan[], start: number, byteLength: number) => {
+      let off = start;
+      let rem = byteLength;
+      while (rem > MAX_COALESCED_READ_BYTES) {
+        out.push({ start: off, byteLength: MAX_COALESCED_READ_BYTES });
+        off += MAX_COALESCED_READ_BYTES;
+        rem -= MAX_COALESCED_READ_BYTES;
+      }
+      if (rem > 0) out.push({ start: off, byteLength: rem });
+    };
+    if (raw.length === 0) return [];
+    raw.sort((a, b) => a.start - b.start);
+    const merged: EntityBlockSpan[] = [];
+    pushBounded(merged, raw[0]!.start, raw[0]!.byteLength);
+    for (let i = 1; i < raw.length; i++) {
+      const cur = raw[i]!;
+      const prev = merged[merged.length - 1]!;
+      const prevEnd = prev.start + prev.byteLength;
+      const newEnd = Math.max(prevEnd, cur.start + cur.byteLength);
+      if (cur.start <= prevEnd + COALESCE_GAP_BYTES && newEnd - prev.start <= MAX_COALESCED_READ_BYTES) {
+        prev.byteLength = newEnd - prev.start;
+      } else {
+        pushBounded(merged, cur.start, cur.byteLength);
+      }
+    }
+    return merged;
+  }
+}
+
+export function serializeBlocksToBuffer(s: SerializedEntityBlocks): ArrayBuffer {
+  const n = s.count;
+  const buf = new ArrayBuffer(12 + n * 24);
+  const hdr = new Uint32Array(buf, 0, 3);
+  hdr[0] = 0x424C4B31; // 'BLK1'
+  hdr[1] = n;
+  hdr[2] = s.disjoint ? 1 : 0;
+  let off = 12;
+  for (const arr of [s.minIds, s.maxIds, s.startLo, s.startHi, s.byteLens, s.prefixMaxIds]) {
+    new Uint32Array(buf, off, n).set(arr.subarray(0, n));
+    off += n * 4;
+  }
+  return buf;
+}
+
+export function deserializeBlocksFromBuffer(buf: ArrayBuffer): SerializedEntityBlocks | null {
+  if (buf.byteLength < 12) return null;
+  const hdr = new Uint32Array(buf, 0, 3);
+  if (hdr[0] !== 0x424C4B31) return null;
+  const n = hdr[1]!;
+  if (hdr[2] !== 0 && hdr[2] !== 1) return null;
+  if (12 + n * 24 > buf.byteLength) return null;
+  const disjoint = hdr[2] === 1;
+  let off = 12;
+  const slice = () => { const a = new Uint32Array(buf, off, n).slice(); off += n * 4; return a; };
+  return { count: n, disjoint, minIds: slice(), maxIds: slice(), startLo: slice(), startHi: slice(), byteLens: slice(), prefixMaxIds: slice() };
+}

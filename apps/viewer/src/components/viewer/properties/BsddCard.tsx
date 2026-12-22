@@ -11,22 +11,23 @@
  */
 
 import { useState, useEffect, useMemo, useCallback } from 'react';
-import { BookOpen, Plus, Check, Loader2, ExternalLink, ChevronDown, ChevronRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { Badge } from '@/components/ui/badge';
+import { useChanged } from '@/hooks/useChanged';
+import { BookOpen, Check, ExternalLink, ArrowRight } from 'lucide-react';
+import { Spinner } from '@/components/ui/spinner';
+import { addToPropertySet, type InheritedSets } from '@/lib/properties/add-to-property-set';
 import { useViewerStore } from '@/store';
-import { type PropertyValue, PropertyValueType, QuantityType } from '@ifc-lite/data';
+import { canMutateData, dataMutationPermission, mutationDenialKey } from '@/store/mutation-permission';
+import { toast } from '@/components/ui/toast';
+import { QuantityType } from '@ifc-lite/data';
 import {
   fetchClassInfo,
-  bsddDataTypeLabel,
   type BsddClassInfo,
   type BsddClassProperty,
 } from '@/services/bsdd';
-
-// ---------------------------------------------------------------------------
-// Helpers for Qto_* (quantity set) detection and mapping
-// ---------------------------------------------------------------------------
+import { toPropertyValueType, defaultValue } from './bsddInlineValue.js';
+import { BsddPropertySet } from './BsddPropertySet.js';
+import { localeCount, useTranslation } from '@/i18n';
 
 /** Returns true when the property set name denotes a quantity set */
 function isQuantitySet(psetName: string): boolean {
@@ -45,31 +46,12 @@ function inferQuantityType(units: string[] | null): QuantityType {
   return QuantityType.Count;
 }
 
-// ---------------------------------------------------------------------------
-// bSDD data type → PropertyValueType mapping
-// ---------------------------------------------------------------------------
-
-function toPropertyValueType(bsddType: string | null): PropertyValueType {
-  if (!bsddType) return PropertyValueType.String;
-  const lower = bsddType.toLowerCase();
-  if (lower === 'boolean') return PropertyValueType.Boolean;
-  if (lower === 'real' || lower === 'number') return PropertyValueType.Real;
-  if (lower === 'integer') return PropertyValueType.Integer;
-  if (lower === 'character' || lower === 'string') return PropertyValueType.String;
-  return PropertyValueType.Label;
-}
-
-function defaultValue(_bsddType: string | null): PropertyValue {
-  // Always return empty string – user fills in values manually
-  return '';
-}
+// Inline-value decision logic lives in ./bsddInlineValue.ts so it can be
+// unit-tested without the component's React/store/Radix dependency graph.
 
 /** bSDD properties with null propertySet are IFC entity-level attributes */
 const BSDD_ATTRIBUTES_GROUP = 'Attributes';
 
-// ---------------------------------------------------------------------------
-// Component props
-// ---------------------------------------------------------------------------
 
 export interface BsddCardProps {
   /** IFC type name of the selected entity, e.g. "IfcWall" */
@@ -88,11 +70,10 @@ export interface BsddCardProps {
   existingQuants?: Set<string>;
   /** Names of entity-level attributes that already have values */
   existingAttributes?: Set<string>;
+  /** Sets the entity only inherits from its type (#5966). */
+  inheritedFrom?: InheritedSets | null;
 }
 
-// ---------------------------------------------------------------------------
-// Main component
-// ---------------------------------------------------------------------------
 
 export function BsddCard({
   entityType,
@@ -103,30 +84,36 @@ export function BsddCard({
   existingQsets = [],
   existingQuants = new Set<string>(),
   existingAttributes = new Set<string>(),
+  inheritedFrom,
 }: BsddCardProps) {
+  const { t, locale } = useTranslation();
   const [classInfo, setClassInfo] = useState<BsddClassInfo | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(() => Boolean(entityType));
+  // The raw failure, translated at render so it follows a locale switch that
+  // lands while the request is in flight: `''` = failed without a message.
   const [error, setError] = useState<string | null>(null);
   const [expandedPsets, setExpandedPsets] = useState<Set<string>>(new Set());
   const [addedKeys, setAddedKeys] = useState<Set<string>>(new Set());
 
-  const setProperty = useViewerStore((s) => s.setProperty);
-  const createPropertySet = useViewerStore((s) => s.createPropertySet);
   const setQuantity = useViewerStore((s) => s.setQuantity);
   const createQuantitySet = useViewerStore((s) => s.createQuantitySet);
   const storeSetAttribute = useViewerStore((s) => s.setAttribute);
   const bumpMutationVersion = useViewerStore((s) => s.bumpMutationVersion);
+  // The same data permission the writes use: role, model and workflow locks (#9296).
+  const canEdit = useViewerStore((s) => canMutateData(s, modelId === 'legacy' ? '__legacy__' : modelId));
+  const setPropertiesActiveTab = useViewerStore((s) => s.setPropertiesActiveTab);
+  const setPendingPropertyFocus = useViewerStore((s) => s.setPendingPropertyFocus);
 
-  // Fetch class info from bSDD when entity type changes
-  useEffect(() => {
-    let cancelled = false;
+  if (useChanged([entityType])) {
     setClassInfo(null);
     setError(null);
     setAddedKeys(new Set());
-
+    setLoading(Boolean(entityType));
+  }
+  // Fetch class info from bSDD when entity type changes
+  useEffect(() => {
     if (!entityType) return;
-
-    setLoading(true);
+    let cancelled = false;
     fetchClassInfo(entityType).then(
       (info) => {
         if (cancelled) return;
@@ -140,7 +127,7 @@ export function BsddCard({
       (err) => {
         if (cancelled) return;
         setLoading(false);
-        setError(err instanceof Error ? err.message : 'Failed to fetch bSDD data');
+        setError(err instanceof Error ? err.message : '');
       },
     );
 
@@ -148,6 +135,13 @@ export function BsddCard({
       cancelled = true;
     };
   }, [entityType]);
+
+  // `addedKeys` tracks what was added to THIS element, so it must reset when the
+  // selection moves to a different element — even one of the same IfcType, which
+  // leaves `entityType` (and the fetch above) unchanged. Without this the "N
+  // added · Edit in Properties" bar and the per-row check marks leak onto the
+  // next element (issue #1107 review).
+  if (useChanged([entityId, modelId])) setAddedKeys(new Set());
 
   // Group properties by property set name
   const groupedProps = useMemo(() => {
@@ -176,21 +170,29 @@ export function BsddCard({
   }, []);
 
   const handleAddProperty = useCallback(
-    (psetName: string, prop: BsddClassProperty) => {
+    (psetName: string, prop: BsddClassProperty, quantityValue?: number) => {
       let normalizedModelId = modelId;
       if (modelId === 'legacy') normalizedModelId = '__legacy__';
+      // A refused write must not be reported as added (a lock can start after render).
+      const permission = dataMutationPermission(useViewerStore.getState(), normalizedModelId);
+      if (!permission.allowed) return void toast.error(t(mutationDenialKey(permission.reason)));
 
       if (psetName === BSDD_ATTRIBUTES_GROUP) {
-        // Route entity-level attributes (Name, Description, ObjectType, Tag, etc.)
+        // Route entity-level attributes (Name, Description, ObjectType, Tag,
+        // PredefinedType, etc.). Created empty — the value is filled in
+        // afterwards in the Properties tab (issue #1107).
         storeSetAttribute(normalizedModelId, entityId, prop.name, '');
       } else if (isQuantitySet(psetName)) {
-        // Route Qto_* through quantity creation
+        // Route Qto_* through quantity creation. A quantity has no "empty": its
+        // measure is a mandatory REAL the exporter refuses to invent (#7679), and
+        // no surface can fill one in later, so the row supplies the value (#8407).
+        if (quantityValue === undefined) return;
         const qType = inferQuantityType(prop.units);
         const qsetExists = existingQsets.includes(psetName);
 
         if (!qsetExists) {
           createQuantitySet(normalizedModelId, entityId, psetName, [
-            { name: prop.name, value: NaN, quantityType: qType, unit: prop.units?.[0] },
+            { name: prop.name, value: quantityValue, quantityType: qType, unit: prop.units?.[0] },
           ]);
         } else {
           setQuantity(
@@ -198,54 +200,53 @@ export function BsddCard({
             entityId,
             psetName,
             prop.name,
-            NaN,
+            quantityValue,
             qType,
             prop.units?.[0],
           );
         }
       } else {
-        // Route Pset_* / other through property creation
-        const valueType = toPropertyValueType(prop.dataType);
-        const value = defaultValue(prop.dataType);
-        const psetExists = existingPsets.includes(psetName);
-
-        if (!psetExists) {
-          createPropertySet(normalizedModelId, entityId, psetName, [
-            { name: prop.name, value, type: valueType },
-          ]);
-        } else {
-          setProperty(
-            normalizedModelId,
-            entityId,
-            psetName,
-            prop.name,
-            value,
-            valueType,
-          );
-        }
+        // Route Pset_* / other through property creation, with the correct
+        // bSDD-derived value type so the inline editor shows the right control.
+        const added = addToPropertySet(useViewerStore.getState(), { modelId: normalizedModelId, entityId, existingPsets, inheritedFrom }, psetName, [
+          { name: prop.name, value: defaultValue(prop.dataType), type: toPropertyValueType(prop.dataType) },
+        ]);
+        if (!added.ok) return void toast.error(t('propertyEditor.property.inheritedNotCopyable', { psetName, typeName: inheritedFrom?.typeName ?? '', names: added.uncopyable.join(', ') }));
       }
 
       bumpMutationVersion();
       setAddedKeys((prev) => new Set(prev).add(`${psetName}:${prop.name}`));
+
+      // Stay in the bSDD card — the user may want to add more (issue #1107).
+      // Don't yank them to the Properties tab or flip edit mode here. Instead
+      // ARM a one-shot focus on the new row; the card's "Edit in Properties"
+      // bar is the deliberate jump, and only THEN do we enter edit mode and
+      // scroll/highlight the row. Pset_* properties are the only inline-
+      // editable target, so attributes and Qto_* quantities just confirm.
+      if (psetName !== BSDD_ATTRIBUTES_GROUP && !isQuantitySet(psetName)) {
+        setPendingPropertyFocus({ modelId, entityId, psetName, propName: prop.name });
+        toast.success(t('properties.bsdd.addedSingleWithFollowUp', { name: prop.name }));
+      } else {
+        toast.success(t('properties.bsdd.addedSingle', { name: prop.name }));
+      }
     },
-    [modelId, entityId, existingPsets, existingQsets, setProperty, createPropertySet, setQuantity, createQuantitySet, storeSetAttribute, bumpMutationVersion],
+    [modelId, entityId, existingPsets, inheritedFrom, existingQsets, setQuantity, createQuantitySet, storeSetAttribute, bumpMutationVersion, setPendingPropertyFocus, t],
   );
 
   const handleAddAllInPset = useCallback(
     (psetName: string, props: BsddClassProperty[]) => {
       let normalizedModelId = modelId;
       if (modelId === 'legacy') normalizedModelId = '__legacy__';
+      // A refused write must not be reported as added (a lock can start after render).
+      const permission = dataMutationPermission(useViewerStore.getState(), normalizedModelId);
+      if (!permission.allowed) return void toast.error(t(mutationDenialKey(permission.reason)));
 
       const isAttrGroup = psetName === BSDD_ATTRIBUTES_GROUP;
 
       // Determine which "existing" set to check against
-      const existingSet = isAttrGroup
-        ? existingAttributes
-        : isQuantitySet(psetName)
-          ? existingQuants
-          : existingProps;
+      const existingSet = isAttrGroup ? existingAttributes : existingProps;
 
-      // For attributes, key is just the name; for props/quants, key is "PsetName:PropName"
+      // For attributes, key is just the name; for props, key is "PsetName:PropName"
       const toAdd = props.filter(
         (p) => {
           const key = isAttrGroup ? p.name : `${psetName}:${p.name}`;
@@ -260,61 +261,10 @@ export function BsddCard({
         for (const p of toAdd) {
           storeSetAttribute(normalizedModelId, entityId, p.name, '');
         }
-      } else if (isQuantitySet(psetName)) {
-        // Route Qto_* through quantity creation
-        const qsetExists = existingQsets.includes(psetName);
-
-        if (!qsetExists) {
-          createQuantitySet(
-            normalizedModelId,
-            entityId,
-            psetName,
-            toAdd.map((p) => ({
-              name: p.name,
-              value: NaN,
-              quantityType: inferQuantityType(p.units),
-              unit: p.units?.[0],
-            })),
-          );
-        } else {
-          for (const p of toAdd) {
-            setQuantity(
-              normalizedModelId,
-              entityId,
-              psetName,
-              p.name,
-              NaN,
-              inferQuantityType(p.units),
-              p.units?.[0],
-            );
-          }
-        }
       } else {
-        const psetExists = existingPsets.includes(psetName);
-
-        if (!psetExists) {
-          createPropertySet(
-            normalizedModelId,
-            entityId,
-            psetName,
-            toAdd.map((p) => ({
-              name: p.name,
-              value: defaultValue(p.dataType),
-              type: toPropertyValueType(p.dataType),
-            })),
-          );
-        } else {
-          for (const p of toAdd) {
-            setProperty(
-              normalizedModelId,
-              entityId,
-              psetName,
-              p.name,
-              defaultValue(p.dataType),
-              toPropertyValueType(p.dataType),
-            );
-          }
-        }
+        const added = addToPropertySet(useViewerStore.getState(), { modelId: normalizedModelId, entityId, existingPsets, inheritedFrom }, psetName,
+          toAdd.map((p) => ({ name: p.name, value: defaultValue(p.dataType), type: toPropertyValueType(p.dataType) })));
+        if (!added.ok) return void toast.error(t('propertyEditor.property.inheritedNotCopyable', { psetName, typeName: inheritedFrom?.typeName ?? '', names: added.uncopyable.join(', ') }));
       }
 
       bumpMutationVersion();
@@ -323,25 +273,51 @@ export function BsddCard({
         for (const p of toAdd) next.add(`${psetName}:${p.name}`);
         return next;
       });
+
+      // Same as single-add: stay put, arm a one-shot focus on the first new
+      // property (Pset_* only — attributes/quantities aren't inline-editable).
+      const isEditableProps = !isAttrGroup;
+      if (isEditableProps) {
+        setPendingPropertyFocus({ modelId, entityId, psetName, propName: toAdd[0].name });
+      }
+      toast.success(t(isEditableProps ? 'properties.bsdd.addedManyWithFollowUp' : 'properties.bsdd.addedMany', { ...localeCount(locale, toAdd.length), pset: psetName }));
     },
-    [modelId, entityId, existingPsets, existingQsets, existingProps, existingQuants, existingAttributes, addedKeys, setProperty, createPropertySet, setQuantity, createQuantitySet, storeSetAttribute, bumpMutationVersion],
+    [modelId, entityId, existingPsets, inheritedFrom, existingProps, existingAttributes, addedKeys, storeSetAttribute, bumpMutationVersion, setPendingPropertyFocus, locale, t],
+  );
+
+  // The deliberate "take me to what I just added" action behind the card's
+  // "Edit in Properties" bar. Switching to the Properties tab + entering edit
+  // mode is what "go edit" means; the Properties panel then consumes any armed
+  // pendingPropertyFocus to scroll to and highlight the exact row.
+  const goToProperties = useCallback(() => {
+    setPropertiesActiveTab('properties');
+  }, [setPropertiesActiveTab]);
+
+  // The "Edit in Properties" bar only makes sense for things that ARE editable
+  // on the Properties tab: Pset_* properties and entity attributes. Qto_*
+  // quantities render read-only on a different tab, so a quantity-only add must
+  // not surface the bar (it would dump the user on the wrong tab). Keys begin
+  // with their set name, so a `Qto_` prefix flags a quantity (issue #1107).
+  const editableAddedCount = useMemo(
+    () => Array.from(addedKeys).filter((k) => !k.startsWith('Qto_')).length,
+    [addedKeys],
   );
 
   // Loading state
   if (loading) {
     return (
-      <div className="flex items-center gap-2 px-3 py-6 text-xs text-zinc-400">
-        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-        <span>Loading bSDD data for {entityType}...</span>
+      <div className="flex items-center gap-2 px-3 py-6 text-xs text-muted-foreground">
+        <Spinner size="sm" />
+        <span>{t('properties.bsdd.loading', { entityType })}</span>
       </div>
     );
   }
 
   // Error state
-  if (error) {
+  if (error !== null) {
     return (
-      <div className="px-3 py-4 text-xs text-red-500/70">
-        <p>Could not load bSDD data: {error}</p>
+      <div className="px-3 py-4 text-xs text-danger">
+        <p>{t('properties.bsdd.loadFailed', { error: error || t('properties.bsdd.fetchFailed') })}</p>
       </div>
     );
   }
@@ -349,9 +325,9 @@ export function BsddCard({
   // No data
   if (!classInfo || groupedProps.size === 0) {
     return (
-      <div className="flex flex-col items-center justify-center text-center px-4 py-8 text-xs text-zinc-400 gap-2">
-        <BookOpen className="h-6 w-6 text-zinc-300 dark:text-zinc-600" />
-        <p>No bSDD data available for <span className="font-mono font-medium">{entityType}</span></p>
+      <div className="flex flex-col items-center justify-center text-center px-4 py-8 text-xs text-muted-foreground gap-2">
+        <BookOpen className="h-6 w-6 text-muted-foreground/50" />
+        <p>{t('properties.bsdd.noData', { entityType })}</p>
       </div>
     );
   }
@@ -360,133 +336,47 @@ export function BsddCard({
     <div className="space-y-2 w-full min-w-0 overflow-hidden">
       {/* Header with class description */}
       {classInfo.definition && (
-        <div className="px-1 pb-1 text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
+        <div className="px-1 pb-1 text-2xs text-muted-foreground leading-relaxed">
           {classInfo.definition}
         </div>
       )}
 
-      {/* Property sets from bSDD */}
+      {/* "Go edit" bar — the deliberate jump to the Properties tab. Appears
+          once anything has been added this session so the user can keep adding
+          here, then cross over to set values when ready (issue #1107). Kept out
+          of the scroll body's sticky region (Radix ScrollArea breaks sticky)
+          and pinned at the top where attention returns after an add. */}
+      {editableAddedCount > 0 && (
+        <Button
+          type="button"
+          variant="outline"
+          onClick={goToProperties}
+          className="h-auto w-full gap-1.5 border-2 border-ok-border bg-ok-surface px-3 py-2 text-xs font-semibold text-ok [&_svg]:size-3.5"
+        >
+          <Check />
+          <span className="truncate">{t('properties.bsdd.editedCount', localeCount(locale, editableAddedCount))}</span>
+          <ArrowRight />
+        </Button>
+      )}
+
       {Array.from(groupedProps.entries()).map(([psetName, props]) => {
-        const isExpanded = expandedPsets.has(psetName);
         const isAttrGroup = psetName === BSDD_ATTRIBUTES_GROUP;
         const isQto = isQuantitySet(psetName);
-        // For attributes, check against existingAttributes (keyed by name only);
-        // for quants/props, check against existingQuants/existingProps (keyed by "PsetName:PropName")
-        const existingSet = isAttrGroup ? existingAttributes : isQto ? existingQuants : existingProps;
-        const makeKey = (p: BsddClassProperty) => isAttrGroup ? p.name : `${psetName}:${p.name}`;
-        const allAlreadyExist = props.every(
-          (p) =>
-            existingSet.has(makeKey(p)) ||
-            addedKeys.has(`${psetName}:${p.name}`),
-        );
-        const psetExistsOnEntity = isAttrGroup
-          ? true // Attributes section always exists on the entity
-          : isQto
-            ? existingQsets.includes(psetName)
-            : existingPsets.includes(psetName);
-        const addableCount = props.filter(
-          (p) =>
-            !existingSet.has(makeKey(p)) &&
-            !addedKeys.has(`${psetName}:${p.name}`),
-        ).length;
-
         return (
-          <div
+          <BsddPropertySet
             key={psetName}
-            className="border-2 border-sky-200/60 dark:border-sky-800/40 bg-sky-50/20 dark:bg-sky-950/10 w-full overflow-hidden"
-          >
-            {/* Pset header */}
-            <button
-              className="flex items-center gap-1.5 w-full p-2 hover:bg-sky-50 dark:hover:bg-sky-900/20 text-left transition-colors overflow-hidden"
-              onClick={() => togglePset(psetName)}
-            >
-              {isExpanded ? (
-                <ChevronDown className="h-3 w-3 text-sky-500 shrink-0" />
-              ) : (
-                <ChevronRight className="h-3 w-3 text-sky-500 shrink-0" />
-              )}
-              <span className="font-bold text-xs text-sky-800 dark:text-sky-300 truncate flex-1 min-w-0">
-                {psetName}
-              </span>
-              <span className="text-[10px] font-mono bg-sky-100 dark:bg-sky-900/50 px-1 py-0.5 border border-sky-200 dark:border-sky-800 text-sky-600 dark:text-sky-400 shrink-0">
-                {props.length}
-              </span>
-              {addableCount > 0 && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-5 w-5 p-0 shrink-0 hover:bg-sky-200 dark:hover:bg-sky-800"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleAddAllInPset(psetName, props);
-                      }}
-                    >
-                      <Plus className="h-3 w-3 text-sky-600 dark:text-sky-400" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>Add all {addableCount} properties</TooltipContent>
-                </Tooltip>
-              )}
-              {allAlreadyExist && (
-                <Check className="h-3 w-3 text-emerald-500 shrink-0" />
-              )}
-            </button>
-
-            {/* Properties */}
-            {isExpanded && (
-              <div className="border-t-2 border-sky-200/60 dark:border-sky-800/40 divide-y divide-sky-100 dark:divide-sky-900/30">
-                {props.map((prop) => {
-                  const existKey = makeKey(prop);
-                  const addedKey = `${psetName}:${prop.name}`;
-                  const alreadyExists = existingSet.has(existKey) || addedKeys.has(addedKey);
-
-                  return (
-                    <div
-                      key={prop.name}
-                      className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs overflow-hidden ${
-                        alreadyExists
-                          ? 'bg-emerald-50/30 dark:bg-emerald-950/10'
-                          : 'hover:bg-sky-50/50 dark:hover:bg-sky-900/20'
-                      }`}
-                    >
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <span className="font-medium text-zinc-600 dark:text-zinc-400 cursor-help truncate flex-1 min-w-0">
-                            {prop.name}
-                          </span>
-                        </TooltipTrigger>
-                        <TooltipContent side="top" className="max-w-xs text-[10px]">
-                          <p className="font-medium">{prop.name}</p>
-                          {prop.description && <p className="mt-0.5 text-zinc-400">{prop.description}</p>}
-                          {prop.dataType && <p className="mt-0.5 text-sky-400">{bsddDataTypeLabel(prop.dataType)}</p>}
-                        </TooltipContent>
-                      </Tooltip>
-                      {/* Add button - always visible on right */}
-                      {alreadyExists ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
-                      ) : (
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              className="h-5 w-5 p-0 shrink-0 hover:bg-sky-200 dark:hover:bg-sky-800"
-                              onClick={() => handleAddProperty(psetName, prop)}
-                            >
-                              <Plus className="h-3 w-3 text-sky-600 dark:text-sky-400" />
-                            </Button>
-                          </TooltipTrigger>
-                          <TooltipContent>Add to element</TooltipContent>
-                        </Tooltip>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+            psetName={psetName}
+            props={props}
+            isExpanded={expandedPsets.has(psetName)}
+            isAttrGroup={isAttrGroup}
+            isQto={isQto}
+            existingSet={isAttrGroup ? existingAttributes : isQto ? existingQuants : existingProps}
+            addedKeys={addedKeys}
+            canEdit={canEdit}
+            onToggle={() => togglePset(psetName)}
+            onAdd={(prop, value) => handleAddProperty(psetName, prop, value)}
+            onAddAll={() => handleAddAllInPset(psetName, props)}
+          />
         );
       })}
 
@@ -496,10 +386,10 @@ export function BsddCard({
           href={`https://search.bsdd.buildingsmart.org/uri/buildingsmart/ifc/4.3/class/${entityType}`}
           target="_blank"
           rel="noopener noreferrer"
-          className="flex items-center gap-1 text-[10px] text-sky-500/70 hover:text-sky-600 transition-colors"
+          className="flex items-center gap-1 text-2xs text-foreground hover:text-foreground transition-colors"
         >
           <ExternalLink className="h-2.5 w-2.5" />
-          View on bSDD
+          {t('properties.bsdd.viewOnBsdd')}
         </a>
       </div>
     </div>

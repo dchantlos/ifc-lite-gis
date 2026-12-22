@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 import type { ValidationReport } from '../types';
+import { downloadBlob } from '@/lib/export/download';
 
 const CATEGORY_LABEL: Record<string, string> = {
   schema: 'Schema & Syntax',
@@ -69,5 +70,5 @@ export async function exportValidationPdf(report: ValidationReport, fileName = '
     }
   }
 
-  doc.save(fileName);
+  downloadBlob(doc.output('blob'), fileName);
 }

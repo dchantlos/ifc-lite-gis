@@ -22,22 +22,29 @@
  *   20..23  uint32     entityId (federation-aware express id)
  */
 
+import { EXTRA_CLIP_BYTES } from '../extra-clip-planes.js';
+import { rasterSceneShader } from '../shaders/color-transfer.wgsl.js';
 import { pointShaderSource } from './point-shader.wgsl.js';
 
 /**
  * Uniform block size in bytes. Layout (Float32 indices):
  *   [0..15]  viewProj (mat4x4)
  *   [16..31] model    (mat4x4)
- *   [32..35] colorOverride (vec4)
- *   [36..39] colorModeAndExtras (mode, pointSizePx, heightMin, heightMax)
- *   [40..43] sizing (sizeMode, worldRadius, viewportW, viewportH)
- *   [44..47] sectionPlane (nx, ny, nz, distance)
- *   [48..51] flags (u32 view: x=unused, y=sectionEnabled, z=roundShape, w=unused)
+ *   [32..35] drawableDeltaHigh (RTE vec4)
+ *   [36..39] drawableDeltaLow (RTE vec4)
+ *   [40..83] point style, clipping, class data and RTE crop bounds
  */
-export const POINT_UNIFORM_SIZE = 208;
-export const POINT_VERTEX_BYTES = 24;
-/** Number of vertices emitted per splat (two triangles forming a quad). */
-export const POINT_QUAD_VERTS = 6;
+// 17 vec4 slots × 16 bytes = 272. Was 208 before extras (PR-G's
+// stride cull) and deviationRange (PR-H's BIM↔scan heatmap) both
+// claimed their own slots, and 240 before the class mask grew from
+// 32 bits in flags.w to the full 256-bit LAS range (#1783) — keeping
+// them separate avoids overloading the flags / colourOverride slots
+// and stays std140-friendly.
+/** Floats before the appended extra-plane block (#7545): the legacy uniform ends with the crop bounds. */
+export const POINT_EXTRA_CLIP_FLOAT_OFFSET = 84;
+export const POINT_UNIFORM_SIZE = POINT_EXTRA_CLIP_FLOAT_OFFSET * 4 + EXTRA_CLIP_BYTES;
+import { POINT_VERTEX_BYTES, POINT_QUAD_VERTS } from './point-vertex-layout.js';
+export { POINT_VERTEX_BYTES, POINT_QUAD_VERTS };
 
 export class PointRenderPipeline {
   private device: GPUDevice;
@@ -66,7 +73,7 @@ export class PointRenderPipeline {
       bindGroupLayouts: [this.bindGroupLayout],
     });
 
-    const shader = device.createShaderModule({ code: pointShaderSource });
+    const shader = device.createShaderModule({ code: rasterSceneShader(pointShaderSource, colorFormat) });
 
     this.pipeline = device.createRenderPipeline({
       layout,
@@ -83,6 +90,15 @@ export class PointRenderPipeline {
               { shaderLocation: 1, offset: 12, format: 'unorm8x4' },
               { shaderLocation: 2, offset: 16, format: 'uint32' },
               { shaderLocation: 3, offset: 20, format: 'uint32' },
+            ],
+          },
+          {
+            // Per-point deviation float (BIM↔scan signed distance).
+            // Always present, zero when the user hasn't computed yet.
+            arrayStride: 4,
+            stepMode: 'instance',
+            attributes: [
+              { shaderLocation: 4, offset: 0, format: 'float32' },
             ],
           },
         ],

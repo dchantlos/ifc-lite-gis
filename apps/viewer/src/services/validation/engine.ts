@@ -11,7 +11,7 @@
  * can be moved into a worker later without changing callers.
  */
 
-import { EntityExtractor, type IfcDataStore, type IfcEntity } from '@ifc-lite/parser';
+import type { IfcDataStore } from '@ifc-lite/parser';
 import type {
   RuleContext,
   RuleResult,
@@ -29,28 +29,14 @@ export interface RunValidationOptions {
 }
 
 function buildContext(store: IfcDataStore): RuleContext {
-  const extractor = new EntityExtractor(store.source);
-  const cache = new Map<number, IfcEntity | undefined>();
-  const byId = store.entityIndex.byId;
   const byType = store.entityIndex.byType;
-
-  const getEntity = (id: number): IfcEntity | undefined => {
-    if (cache.has(id)) return cache.get(id);
-    const ref = byId.get(id);
-    if (!ref) {
-      cache.set(id, undefined);
-      return undefined;
-    }
-    const e = extractor.extractEntity(ref) as IfcEntity | undefined;
-    cache.set(id, e);
-    return e;
-  };
 
   return {
     schemaVersion: store.schemaVersion,
     entityCount: store.entityCount,
     entitiesByType: byType,
-    getEntity,
+    getEntity: id => store.getEntity(id) ?? undefined,
+    getTypeName: id => store.entities.getTypeName(id),
     getIdsOfType: (typeName: string) => byType.get(typeName.toUpperCase()) ?? [],
     getAttr: (entity, index) => entity.attributes[index],
   };

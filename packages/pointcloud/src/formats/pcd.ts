@@ -17,32 +17,68 @@
 import { decompressLZF } from '../lzf.js';
 import type { DecodedPointChunk, PointCloudBBox } from '../types.js';
 
-interface PcdField {
-  name: string;
-  size: number;       // bytes per element (1, 2, 4, 8)
-  type: 'F' | 'I' | 'U';
-  count: number;      // elements per record (typically 1)
-  offset: number;     // byte offset within a row-major record
-}
-
-interface PcdHeader {
-  version: string;
-  fields: PcdField[];
-  width: number;
-  height: number;
-  pointCount: number;
-  pointStride: number;
-  data: 'ascii' | 'binary' | 'binary_compressed';
-  bodyOffset: number;
-}
+import { parseHeader, type PcdField, type PcdHeader } from './pcd-header.js';
+import type { IfcxPointSource } from '../point-source.js';
 
 const TEXT_DECODER = new TextDecoder();
 
-export function decodePcd(buffer: Uint8Array): DecodedPointChunk {
+export function decodePcd(
+  buffer: Uint8Array,
+  /**
+   * Native (X, Y, Z)-axis offset subtracted from each decoded coordinate
+   * in f64, BEFORE narrowing to the `Float32Array` (extends #1804's
+   * LAS/LAZ pattern — see `decodeLasPoints`'s `originOffset` doc). Some
+   * PCD exports carry absolute survey/map coordinates at ~1e6-1e7 m
+   * magnitude, which quantise to sub-metre noise once narrowed to f32
+   * without this. `undefined` (the default) subtracts nothing, preserving
+   * prior behaviour byte-for-byte.
+   */
+  originOffset?: readonly [number, number, number],
+): DecodedPointChunk {
+  const source = decodePcdSource(buffer);
+  const positions = new Float32Array(source.positions.length);
+  for (let i = 0; i < positions.length; i += 3) {
+    positions[i] = source.positions[i] - (originOffset?.[0] ?? 0);
+    positions[i + 1] = source.positions[i + 1] - (originOffset?.[1] ?? 0);
+    positions[i + 2] = source.positions[i + 2] - (originOffset?.[2] ?? 0);
+  }
+  return {
+    positions, colors: source.colors ? new Float32Array(source.colors) : undefined,
+    normalState: 'absent', pointCount: source.pointCount, bbox: computeBBox(positions),
+  };
+}
+
+/** Decode authored numbers before offset subtraction or float32 assignment. */
+export function decodePcdSource(buffer: Uint8Array): IfcxPointSource {
   const header = parseHeader(buffer);
 
-  let positions: Float32Array;
-  let colors: Float32Array | undefined;
+  // Guard against a header that declares a huge point count backed by a tiny
+  // body: the decoders allocate `pointCount*3` floats up front, so an
+  // attacker-declared count would OOM before any read fails. Each point needs
+  // at least `minBytesPerPoint` body bytes — exact for `binary` (pointStride),
+  // a conservative floor for `ascii` (≥1 digit + 1 delimiter per column). The
+  // `binary_compressed` path is bounded separately in its decoder (the body is
+  // LZF-compressed, so per-point byte math does not apply pre-decompression).
+  if (header.data !== 'binary_compressed') {
+    const availableBytes = buffer.length - header.bodyOffset;
+    const columns = header.fields.reduce((n, f) => n + Math.max(1, f.count), 0);
+    const minBytesPerPoint = header.data === 'ascii' ? Math.max(1, columns * 2) : header.pointStride;
+    // ascii: the LAST record needs no trailing separator (EOF terminates it),
+    // so the floor is one byte less than pointCount * minBytesPerPoint.
+    const minBodyBytes =
+      header.data === 'ascii' && header.pointCount > 0
+        ? header.pointCount * minBytesPerPoint - 1
+        : header.pointCount * minBytesPerPoint;
+    if (minBytesPerPoint > 0 && minBodyBytes > availableBytes) {
+      throw new Error(
+        `PCD: declared ${header.pointCount} points need at least ` +
+          `${minBodyBytes} body bytes but only ${availableBytes} are available`,
+      );
+    }
+  }
+
+  let positions: Float64Array;
+  let colors: Float64Array | undefined;
 
   if (header.data === 'ascii') {
     ({ positions, colors } = decodeAscii(buffer, header));
@@ -52,90 +88,12 @@ export function decodePcd(buffer: Uint8Array): DecodedPointChunk {
     ({ positions, colors } = decodeBinaryCompressed(buffer, header));
   }
 
+  const xyz = header.fields.filter((field) => ['x', 'y', 'z'].includes(field.name.toLowerCase()));
   return {
-    positions,
-    colors,
-    pointCount: header.pointCount,
-    bbox: computeBBox(positions),
-  };
-}
-
-// ─── header parser ──────────────────────────────────────────────────────────
-
-function parseHeader(buffer: Uint8Array): PcdHeader {
-  // Header is ASCII, terminated by the line beginning with "DATA ".
-  // 64 KB covers files with long comments / metadata while still bounding
-  // the worst-case scan; larger headers are unrealistic in practice and
-  // rejecting them is preferable to scanning a multi-GB body.
-  const probeLen = Math.min(65536, buffer.length);
-  const probe = TEXT_DECODER.decode(buffer.subarray(0, probeLen));
-
-  const dataIdx = probe.search(/^DATA\s+(\S+)/m);
-  if (dataIdx < 0) {
-    throw new Error('PCD: missing DATA line in header (scanned first ' + probeLen + ' bytes)');
-  }
-  const headerText = probe.slice(0, dataIdx);
-  const dataLineMatch = probe.slice(dataIdx).match(/^DATA\s+(\S+)\s*\n/);
-  if (!dataLineMatch) {
-    throw new Error('PCD: malformed DATA line');
-  }
-  const dataKind = dataLineMatch[1].toLowerCase();
-  if (dataKind !== 'ascii' && dataKind !== 'binary' && dataKind !== 'binary_compressed') {
-    throw new Error(`PCD: unsupported DATA kind "${dataKind}"`);
-  }
-  const bodyOffset = dataIdx + dataLineMatch[0].length;
-
-  // Parse named tokens out of the header.
-  const tokens = new Map<string, string[]>();
-  for (const rawLine of headerText.split('\n')) {
-    const line = rawLine.replace(/#.*$/, '').trim();
-    if (!line) continue;
-    const parts = line.split(/\s+/);
-    const key = parts[0].toUpperCase();
-    tokens.set(key, parts.slice(1));
-  }
-
-  const fieldNames = tokens.get('FIELDS') ?? [];
-  const sizes = (tokens.get('SIZE') ?? []).map(Number);
-  const types = (tokens.get('TYPE') ?? []) as Array<'F' | 'I' | 'U'>;
-  const counts = (tokens.get('COUNT') ?? []).map(Number);
-  const widthRaw = tokens.get('WIDTH')?.[0];
-  const heightRaw = tokens.get('HEIGHT')?.[0];
-  const pointsRaw = tokens.get('POINTS')?.[0];
-
-  if (fieldNames.length === 0) throw new Error('PCD: missing FIELDS');
-  if (sizes.length !== fieldNames.length) throw new Error('PCD: SIZE/FIELDS length mismatch');
-  if (types.length !== fieldNames.length) throw new Error('PCD: TYPE/FIELDS length mismatch');
-
-  const fields: PcdField[] = [];
-  let stride = 0;
-  for (let i = 0; i < fieldNames.length; i++) {
-    const count = counts[i] ?? 1;
-    const size = sizes[i];
-    const type = types[i];
-    if (type !== 'F' && type !== 'I' && type !== 'U') {
-      throw new Error(`PCD: unsupported field TYPE "${type}"`);
-    }
-    fields.push({ name: fieldNames[i], size, type, count, offset: stride });
-    stride += size * count;
-  }
-
-  const width = widthRaw !== undefined ? parseInt(widthRaw, 10) : 0;
-  const height = heightRaw !== undefined ? parseInt(heightRaw, 10) : 1;
-  const pointCount = pointsRaw !== undefined ? parseInt(pointsRaw, 10) : width * height;
-  if (!Number.isFinite(pointCount) || pointCount <= 0) {
-    throw new Error('PCD: invalid point count');
-  }
-
-  return {
-    version: tokens.get('VERSION')?.[0] ?? '0.7',
-    fields,
-    width,
-    height,
-    pointCount,
-    pointStride: stride,
-    data: dataKind as PcdHeader['data'],
-    bodyOffset,
+    positions, colors, pointCount: header.pointCount,
+    sourcePrecision: header.data !== 'ascii' && xyz.every((field) => field.type === 'F' && field.size === 4)
+      ? 'f32' : 'f64',
+    sourceEncoding: `pcd-${header.data}`,
   };
 }
 
@@ -163,11 +121,14 @@ function planChannels(header: PcdHeader): ChannelPlan {
   return plan;
 }
 
-function decodeAscii(buffer: Uint8Array, header: PcdHeader): { positions: Float32Array; colors?: Float32Array } {
+function decodeAscii(
+  buffer: Uint8Array,
+  header: PcdHeader,
+): { positions: Float64Array; colors?: Float64Array } {
   const plan = planChannels(header);
   const text = TEXT_DECODER.decode(buffer.subarray(header.bodyOffset));
-  const positions = new Float32Array(header.pointCount * 3);
-  const colors = plan.rgbField ? new Float32Array(header.pointCount * 3) : undefined;
+  const positions = new Float64Array(header.pointCount * 3);
+  const colors = plan.rgbField ? new Float64Array(header.pointCount * 3) : undefined;
 
   // Column index of x/y/z/rgb in the ascii row order (ascii rows preserve
   // FIELDS order; multi-count fields are flattened).
@@ -217,11 +178,14 @@ function buildAsciiColumnMap(header: PcdHeader, plan: ChannelPlan) {
   return { xCol, yCol, zCol, rgbCol };
 }
 
-function decodeBinary(buffer: Uint8Array, header: PcdHeader): { positions: Float32Array; colors?: Float32Array } {
+function decodeBinary(
+  buffer: Uint8Array,
+  header: PcdHeader,
+): { positions: Float64Array; colors?: Float64Array } {
   const plan = planChannels(header);
   const view = new DataView(buffer.buffer, buffer.byteOffset + header.bodyOffset, header.pointCount * header.pointStride);
-  const positions = new Float32Array(header.pointCount * 3);
-  const colors = plan.rgbField ? new Float32Array(header.pointCount * 3) : undefined;
+  const positions = new Float64Array(header.pointCount * 3);
+  const colors = plan.rgbField ? new Float64Array(header.pointCount * 3) : undefined;
   for (let i = 0; i < header.pointCount; i++) {
     const base = i * header.pointStride;
     positions[i * 3] = readScalar(view, base + plan.xField!.offset, plan.xField!);
@@ -237,7 +201,10 @@ function decodeBinary(buffer: Uint8Array, header: PcdHeader): { positions: Float
   return { positions, colors };
 }
 
-function decodeBinaryCompressed(buffer: Uint8Array, header: PcdHeader): { positions: Float32Array; colors?: Float32Array } {
+function decodeBinaryCompressed(
+  buffer: Uint8Array,
+  header: PcdHeader,
+): { positions: Float64Array; colors?: Float64Array } {
   if (buffer.length < header.bodyOffset + 8) {
     throw new Error('PCD binary_compressed: truncated size header');
   }
@@ -250,6 +217,31 @@ function decodeBinaryCompressed(buffer: Uint8Array, header: PcdHeader): { positi
       `does not match fields*points=${expectedUncompressed}`);
   }
   const compressed = buffer.subarray(header.bodyOffset + 8, header.bodyOffset + 8 + compressedSize);
+  // Bound the decompression target. `decompressLZF` allocates
+  // `uncompressedSize` up front, so a tiny compressed blob declaring a giant
+  // uncompressed size would OOM before the first decode step fails. Two guards:
+  //  1. An absolute ceiling: no real PCD needs a multi-GB SoA body, and the
+  //     decoder's own Float32Arrays would multiply it further.
+  //  2. A format-derived expansion ratio: LZF's densest opcode is the extended
+  //     back-reference — 3 input bytes (ctrl 0xE0..0xFF, extended length,
+  //     offset) emitting up to 7+255+2 = 264 output bytes, i.e. 88x. Genuinely
+  //     repetitive real-world clouds can approach that, so the bound must sit
+  //     at/above 88 (the previous 64x rejected valid files); 90 adds slack for
+  //     the leading literal without weakening the tiny-input/huge-output block.
+  const MAX_UNCOMPRESSED_BYTES = 1 << 30; // 1 GiB
+  const MAX_LZF_RATIO = 90;
+  if (uncompressedSize > MAX_UNCOMPRESSED_BYTES) {
+    throw new Error(
+      `PCD binary_compressed: declared uncompressed=${uncompressedSize} exceeds ` +
+        `the ${MAX_UNCOMPRESSED_BYTES}-byte decode ceiling`,
+    );
+  }
+  if (uncompressedSize > compressed.length * MAX_LZF_RATIO) {
+    throw new Error(
+      `PCD binary_compressed: declared uncompressed=${uncompressedSize} exceeds ` +
+        `${MAX_LZF_RATIO}x the ${compressed.length}-byte compressed body`,
+    );
+  }
   const raw = decompressLZF(compressed, uncompressedSize);
 
   // SoA layout: contiguous block per field. Compute each field's start.
@@ -261,8 +253,8 @@ function decodeBinaryCompressed(buffer: Uint8Array, header: PcdHeader): { positi
     cursor += header.pointCount * field.size * field.count;
   }
   const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  const positions = new Float32Array(header.pointCount * 3);
-  const colors = plan.rgbField ? new Float32Array(header.pointCount * 3) : undefined;
+  const positions = new Float64Array(header.pointCount * 3);
+  const colors = plan.rgbField ? new Float64Array(header.pointCount * 3) : undefined;
   const xBase = fieldStart.get(plan.xField!)!;
   const yBase = fieldStart.get(plan.yField!)!;
   const zBase = fieldStart.get(plan.zField!)!;

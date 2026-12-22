@@ -11,20 +11,20 @@
  * tool implementations get strong type-checking out of the box.
  */
 
-export const PROTOCOL_VERSION = '2025-11-05';
+/** The revision `initialize` answers when the client asks for one we do not speak. */
+export const PROTOCOL_VERSION = '2025-11-25';
 
 /**
- * Protocol versions we are willing to negotiate. The server's wire surface
- * (initialize, tools/{list,call}, resources/*, prompts/*, notifications/*,
- * logging) has been backwards-compatible across these spec revisions, so we
- * accept any of them and echo the requested version back during initialize.
- * Unrecognized versions get downgraded to PROTOCOL_VERSION instead.
+ * Published MCP revisions we serve. The 2025 revisions open with
+ * `initialize`, which echoes the requested one back (anything else gets
+ * PROTOCOL_VERSION). 2026-07-28 has no handshake: each request names its
+ * revision in `_meta`, and `server/discover` lists it.
  */
 export const SUPPORTED_PROTOCOL_VERSIONS: ReadonlySet<string> = new Set([
   '2025-03-26',
   '2025-06-18',
-  '2025-11-05',
   '2025-11-25',
+  '2026-07-28',
 ]);
 
 export const JSONRPC_VERSION = '2.0' as const;
@@ -73,8 +73,12 @@ export const JsonRpcErrorCode = {
   MethodNotFound: -32601,
   InvalidParams: -32602,
   InternalError: -32603,
-  // MCP-defined extension range starts at -32000.
-  ServerNotInitialized: -32002,
+  /**
+   * A request other than initialize/ping before the handshake. Was -32002,
+   * which the resources spec also uses for "not found"; JSON-RPC's own
+   * Invalid Request says it without the clash.
+   */
+  ServerNotInitialized: -32600,
   RequestCancelled: -32800,
 } as const;
 
@@ -126,11 +130,18 @@ export interface ImageContent {
   mimeType: string;
 }
 
+/** A pointer to a resource the client may read; the content is not inlined. */
 export interface ResourceLink {
-  type: 'resource';
-  resource: { uri: string; mimeType?: string; text?: string };
+  type: 'resource_link';
+  uri: string;
+  name: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+  size?: number;
 }
 
+/** A resource whose contents are inlined in the message. */
 export interface EmbeddedResource {
   type: 'resource';
   resource: ResourceContents;
@@ -145,12 +156,43 @@ export interface ResourceContents {
 
 // ── Tools ────────────────────────────────────────────────────────────────
 
+/** MCP tool annotations: hints for clients, not guarantees. */
+export interface ToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
+/** An icon a client may show next to a tool, resource or prompt (MCP 2025-11-25). */
+export interface Icon {
+  /** An https: or data: URI. */
+  src: string;
+  mimeType?: string;
+  /** Sizes such as "48x48", or "any" for scalable formats. */
+  sizes?: string[];
+  theme?: 'light' | 'dark';
+}
+
 export interface ToolDefinition {
   name: string;
+  /** Human-readable name (MCP 2025-06-18). */
+  title?: string;
   description: string;
   inputSchema: JsonSchema;
-  /** Optional metadata: which scope a token needs to call this tool. */
-  scope?: ToolScope;
+  /** Schema of `structuredContent` on success (MCP 2025-06-18). */
+  outputSchema?: JsonSchema;
+  icons?: Icon[];
+  annotations?: ToolAnnotations;
+  _meta?: ToolMeta;
+}
+
+/** `_meta` on a tool definition. Keys outside the spec carry a vendor prefix. */
+export interface ToolMeta {
+  ui?: { resourceUri: string; visibility?: Array<'model' | 'app'> };
+  /** Which scope a token needs to call this tool. */
+  'ifc-lite/scope'?: ToolScope;
 }
 
 export interface ListToolsResult {
@@ -186,6 +228,19 @@ export interface ListResourcesResult {
   nextCursor?: string;
 }
 
+/** An RFC 6570 URI template for resources the client builds itself. */
+export interface ResourceTemplate {
+  uriTemplate: string;
+  name: string;
+  description?: string;
+  mimeType?: string;
+}
+
+export interface ListResourceTemplatesResult {
+  resourceTemplates: ResourceTemplate[];
+  nextCursor?: string;
+}
+
 export interface ReadResourceParams { uri: string }
 
 export interface ReadResourceResult {
@@ -218,7 +273,7 @@ export interface GetPromptParams {
 }
 
 export interface PromptMessage {
-  role: 'user' | 'assistant' | 'system';
+  role: 'user' | 'assistant';
   content: ContentBlock;
 }
 
@@ -240,8 +295,14 @@ export interface ResourceUpdatedNotification {
   uri: string;
 }
 
+/** RFC 5424 severities, lowest first. */
+export const LOGGING_LEVELS = ['debug', 'info', 'notice', 'warning', 'error', 'critical', 'alert', 'emergency'] as const;
+export type LoggingLevel = typeof LOGGING_LEVELS[number];
+
+export interface SetLevelParams { level: LoggingLevel }
+
 export interface LogNotification {
-  level: 'debug' | 'info' | 'notice' | 'warning' | 'error' | 'critical';
+  level: LoggingLevel;
   logger?: string;
   data: unknown;
 }
@@ -257,11 +318,13 @@ export interface JsonSchema {
   enum?: readonly unknown[];
   default?: unknown;
   minimum?: number;
+  exclusiveMinimum?: number;
   maximum?: number;
   minLength?: number;
   maxLength?: number;
+  minItems?: number;
+  maxItems?: number;
   format?: string;
-  oneOf?: JsonSchema[];
   anyOf?: JsonSchema[];
   additionalProperties?: boolean | JsonSchema;
   [key: string]: unknown;

@@ -18,6 +18,7 @@
  */
 
 import { type StateCreator } from 'zustand';
+import type { CollabBridgeView } from './crossSliceViews.js';
 
 const STORAGE_KEY = 'ifc-lite:annotations:v1';
 const MAX_NOTE_LEN = 2000;
@@ -40,6 +41,16 @@ export interface Annotation {
   modelId: string | null;
   createdAt: number;
   updatedAt: number;
+  /** Collab author attribution (ephemeral identity). Absent for pre-collab/local pins. */
+  authorId?: string;
+  authorName?: string;
+  authorColor?: string;
+  /**
+   * True for a pin that arrived from a collab peer (synced via the CRDT). Such
+   * pins are session-only — they're NOT written to this browser's localStorage,
+   * so a peer's markup doesn't leak into your solo sessions.
+   */
+  remote?: boolean;
 }
 
 export interface AnnotationDraft {
@@ -73,6 +84,12 @@ export interface AnnotationsSlice {
   selectAnnotation: (id: string | null) => void;
   /** Wipe all annotations across all models. Used by tests / "reset". */
   clearAllAnnotations: () => void;
+
+  // ── Collab sync (applied by the annotation-sync bridge; never re-mirrored) ──
+  /** Upsert a peer's annotation into the local map (session-only, not persisted). */
+  upsertRemoteAnnotation: (annotation: Annotation) => void;
+  /** Remove a peer's annotation that was deleted in the room. */
+  removeRemoteAnnotation: (id: string) => void;
 }
 
 function generateId(prefix: 'ann' | 'draft'): string {
@@ -119,7 +136,6 @@ function loadFromStorage(): Map<string, Annotation> {
     const map = new Map<string, Annotation>();
     for (const item of parsed) {
       if (!isValidAnnotation(item)) {
-        // eslint-disable-next-line no-console
         console.warn(`[annotations] skipping malformed entry from ${STORAGE_KEY}`, item);
         continue;
       }
@@ -127,7 +143,6 @@ function loadFromStorage(): Map<string, Annotation> {
     }
     return map;
   } catch (err) {
-    // eslint-disable-next-line no-console
     console.warn(`[annotations] failed to load from ${STORAGE_KEY}`, err);
     return new Map();
   }
@@ -136,19 +151,19 @@ function loadFromStorage(): Map<string, Annotation> {
 function saveToStorage(annotations: Map<string, Annotation>): void {
   try {
     if (typeof localStorage === 'undefined') return;
-    const arr = Array.from(annotations.values());
+    // Persist only locally-authored pins; peers' synced pins are session-only.
+    const arr = Array.from(annotations.values()).filter((a) => !a.remote);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(arr));
   } catch (err) {
     // Quota exceeded / private mode — annotations stay in memory but
     // the warning makes the failure debuggable.
-    // eslint-disable-next-line no-console
     console.warn(`[annotations] failed to persist to ${STORAGE_KEY}`, err);
   }
 }
 
 // ── Slice ────────────────────────────────────────────────────────────
 
-export const createAnnotationsSlice: StateCreator<AnnotationsSlice, [], [], AnnotationsSlice> = (
+export const createAnnotationsSlice: StateCreator<AnnotationsSlice & CollabBridgeView, [], [], AnnotationsSlice> = (
   set,
   get,
 ) => ({
@@ -180,6 +195,9 @@ export const createAnnotationsSlice: StateCreator<AnnotationsSlice, [], [], Anno
     }
     const id = generateId('ann');
     const now = Date.now();
+    // Stamp author from the (always-present) collab identity so the pin carries
+    // attribution whether or not we're currently in a room.
+    const identity = get().collabIdentity;
     const annotation: Annotation = {
       id,
       position: draft.position,
@@ -188,6 +206,9 @@ export const createAnnotationsSlice: StateCreator<AnnotationsSlice, [], [], Anno
       modelId: draft.modelId,
       createdAt: now,
       updatedAt: now,
+      authorId: identity?.id,
+      authorName: identity?.name,
+      authorColor: identity?.color,
     };
     set((state) => {
       const next = new Map(state.annotations);
@@ -199,6 +220,8 @@ export const createAnnotationsSlice: StateCreator<AnnotationsSlice, [], [], Anno
         selectedAnnotationId: null,
       };
     });
+    // Mirror into the shared room (no-op when not in a session / no permission).
+    get().mirrorAnnotationUpsert?.(annotation);
     return id;
   },
 
@@ -225,9 +248,14 @@ export const createAnnotationsSlice: StateCreator<AnnotationsSlice, [], [], Anno
       saveToStorage(next);
       return { annotations: next };
     });
+    // Mirror the edited pin to the room (works for your own and, with permission,
+    // a peer's pin). No-op without a session.
+    const updated = get().annotations.get(id);
+    if (updated) get().mirrorAnnotationUpsert?.(updated);
   },
 
   removeAnnotation: (id) => {
+    const existed = get().annotations.has(id);
     set((state) => {
       if (!state.annotations.has(id)) return {};
       const next = new Map(state.annotations);
@@ -238,6 +266,8 @@ export const createAnnotationsSlice: StateCreator<AnnotationsSlice, [], [], Anno
         selectedAnnotationId: state.selectedAnnotationId === id ? null : state.selectedAnnotationId,
       };
     });
+    // Propagate the deletion to the room (gated by permission inside the mirror).
+    if (existed) get().mirrorAnnotationDelete?.(id);
   },
 
   selectAnnotation: (id) => {
@@ -247,5 +277,42 @@ export const createAnnotationsSlice: StateCreator<AnnotationsSlice, [], [], Anno
   clearAllAnnotations: () => {
     saveToStorage(new Map());
     set({ annotations: new Map(), draft: null, selectedAnnotationId: null });
+  },
+
+  upsertRemoteAnnotation: (annotation) => {
+    set((state) => {
+      const next = new Map(state.annotations);
+      next.set(annotation.id, annotation);
+      // Always persist: saveToStorage itself filters to non-remote entries, so
+      // this both (a) writes a non-remote upsert (a peer's edit to one of OUR
+      // pins arrives as non-remote) and (b) cleans up any stale storage entry
+      // left over from a previously-local pin whose id now flips to remote —
+      // skipping the write on `annotation.remote` would leave that old local
+      // version resurrecting on the next `loadFromStorage()`.
+      saveToStorage(next);
+      return { annotations: next };
+    });
+  },
+
+  removeRemoteAnnotation: (id) => {
+    set((state) => {
+      const existing = state.annotations.get(id);
+      if (!existing) return {};
+      const next = new Map(state.annotations);
+      next.delete(id);
+      // Always persist: saveToStorage filters to non-remote entries itself, so
+      // this both (a) removes a non-remote pin's storage entry (a peer's
+      // edit/delete of one of OUR pins arrives as non-remote, and it was
+      // persisted, so the deletion must be too, or it resurrects on the next
+      // `loadFromStorage()`) and (b) cleans up any stale storage entry left
+      // over from before this id's `remote` flag flipped to true — a guard on
+      // `existing.remote` here would skip that cleanup. A pin that was never
+      // persisted (never non-remote) is simply a no-op write.
+      saveToStorage(next);
+      return {
+        annotations: next,
+        selectedAnnotationId: state.selectedAnnotationId === id ? null : state.selectedAnnotationId,
+      };
+    });
   },
 });

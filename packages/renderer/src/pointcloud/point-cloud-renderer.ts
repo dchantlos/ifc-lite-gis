@@ -1,6 +1,7 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+import { assertModelTranslation } from '../model-translation.js';
 
 /**
  * Manages point cloud assets in the renderer.
@@ -10,92 +11,52 @@
  *   - Streaming: `beginAsset(meta) → handle`, `appendChunk(handle, chunk)`,
  *     `endAsset(handle)` for LAS/LAZ files arriving in chunks.
  *
- * The renderer owns the pipeline, per-asset GPU resources, and the per-frame
- * draw call. Designed to slot into the existing `Renderer.render()` so points
- * share the depth buffer and section-plane state with triangle meshes.
+ * The renderer owns the pipeline, per-asset GPU resources and the per-frame draw
+ * call, slotting into `Renderer.render()` so points share depth and section state.
  */
 
 import type { PointCloudAsset } from '@ifc-lite/geometry';
+import { PointCloudHandleIds } from './point-cloud-handle-ids.js';
+import { exactPlacement, requirePointCloudOrigin, PointCloudPlacements, unionPointCloudBounds, withPointCloudOrigins } from './point-cloud-placement.js';
+import { PointCloudVisibility, type PointCloudEntityFilter } from './point-cloud-visibility.js';
+import { isEntityVisible } from '../entity-visibility.js';
 import { PointRenderPipeline, POINT_QUAD_VERTS, POINT_UNIFORM_SIZE } from './point-pipeline.js';
 import {
   appendChunkToNode,
   createNode,
-  destroyNode,
+  destroyNode, clearOwnedPointCloudNodes,
   uploadAssetToGpu,
   type PointCloudChunkInput,
   type PointCloudNode,
   type PointCloudNodeMeta,
 } from './point-cloud-node.js';
+import type { PointCloudSpatialIndex } from './point-cloud-spatial-index.js';
+import { removeKeyedChunks } from './point-cloud-keyed-chunks.js';
+import { buildPickNodeSources, resolvePickedAsset } from './point-cloud-pick-sources.js';
+import { buildRayQuerySources } from './point-cloud-ray-transform.js';
+import {
+  resolveSectionPlaneUniform,
+  writePointCloudUniforms,
+} from './point-cloud-uniforms.js';
+import {
+  applyPointCloudRenderOptions,
+  clonePointCloudRenderOptions,
+  createDefaultPointCloudRenderOptions,
+  type PointCloudAssetHandle,
+  type PointCloudDrawState,
+  type PointCloudRenderOptions,
+  type ResolvedPointCloudRenderOptions,
+} from './point-cloud-options.js';
 
-export interface ResolvedSectionPlane {
-  normal: [number, number, number];
-  distance: number;
-  enabled: boolean;
-  flipped?: boolean;
-}
-
-export type PointColorMode =
-  | 'rgb'
-  | 'classification'
-  | 'intensity'
-  | 'height'
-  | 'fixed';
-
-/**
- * How to size a splat on screen.
- *   - `fixed-px`        every splat is `pointSize` pixels wide
- *   - `adaptive-world`  splat covers `worldRadius` metres in source space,
- *                       projected each frame (closer → bigger)
- *   - `attenuated`      adaptive but clamped between 1 px and `pointSize`
- *                       so splats stay visible at the far plane and don't
- *                       blow up to half the screen when you nose into the
- *                       cloud — usually the best default for nav.
- */
-export type PointSizeMode = 'fixed-px' | 'adaptive-world' | 'attenuated';
-
-const COLOR_MODE_INDEX: Record<PointColorMode, number> = {
-  rgb: 0,
-  classification: 1,
-  intensity: 2,
-  height: 3,
-  fixed: 4,
-};
-
-const SIZE_MODE_INDEX: Record<PointSizeMode, number> = {
-  'fixed-px': 0,
-  'adaptive-world': 1,
-  'attenuated': 2,
-};
-
-export interface PointCloudDrawState {
-  /** column-major view-projection matrix (16 floats) */
-  viewProj: Float32Array;
-  /** Section plane already resolved by the main render path. */
-  sectionPlane?: ResolvedSectionPlane | null;
-  /** Viewport size in pixels — needed by the splat shader to convert
-   *  pixel sizes into clip-space offsets. */
-  viewport?: { width: number; height: number };
-}
-
-export interface PointCloudRenderOptions {
-  /** How to color points each frame. Defaults to 'rgb'. */
-  colorMode?: PointColorMode;
-  /** RGBA in 0..1, used when colorMode === 'fixed'. */
-  fixedColor?: [number, number, number, number];
-  /** Splat size in pixels (mode='fixed-px'/'attenuated') or maximum size cap. */
-  pointSize?: number;
-  /** Splat sizing strategy. Defaults to `attenuated`. */
-  sizeMode?: PointSizeMode;
-  /** World-space splat radius in metres for adaptive / attenuated modes.
-   *  Defaults to 0.02 m which works well for typical 5–20 mm scan spacing. */
-  worldRadius?: number;
-  /** Render splats as discs instead of squares. Defaults to true. */
-  roundShape?: boolean;
-}
-
-export interface PointCloudAssetHandle {
-  readonly id: number;
-}
+export type {
+  ResolvedSectionPlane,
+  PointColorMode,
+  PointSizeMode,
+  PointCloudDrawState,
+  PointCloudRenderOptions,
+  PointCloudAssetHandle,
+  ResolvedPointCloudRenderOptions,
+} from './point-cloud-options.js';
 
 /**
  * Owner of a point cloud node — drives whether `setAssets` clears it.
@@ -111,61 +72,56 @@ type NodeOwner = 'ifcx' | 'streamed';
 export class PointCloudRenderer {
   private device: GPUDevice;
   private pipeline: PointRenderPipeline;
+  private placements = new PointCloudPlacements();
+  private modelTranslations = new Map<number, readonly [number, number, number]>();
   private nodes = new Map<number, PointCloudNode>();
   private nodeOwners = new Map<number, NodeOwner>();
-  private nextHandleId = 1;
+  private readonly visibility = new PointCloudVisibility();
+  readonly handleIds: PointCloudHandleIds;
   private uniformScratch = new Float32Array(POINT_UNIFORM_SIZE / 4);
   private uniformScratchU32 = new Uint32Array(this.uniformScratch.buffer);
-  private options: Required<PointCloudRenderOptions> = {
-    colorMode: 'rgb',
-    fixedColor: [1, 1, 1, 1],
-    pointSize: 4,
-    sizeMode: 'attenuated',
-    worldRadius: 0.02,
-    roundShape: true,
-  };
+  private options: ResolvedPointCloudRenderOptions = createDefaultPointCloudRenderOptions();
 
   constructor(
     device: GPUDevice,
     colorFormat: GPUTextureFormat,
     depthFormat: GPUTextureFormat,
     sampleCount: number,
+    startHandleId = 1, // see PointCloudHandleIds — Renderer.teardown() passes its watermark here
   ) {
     this.device = device;
     this.pipeline = new PointRenderPipeline(device, colorFormat, depthFormat, sampleCount);
+    this.handleIds = new PointCloudHandleIds(startHandleId);
   }
 
   setOptions(opts: PointCloudRenderOptions): void {
-    if (opts.colorMode !== undefined) this.options.colorMode = opts.colorMode;
-    if (opts.fixedColor !== undefined) this.options.fixedColor = opts.fixedColor;
-    if (opts.pointSize !== undefined) this.options.pointSize = opts.pointSize;
-    if (opts.sizeMode !== undefined) this.options.sizeMode = opts.sizeMode;
-    if (opts.worldRadius !== undefined) this.options.worldRadius = opts.worldRadius;
-    if (opts.roundShape !== undefined) this.options.roundShape = opts.roundShape;
+    applyPointCloudRenderOptions(this.options, opts);
   }
 
-  getOptions(): Readonly<Required<PointCloudRenderOptions>> {
-    return this.options;
+  getOptions(): Readonly<ResolvedPointCloudRenderOptions> {
+    return clonePointCloudRenderOptions(this.options);
   }
 
   // ─── one-shot API (IFCx) ──────────────────────────────────────────────────
 
-  /**
-   * Replace every IFCx-owned asset with `assets`. Streamed assets are
-   * untouched. Use this from the viewer's IFCx sync hook.
-   */
+  /** Replace every IFCx-owned asset with `assets`; streamed assets are untouched. */
   setAssets(assets: ReadonlyArray<PointCloudAsset>): void {
     this.clearOwner('ifcx');
-    for (const asset of assets) {
-      this.addAsset(asset);
-    }
+    this.addAssets(assets.filter((asset) => asset.chunk.pointCount > 0)); // streamed descriptors carry no geometry
   }
 
-  addAsset(asset: PointCloudAsset): PointCloudAssetHandle {
+  /** A bad origin skips that cloud with a warning instead of throwing halfway through the batch (#10029). */
+  addAssets(assets: ReadonlyArray<PointCloudAsset>): void { withPointCloudOrigins(assets, (asset, origin) => this.uploadAsset(asset, origin)); }
+
+  addAsset(asset: PointCloudAsset): PointCloudAssetHandle { return this.uploadAsset(asset, requirePointCloudOrigin(asset)); }
+  private uploadAsset(asset: PointCloudAsset, origin: Float64Array | undefined): PointCloudAssetHandle {
     const node = uploadAssetToGpu(this.device, this.pipeline, asset);
-    const id = this.nextHandleId++;
+    const id = this.handleIds.allocate();
     this.nodes.set(id, node);
     this.nodeOwners.set(id, 'ifcx');
+    this.visibility.add(id);
+    if (origin) this.placements.align(node, origin);
+    this.placements.translate(node, this.modelTranslations.get(asset.modelIndex ?? 0) ?? [0, 0, 0]);
     return { id };
   }
 
@@ -174,19 +130,27 @@ export class PointCloudRenderer {
   /** Open an empty asset that chunks will be appended to. */
   beginAsset(meta: PointCloudNodeMeta): PointCloudAssetHandle {
     const node = createNode(this.device, this.pipeline, meta);
-    const id = this.nextHandleId++;
+    const id = this.handleIds.allocate();
     this.nodes.set(id, node);
     this.nodeOwners.set(id, 'streamed');
+    this.visibility.add(id);
     return { id };
   }
 
-  appendChunk(handle: PointCloudAssetHandle, chunk: PointCloudChunkInput): void {
+  /** `key` makes the chunk removable on its own (`removeChunk`), e.g. one COPC octree node (#6869). */
+  appendChunk(handle: PointCloudAssetHandle, chunk: PointCloudChunkInput, key?: string): void {
     const node = this.nodes.get(handle.id);
     if (!node) {
       console.warn(`[PointCloudRenderer] appendChunk: no node for handle ${handle.id}`);
       return;
     }
-    appendChunkToNode(this.device, node, chunk);
+    appendChunkToNode(this.device, node, chunk, key);
+  }
+
+  /** Free every GPU buffer and the snap index appended under `key`; returns the points removed. */
+  removeChunk(handle: PointCloudAssetHandle, key: string): number {
+    const node = this.nodes.get(handle.id);
+    return node ? removeKeyedChunks(node, key) : 0;
   }
 
   /** Mark streaming complete. No-op for now — kept for symmetry. */
@@ -200,48 +164,92 @@ export class PointCloudRenderer {
     destroyNode(node);
     this.nodes.delete(handle.id);
     this.nodeOwners.delete(handle.id);
+    this.visibility.remove(handle.id);
   }
 
   /**
-   * Reassign a streamed asset's `expressId` after upload — used by
-   * `useIfcFederation` when the FederationRegistry hands out an
-   * `idOffset` for the model. The shader reads expressId from a
-   * per-asset uniform (flags.x), so this is just a metadata update;
-   * the next frame writes the new value into the GPU uniform without
-   * touching the per-vertex attributes.
+   * Reassign a streamed asset's identity after upload: the federated
+   * `expressId` (the shader reads it from a per-asset uniform, flags.x, so
+   * the next frame picks it up without touching per-vertex attributes) and,
+   * when given, the `modelIndex` picks and deviation readback report (#6887).
    */
-  relabelAsset(handle: PointCloudAssetHandle, newExpressId: number): void {
+  relabelAsset(handle: PointCloudAssetHandle, newExpressId: number, modelIndex?: number): void {
     const node = this.nodes.get(handle.id);
     if (!node) return;
     node.meta.expressId = newExpressId >>> 0;
+    if (modelIndex !== undefined) node.meta.modelIndex = modelIndex;
+  }
+
+  /** Import alignment composes with manual placement without reuploading points. */
+  setAssetTransform(handle: PointCloudAssetHandle, matrix: Float32Array | Float64Array | null): void {
+    const node = this.nodes.get(handle.id);
+    if (!node) return;
+    this.placements.align(node, matrix);
+  }
+
+  setAssetTranslation(handle: PointCloudAssetHandle, translation: readonly [number, number, number]): void {
+    const node = this.nodes.get(handle.id);
+    if (node) this.placements.translate(node, translation);
+  }
+
+  /** Hide a resident asset from rendering and both point-cloud pick paths. */
+  setAssetVisible(handle: PointCloudAssetHandle, visible: boolean): boolean { return this.visibility.set(handle.id, visible, this.nodes.has(handle.id)); }
+
+  validateModelTranslation(modelIndex: number, translation: readonly [number, number, number]): void {
+    assertModelTranslation(modelIndex, translation);
+    for (const [id, node] of this.nodes) if (this.nodeOwners.get(id) === 'ifcx' && (node.meta.modelIndex ?? 0) === modelIndex) {
+      this.placements.validateTranslation(node, translation);
+    }
+  }
+
+  setModelTranslation(modelIndex: number, translation: readonly [number, number, number]): void {
+    this.validateModelTranslation(modelIndex, translation);
+    this.modelTranslations.set(modelIndex, [...translation]);
+    for (const [id, node] of this.nodes) {
+      if (this.nodeOwners.get(id) === 'ifcx' && (node.meta.modelIndex ?? 0) === modelIndex) {
+        this.placements.translate(node, translation);
+      }
+    }
+  }
+
+  getAssetTranslation(handle: PointCloudAssetHandle) { return this.placements.translation(this.nodes.get(handle.id)) ?? [0, 0, 0] as const; }
+  getAssetTransform(handle: PointCloudAssetHandle): Float32Array | undefined { const matrix = this.nodes.get(handle.id)?.model; return matrix ? new Float32Array(matrix) : undefined; }
+  getAssetPlacement(handle: PointCloudAssetHandle): Float64Array | undefined { return exactPlacement(this.nodes.get(handle.id)); }
+
+  getPlacementBounds(modelIndex: number, handle?: PointCloudAssetHandle) {
+    // Model-specific framing must obey whole-scene visibility: a hidden scan cannot move the camera.
+    const nodes = handle
+      ? this.visibility.visible(handle.id) ? [this.nodes.get(handle.id)] : []
+      : [...this.nodes].filter(([id, node]) => this.visibility.visible(id)
+        && this.nodeOwners.get(id) === 'ifcx' && (node.meta.modelIndex ?? 0) === modelIndex)
+        .map(([, node]) => node);
+    return unionPointCloudBounds(nodes);
   }
 
   // ─── lifecycle / queries ─────────────────────────────────────────────────
 
   clear(): void {
-    for (const node of this.nodes.values()) {
-      destroyNode(node);
-    }
-    this.nodes.clear();
-    this.nodeOwners.clear();
+    // Clearing assets is independent of model placement. Full renderer teardown
+    // discards this renderer instance and its offset map together.
+    clearOwnedPointCloudNodes(this.nodes, this.nodeOwners);
+    this.visibility.clear();
   }
 
   private clearOwner(owner: NodeOwner): void {
-    for (const [id, ownerKind] of this.nodeOwners.entries()) {
-      if (ownerKind !== owner) continue;
-      const node = this.nodes.get(id);
-      if (node) destroyNode(node);
-      this.nodes.delete(id);
-      this.nodeOwners.delete(id);
-    }
+    for (const [id, current] of this.nodeOwners) if (current === owner) this.visibility.remove(id);
+    clearOwnedPointCloudNodes(this.nodes, this.nodeOwners, owner);
   }
 
-  hasAssets(): boolean {
-    return this.nodes.size > 0;
-  }
+  hasAssets(): boolean { return this.nodes.size > 0; }
+  getNodeCount(): number { return this.nodes.size; }
 
-  getNodeCount(): number {
-    return this.nodes.size;
+  /**
+   * Iterate every uploaded node. Exposed so the deviation compute
+   * pass can reach each node's vertex + deviation buffers without
+   * the renderer having to mirror its internal map.
+   */
+  getInternalNodes(): Iterable<PointCloudNode> {
+    return this.nodes.values();
   }
 
   /** Total number of points currently uploaded across all assets. */
@@ -254,167 +262,99 @@ export class PointCloudRenderer {
   }
 
   getBounds(): { min: [number, number, number]; max: [number, number, number] } | null {
-    if (this.nodes.size === 0) return null;
-    let minX = Infinity, minY = Infinity, minZ = Infinity;
-    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-    let any = false;
-    for (const node of this.nodes.values()) {
-      if (!Number.isFinite(node.bounds.min[0])) continue;
-      any = true;
-      if (node.bounds.min[0] < minX) minX = node.bounds.min[0];
-      if (node.bounds.min[1] < minY) minY = node.bounds.min[1];
-      if (node.bounds.min[2] < minZ) minZ = node.bounds.min[2];
-      if (node.bounds.max[0] > maxX) maxX = node.bounds.max[0];
-      if (node.bounds.max[1] > maxY) maxY = node.bounds.max[1];
-      if (node.bounds.max[2] > maxZ) maxZ = node.bounds.max[2];
-    }
-    if (!any) return null;
-    return { min: [minX, minY, minZ], max: [maxX, maxY, maxZ] };
+    return unionPointCloudBounds(this.visibleNodes());
   }
 
   /**
    * Issue draw calls into an already-open render pass. The caller owns
-   * the encoder/pass and is responsible for the depth attachment.
+   * the encoder/pass and is responsible for the depth attachment. Returns whether any splats were submitted.
    */
-  draw(pass: GPURenderPassEncoder, state: PointCloudDrawState): void {
-    if (this.nodes.size === 0) return;
-
+  draw(pass: GPURenderPassEncoder, state: PointCloudDrawState): boolean {
+    if (this.nodes.size === 0) return false;
+    let drewPoints = false;
     pass.setPipeline(this.pipeline.getPipeline());
-
-    const sp = state.sectionPlane ?? null;
-    let normal: [number, number, number];
-    let distance: number;
-    let enabled: boolean;
-    if (sp && sp.enabled) {
-      enabled = true;
-      if (sp.flipped) {
-        normal = [-sp.normal[0], -sp.normal[1], -sp.normal[2]];
-        distance = -sp.distance;
-      } else {
-        normal = sp.normal;
-        distance = sp.distance;
-      }
-    } else {
-      enabled = false;
-      normal = [0, 1, 0];
-      distance = 0;
-    }
+    const { normal, distance, enabled } = resolveSectionPlaneUniform(state.sectionPlane);
 
     const bounds = this.getBounds();
     const heightMin = bounds ? bounds.min[1] : 0;
     const heightMax = bounds ? bounds.max[1] : 1;
-    // Default to 1×1 if the caller didn't supply a viewport — keeps the
-    // shader from dividing by zero in adaptive-world mode and degrades
-    // gracefully to "all points the same fixed-px size".
+    // A missing viewport uses 1×1, avoiding adaptive-world division by zero.
     const viewportW = Math.max(1, state.viewport?.width ?? 1);
     const viewportH = Math.max(1, state.viewport?.height ?? 1);
 
-    for (const node of this.nodes.values()) {
-      this.writeUniforms(
+    for (const node of this.visibleNodes(state)) {
+      const drawable = writePointCloudUniforms(
+        this.device,
+        this.uniformScratch,
+        this.uniformScratchU32,
         node,
-        state.viewProj,
-        normal,
-        distance,
-        enabled,
-        heightMin,
-        heightMax,
-        viewportW,
-        viewportH,
+        {
+          viewProj: state.viewProj,
+          relativeToEyeFrame: state.relativeToEyeFrame,
+          fixedColor: this.options.fixedColor,
+          colorMode: this.options.colorMode,
+          sizeMode: this.options.sizeMode,
+          pointSize: this.options.pointSize,
+          worldRadius: this.options.worldRadius,
+          roundShape: this.options.roundShape,
+          sectionNormal: normal,
+          sectionDist: distance,
+          sectionEnabled: enabled,
+          clipBox: state.clipBox, extraPlanes: state.extraPlanes,
+          heightMin,
+          heightMax,
+          viewportW,
+          viewportH,
+          classMask: this.options.classMask,
+          previewStride: this.options.previewStride,
+          deviationCenterOffset: this.options.deviationRange.centerOffset,
+          deviationHalfRange: this.options.deviationRange.halfRange,
+        },
       );
+      if (!drawable) continue;
       pass.setBindGroup(0, node.bindGroup);
       for (const chunk of node.chunks) {
         pass.setVertexBuffer(0, chunk.vertexBuffer);
-        // Six verts per splat, one instance per source point.
+        // Second buffer holds per-point deviation. Draw six verts per splat.
+        pass.setVertexBuffer(1, chunk.deviationBuffer);
         pass.draw(POINT_QUAD_VERTS, chunk.pointCount, 0, 0);
+        drewPoints = true;
       }
     }
+    return drewPoints;
   }
 
-  private writeUniforms(
-    node: PointCloudNode,
-    viewProj: Float32Array,
-    sectionNormal: [number, number, number],
-    sectionDist: number,
-    sectionEnabled: boolean,
-    heightMin: number,
-    heightMax: number,
-    viewportW: number,
-    viewportH: number,
-  ): void {
-    const u = this.uniformScratch;
-    const uU32 = this.uniformScratchU32;
-
-    // viewProj — floats 0..15
-    u.set(viewProj.subarray(0, 16), 0);
-    // model — floats 16..31 (identity for now; per-asset transforms can be added later)
-    u.fill(0, 16, 32);
-    u[16] = 1; u[21] = 1; u[26] = 1; u[31] = 1;
-    // colorOverride — floats 32..35
-    u[32] = this.options.fixedColor[0];
-    u[33] = this.options.fixedColor[1];
-    u[34] = this.options.fixedColor[2];
-    u[35] = this.options.fixedColor[3];
-    // colorModeAndExtras — floats 36..39 (mode, pointSize, heightMin, heightMax)
-    u[36] = COLOR_MODE_INDEX[this.options.colorMode];
-    u[37] = this.options.pointSize;
-    u[38] = heightMin;
-    u[39] = heightMax;
-    // sizing — floats 40..43 (sizeMode, worldRadius, viewportW, viewportH)
-    u[40] = SIZE_MODE_INDEX[this.options.sizeMode];
-    u[41] = this.options.worldRadius;
-    u[42] = viewportW;
-    u[43] = viewportH;
-    // sectionPlane — floats 44..47
-    u[44] = sectionNormal[0];
-    u[45] = sectionNormal[1];
-    u[46] = sectionNormal[2];
-    u[47] = sectionDist;
-    // flags (u32 view) — bytes 192..207 = u32 indices 48..51
-    // flags.x = the asset's CURRENT expressId. The shader uses this
-    // when non-zero so the federation registry can relabel a streamed
-    // asset post-upload (its per-vertex entityId attribute is baked
-    // at upload and would otherwise stay at the synthetic local ID).
-    uU32[48] = node.meta.expressId >>> 0;
-    uU32[49] = sectionEnabled ? 1 : 0;
-    uU32[50] = this.options.roundShape ? 1 : 0;
-    uU32[51] = 0;
-
-    this.device.queue.writeBuffer(node.uniformBuffer, 0, u.buffer, u.byteOffset, POINT_UNIFORM_SIZE);
-  }
-
-  /**
-   * Resolve a packed objectId rgba8 sample back to the asset that owns it.
-   * Returns null when the sample doesn't match any asset's expressId.
-   */
+  /** Resolve an objectId rgba8 sample, or null when it matches no asset. */
   resolvePick(expressId: number): { handle: PointCloudAssetHandle; meta: PointCloudNodeMeta } | null {
-    for (const [id, node] of this.nodes.entries()) {
-      if ((node.meta.expressId >>> 0) === (expressId >>> 0)) {
-        return { handle: { id }, meta: node.meta };
-      }
-    }
-    return null;
+    return resolvePickedAsset(this.nodes.entries(), expressId);
   }
 
-  /**
-   * Snapshot of nodes shaped for the picker — only the data the GPU
-   * picking pass actually needs (expressId, modelIndex, chunk vertex
-   * buffers + counts). Returns a fresh array; callers may iterate
-   * freely without worrying about mutation during a pick.
-   */
-  getPickNodes(): Array<{
+  /** Picker snapshot uses each visible splat's exact model matrix. */
+  getPickNodes(filter?: PointCloudEntityFilter): Array<{
     expressId: number;
     modelIndex?: number;
+    model?: Float32Array;
+    rteOrigin?: [number, number, number];
     chunks: Array<{ vertexBuffer: GPUBuffer; pointCount: number }>;
   }> {
-    const out: Array<{ expressId: number; modelIndex?: number; chunks: Array<{ vertexBuffer: GPUBuffer; pointCount: number }> }> = [];
-    for (const node of this.nodes.values()) {
-      if (node.pointCount === 0) continue;
-      out.push({
-        expressId: node.meta.expressId,
-        modelIndex: node.meta.modelIndex,
-        chunks: node.chunks.map((c) => ({ vertexBuffer: c.vertexBuffer, pointCount: c.pointCount })),
-      });
-    }
-    return out;
+    return buildPickNodeSources(this.visibleNodes(filter));
+  }
+
+  /** CPU spatial-index snapshot for measurement snapping (#1860), with the
+   * live visibility mask so hidden points cannot corrupt measurements (#1783). */
+  getRayQuerySources(): Array<{
+    expressId: number;
+    modelIndex?: number;
+    index: PointCloudSpatialIndex;
+    classMask: Uint32Array;
+    model?: Float32Array | Float64Array;
+  }> {
+    // `classMask` is a live reference — read synchronously within one
+    // query, and `setOptions` replaces (never mutates in place) the array.
+    return buildRayQuerySources(this.visibleNodes(), this.options.classMask);
+  }
+
+  private *visibleNodes(filter?: PointCloudEntityFilter): IterableIterator<PointCloudNode> {
+    for (const [id, node] of this.nodes) if (this.visibility.visible(id) && (this.nodeOwners.get(id) !== 'ifcx' || isEntityVisible(node.meta.expressId, filter?.hiddenIds, filter?.isolatedIds))) yield node;
   }
 }

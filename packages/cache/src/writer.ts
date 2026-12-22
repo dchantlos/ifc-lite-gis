@@ -17,8 +17,9 @@ import {
   type CacheHeader,
   type SectionEntry,
   type CacheWriteOptions,
-  type IfcDataStore,
+  type CacheDataStore,
 } from './types.js';
+import { yieldForPaint } from '@ifc-lite/data';
 import { BufferWriter } from './utils/buffer-utils.js';
 import { xxhash64 } from './utils/hash.js';
 import { writeHeader } from './sections/header.js';
@@ -27,13 +28,20 @@ import { writeEntities } from './sections/entities.js';
 import { writeProperties } from './sections/properties.js';
 import { writeQuantities } from './sections/quantities.js';
 import { writeRelationships } from './sections/relationships.js';
-import { writeGeometry } from './sections/geometry.js';
+import { buildGeometrySectionV13 } from './sections/geometry-chunks.js';
+import { writeInstancedShards } from './sections/instanced-shards.js';
+import { writeSelectionRelationships } from './sections/selection-relationships.js';
+import { writeEntityIndex } from './sections/entity-index.js';
 
 export interface GeometryData {
   meshes: MeshData[];
   totalVertices: number;
   totalTriangles: number;
   coordinateInfo: CoordinateInfo;
+  /** Raw IFNS GPU-instancing shard bytes (opaque repeated occurrences). Persisted so
+   *  a cache reload re-uploads them via the instanced path; the flat `meshes` above
+   *  deliberately excludes these occurrences. Empty/absent for non-instanced models. */
+  instancedShards?: ArrayBuffer[];
 }
 
 export class BinaryCacheWriter {
@@ -41,26 +49,29 @@ export class BinaryCacheWriter {
    * Write a complete cache file
    * @param dataStore - The parsed IFC data store
    * @param geometry - Optional geometry data
-   * @param sourceBuffer - Original IFC buffer (for hash)
+   * @param sourceBuffer - Original IFC bytes (for hash; unread with `omitSourceHash`)
    * @param options - Write options
    * @returns ArrayBuffer containing the binary cache
    */
   async write(
-    dataStore: IfcDataStore,
+    dataStore: CacheDataStore,
     geometry: GeometryData | undefined,
-    sourceBuffer: ArrayBuffer,
+    sourceBuffer: ArrayBuffer | Uint8Array,
     options: CacheWriteOptions = {}
   ): Promise<ArrayBuffer> {
     const {
       includeGeometry = true,
-      includeSpatialHierarchy = true,
+      omitSourceHash = false,
     } = options;
 
-    // Compute source hash
-    const sourceHash = xxhash64(sourceBuffer);
+    // Source hash: `omitSourceHash` skips the full-file main-thread `xxhash64`
+    // for large sources (the caller validates the source another way and flags
+    // the header as unset); otherwise hash the whole buffer as before.
+    const sourceHash = omitSourceHash ? 0n : xxhash64(sourceBuffer);
 
     // Build sections
     const sectionBuffers: Array<{ type: SectionType; buffer: ArrayBuffer }> = [];
+    const pause = options.yieldBetweenSections ? yieldForPaint : null;
 
     // Strings section (always required)
     const stringsBuffer = this.writeSection(() => {
@@ -69,6 +80,7 @@ export class BinaryCacheWriter {
       return writer.build();
     });
     sectionBuffers.push({ type: SectionType.Strings, buffer: stringsBuffer });
+    if (pause) await pause();
 
     // Entities section
     const entitiesBuffer = this.writeSection(() => {
@@ -77,6 +89,7 @@ export class BinaryCacheWriter {
       return writer.build();
     });
     sectionBuffers.push({ type: SectionType.Entities, buffer: entitiesBuffer });
+    if (pause) await pause();
 
     // Properties section
     const propertiesBuffer = this.writeSection(() => {
@@ -85,6 +98,7 @@ export class BinaryCacheWriter {
       return writer.build();
     });
     sectionBuffers.push({ type: SectionType.Properties, buffer: propertiesBuffer });
+    if (pause) await pause();
 
     // Quantities section
     const quantitiesBuffer = this.writeSection(() => {
@@ -93,6 +107,7 @@ export class BinaryCacheWriter {
       return writer.build();
     });
     sectionBuffers.push({ type: SectionType.Quantities, buffer: quantitiesBuffer });
+    if (pause) await pause();
 
     // Relationships section
     const relationshipsBuffer = this.writeSection(() => {
@@ -101,26 +116,48 @@ export class BinaryCacheWriter {
       return writer.build();
     });
     sectionBuffers.push({ type: SectionType.Relationships, buffer: relationshipsBuffer });
+    if (pause) await pause();
+
+    if (dataStore.entityIndex) {
+      const entityIndexBuffer = this.writeSection(() => {
+        const writer = new BufferWriter();
+        writeEntityIndex(writer, dataStore.entityIndex!);
+        writeSelectionRelationships(writer, dataStore.selectionRelationshipIndex);
+        return writer.build();
+      });
+      sectionBuffers.push({ type: SectionType.EntityIndex, buffer: entityIndexBuffer });
+      if (pause) await pause();
+    }
 
     // Geometry section (optional)
     let totalVertices = 0;
     let totalTriangles = 0;
 
     if (includeGeometry && geometry) {
-      const geometryBuffer = this.writeSection(() => {
-        const writer = new BufferWriter();
-        writeGeometry(
-          writer,
-          geometry.meshes,
-          geometry.totalVertices,
-          geometry.totalTriangles,
-          geometry.coordinateInfo
-        );
-        return writer.build();
-      });
+      // v13: chunked geometry section (spatially coherent, per-chunk
+      // deflate-raw). The pre-v13 sequential writer was removed — this is
+      // the only geometry serializer.
+      const geometryBuffer = await buildGeometrySectionV13(
+        geometry.meshes,
+        geometry.coordinateInfo,
+        { compress: options.compressGeometryChunks ?? true, compressInWorker: options.compressGeometryChunksInWorker, onOrder: options.onGeometryOrder }
+      );
       sectionBuffers.push({ type: SectionType.Geometry, buffer: geometryBuffer });
+      if (pause) await pause();
       totalVertices = geometry.totalVertices;
       totalTriangles = geometry.totalTriangles;
+
+      // InstancedShards section (optional) — GPU-instanced occurrences live here, not
+      // in the flat geometry section, so persist them or a reload drops them.
+      if (geometry.instancedShards && geometry.instancedShards.length > 0) {
+        const shardsBuffer = this.writeSection(() => {
+          const writer = new BufferWriter();
+          writeInstancedShards(writer, geometry.instancedShards!);
+          return writer.build();
+        });
+        sectionBuffers.push({ type: SectionType.InstancedShards, buffer: shardsBuffer });
+        if (pause) await pause();
+      }
     }
 
     // Calculate offsets
@@ -144,8 +181,14 @@ export class BinaryCacheWriter {
     if (includeGeometry && geometry) {
       headerFlags |= HeaderFlags.HasGeometry;
     }
-    if (includeSpatialHierarchy && dataStore.spatialHierarchy) {
-      headerFlags |= HeaderFlags.HasSpatial;
+    // NOTE: HeaderFlags.HasSpatial is intentionally NOT set. No Spatial section
+    // is ever written (or read — the reader has no SectionType.Spatial handler),
+    // so setting the flag only misleads consumers of CacheHeaderInfo into
+    // believing a hierarchy is present. The viewer rebuilds spatialHierarchy
+    // from relationships on load regardless. Re-introduce the flag only if a
+    // Spatial section writer+reader is actually added.
+    if (omitSourceHash) {
+      headerFlags |= HeaderFlags.SourceHashUnset;
     }
 
     const header: CacheHeader = {

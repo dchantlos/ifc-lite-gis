@@ -8,7 +8,15 @@
  */
 
 import type { IfcDataStore } from '@ifc-lite/parser';
-import { IfcTypeEnumToString, PropertyValueType, QuantityType, RelationshipType } from '@ifc-lite/data';
+import {
+  type DuckDBConnection,
+  registerEntitiesTable,
+  registerPropertiesTable,
+  registerQuantitiesTable,
+  registerRelationshipsTable,
+} from './duckdb-tables.js';
+
+export { escapeSQL, resolveDuckDBStringLiteral } from './duckdb-tables.js';
 
 export interface SQLResult {
   columns: string[];
@@ -32,11 +40,6 @@ interface DuckDBInstance {
   terminate(): Promise<void>;
 }
 
-interface DuckDBConnection {
-  query(sql: string): Promise<{ toArray(): unknown[]; numCols: number; schema: { fields: { name: string }[] } }>;
-  close(): Promise<void>;
-}
-
 export class DuckDBIntegration {
   private db: DuckDBInstance | null = null;
   private conn: DuckDBConnection | null = null;
@@ -51,6 +54,7 @@ export class DuckDBIntegration {
     if (this.initPromise) return this.initPromise;
 
     this.initPromise = (async () => {
+      let worker: Worker | null = null;
       try {
         // Dynamic import using Function constructor to prevent Vite static analysis.
         // DuckDB is optional — this will fail gracefully if not installed.
@@ -62,7 +66,7 @@ export class DuckDBIntegration {
         if (!bundle.mainWorker) {
           throw new Error('DuckDB bundle missing mainWorker');
         }
-        const worker = new Worker(bundle.mainWorker);
+        worker = new Worker(bundle.mainWorker);
         this.db = new duckdb.AsyncDuckDB(new duckdb.ConsoleLogger(), worker);
         await this.db.instantiate(bundle.mainModule, bundle.pthreadWorker);
         this.conn = await this.db.connect();
@@ -73,6 +77,29 @@ export class DuckDBIntegration {
         this.initialized = true;
         console.log('[DuckDB] Initialization complete');
       } catch (error) {
+        // Clean up the partial init so a transient failure does not poison
+        // every future init() call (the cached initPromise would otherwise
+        // stay rejected forever) and the spawned Worker thread is not leaked.
+        try {
+          await this.conn?.close();
+        } catch (cleanupError) {
+          console.warn('[DuckDB] Could not close connection after failed initialization:', cleanupError);
+        }
+        try {
+          if (this.db) {
+            // AsyncDuckDB.terminate() also terminates its worker.
+            await this.db.terminate();
+          } else {
+            // Worker created but never attached to an AsyncDuckDB.
+            worker?.terminate();
+          }
+        } catch (cleanupError) {
+          console.warn('[DuckDB] Could not terminate worker after failed initialization:', cleanupError);
+        }
+        this.conn = null;
+        this.db = null;
+        this.initialized = false;
+        this.initPromise = null;
         throw new Error(`Failed to initialize DuckDB: ${error}`);
       }
     })();
@@ -112,260 +139,23 @@ export class DuckDBIntegration {
    * This approach works without Arrow dependencies and is more portable
    */
   private async registerTables(store: IfcDataStore): Promise<void> {
-    // conn is guaranteed non-null here — called only from init() after connect()
     const conn = this.conn!;
+    // @raw-entity-enumeration-ok SQL registration materializes the supplied parsed store once, without a mutation view
     console.log('[DuckDB] Registering tables from store with', store.entities.count, 'entities');
 
     // Create and populate entities table
-    await this.createEntitiesTable(store);
+    await registerEntitiesTable(conn, store);
 
     // Create and populate properties table
-    await this.createPropertiesTable(store);
+    await registerPropertiesTable(conn, store);
 
     // Create and populate quantities table
-    await this.createQuantitiesTable(store);
+    await registerQuantitiesTable(conn, store);
 
     // Create and populate relationships table
-    await this.createRelationshipsTable(store);
+    await registerRelationshipsTable(conn, store);
 
     console.log('[DuckDB] All tables registered successfully');
-  }
-
-  /**
-   * Create and populate entities table
-   */
-  private async createEntitiesTable(store: IfcDataStore): Promise<void> {
-    const conn = this.conn!;
-    // Create table
-    await conn.query(`
-      CREATE TABLE entities (
-        express_id INTEGER PRIMARY KEY,
-        global_id VARCHAR,
-        name VARCHAR,
-        description VARCHAR,
-        type VARCHAR,
-        object_type VARCHAR,
-        has_geometry BOOLEAN,
-        is_type BOOLEAN,
-        contained_in_storey INTEGER,
-        defined_by_type INTEGER
-      )
-    `);
-
-    const { entities, strings } = store;
-    const batchSize = 1000;
-
-    // Insert in batches for performance
-    for (let i = 0; i < entities.count; i += batchSize) {
-      const end = Math.min(i + batchSize, entities.count);
-      const values: string[] = [];
-
-      for (let j = i; j < end; j++) {
-        const expressId = entities.expressId[j];
-        const globalId = escapeSQL(strings.get(entities.globalId[j]));
-        const name = escapeSQL(strings.get(entities.name[j]));
-        const description = escapeSQL(strings.get(entities.description[j]));
-        const type = escapeSQL(IfcTypeEnumToString(entities.typeEnum[j]));
-        const objectType = escapeSQL(strings.get(entities.objectType[j]));
-        const hasGeometry = (entities.flags[j] & 1) !== 0;
-        const isType = (entities.flags[j] & 2) !== 0;
-        const containedInStorey = entities.containedInStorey[j] || 'NULL';
-        const definedByType = entities.definedByType[j] || 'NULL';
-
-        values.push(`(${expressId}, '${globalId}', '${name}', '${description}', '${type}', '${objectType}', ${hasGeometry}, ${isType}, ${containedInStorey}, ${definedByType})`);
-      }
-
-      if (values.length > 0) {
-        await conn.query(`INSERT INTO entities VALUES ${values.join(', ')}`);
-      }
-    }
-
-    console.log(`[DuckDB] Registered entities table with ${entities.count} rows`);
-  }
-
-  /**
-   * Create and populate properties table
-   */
-  private async createPropertiesTable(store: IfcDataStore): Promise<void> {
-    const conn = this.conn!;
-    await conn.query(`
-      CREATE TABLE properties (
-        entity_id INTEGER,
-        pset_name VARCHAR,
-        pset_global_id VARCHAR,
-        prop_name VARCHAR,
-        prop_type VARCHAR,
-        value_string VARCHAR,
-        value_real DOUBLE,
-        value_int INTEGER,
-        value_bool BOOLEAN
-      )
-    `);
-
-    const { properties, strings } = store;
-    const batchSize = 1000;
-
-    const propTypeNames: Record<number, string> = {
-      [PropertyValueType.String]: 'String',
-      [PropertyValueType.Real]: 'Real',
-      [PropertyValueType.Integer]: 'Integer',
-      [PropertyValueType.Boolean]: 'Boolean',
-      [PropertyValueType.Logical]: 'Logical',
-      [PropertyValueType.Label]: 'Label',
-      [PropertyValueType.Identifier]: 'Identifier',
-      [PropertyValueType.Text]: 'Text',
-      [PropertyValueType.Enum]: 'Enum',
-      [PropertyValueType.Reference]: 'Reference',
-      [PropertyValueType.List]: 'List',
-    };
-
-    for (let i = 0; i < properties.count; i += batchSize) {
-      const end = Math.min(i + batchSize, properties.count);
-      const values: string[] = [];
-
-      for (let j = i; j < end; j++) {
-        const entityId = properties.entityId[j];
-        const psetName = escapeSQL(strings.get(properties.psetName[j]));
-        const psetGlobalId = escapeSQL(strings.get(properties.psetGlobalId[j]));
-        const propName = escapeSQL(strings.get(properties.propName[j]));
-        const propType = propTypeNames[properties.propType[j]] || 'Unknown';
-
-        const valueStringIdx = properties.valueString[j];
-        const valueString = valueStringIdx >= 0 ? escapeSQL(strings.get(valueStringIdx)) : '';
-        const valueReal = isNaN(properties.valueReal[j]) ? 'NULL' : properties.valueReal[j];
-        const valueInt = properties.valueInt[j];
-        const valueBoolRaw = properties.valueBool[j];
-        const valueBool = valueBoolRaw === 255 ? 'NULL' : valueBoolRaw === 1 ? 'true' : 'false';
-
-        values.push(`(${entityId}, '${psetName}', '${psetGlobalId}', '${propName}', '${propType}', '${valueString}', ${valueReal}, ${valueInt}, ${valueBool})`);
-      }
-
-      if (values.length > 0) {
-        await conn.query(`INSERT INTO properties VALUES ${values.join(', ')}`);
-      }
-    }
-
-    console.log(`[DuckDB] Registered properties table with ${properties.count} rows`);
-  }
-
-  /**
-   * Create and populate quantities table
-   */
-  private async createQuantitiesTable(store: IfcDataStore): Promise<void> {
-    const conn = this.conn!;
-    await conn.query(`
-      CREATE TABLE quantities (
-        entity_id INTEGER,
-        qset_name VARCHAR,
-        quantity_name VARCHAR,
-        quantity_type VARCHAR,
-        value DOUBLE,
-        formula VARCHAR
-      )
-    `);
-
-    const { quantities, strings } = store;
-    const batchSize = 1000;
-
-    const quantTypeNames: Record<number, string> = {
-      [QuantityType.Length]: 'Length',
-      [QuantityType.Area]: 'Area',
-      [QuantityType.Volume]: 'Volume',
-      [QuantityType.Count]: 'Count',
-      [QuantityType.Weight]: 'Weight',
-      [QuantityType.Time]: 'Time',
-    };
-
-    for (let i = 0; i < quantities.count; i += batchSize) {
-      const end = Math.min(i + batchSize, quantities.count);
-      const values: string[] = [];
-
-      for (let j = i; j < end; j++) {
-        const entityId = quantities.entityId[j];
-        const qsetName = escapeSQL(strings.get(quantities.qsetName[j]));
-        const quantityName = escapeSQL(strings.get(quantities.quantityName[j]));
-        const quantityType = quantTypeNames[quantities.quantityType[j]] || 'Unknown';
-        const value = quantities.value[j];
-        const formulaIdx = quantities.formula[j];
-        const formula = formulaIdx > 0 ? escapeSQL(strings.get(formulaIdx)) : '';
-
-        values.push(`(${entityId}, '${qsetName}', '${quantityName}', '${quantityType}', ${value}, '${formula}')`);
-      }
-
-      if (values.length > 0) {
-        await conn.query(`INSERT INTO quantities VALUES ${values.join(', ')}`);
-      }
-    }
-
-    console.log(`[DuckDB] Registered quantities table with ${quantities.count} rows`);
-  }
-
-  /**
-   * Create and populate relationships table
-   */
-  private async createRelationshipsTable(store: IfcDataStore): Promise<void> {
-    const conn = this.conn!;
-    await conn.query(`
-      CREATE TABLE relationships (
-        source_id INTEGER,
-        target_id INTEGER,
-        rel_type VARCHAR,
-        rel_id INTEGER
-      )
-    `);
-
-    const { relationships } = store;
-    const edges = relationships.forward;
-    const batchSize = 1000;
-
-    const relTypeNames: Record<number, string> = {
-      [RelationshipType.ContainsElements]: 'ContainsElements',
-      [RelationshipType.Aggregates]: 'Aggregates',
-      [RelationshipType.DefinesByProperties]: 'DefinesByProperties',
-      [RelationshipType.DefinesByType]: 'DefinesByType',
-      [RelationshipType.AssociatesMaterial]: 'AssociatesMaterial',
-      [RelationshipType.AssociatesClassification]: 'AssociatesClassification',
-      [RelationshipType.VoidsElement]: 'VoidsElement',
-      [RelationshipType.FillsElement]: 'FillsElement',
-      [RelationshipType.ConnectsPathElements]: 'ConnectsPathElements',
-      [RelationshipType.ConnectsElements]: 'ConnectsElements',
-      [RelationshipType.SpaceBoundary]: 'SpaceBoundary',
-      [RelationshipType.AssignsToGroup]: 'AssignsToGroup',
-      [RelationshipType.AssignsToProduct]: 'AssignsToProduct',
-      [RelationshipType.ReferencedInSpatialStructure]: 'ReferencedInSpatialStructure',
-    };
-
-    // Flatten CSR format to rows
-    const rows: { sourceId: number; targetId: number; relType: string; relId: number }[] = [];
-
-    for (const [sourceId, offset] of edges.offsets) {
-      const count = edges.counts.get(sourceId) || 0;
-      for (let i = offset; i < offset + count; i++) {
-        rows.push({
-          sourceId,
-          targetId: edges.edgeTargets[i],
-          relType: relTypeNames[edges.edgeTypes[i]] || 'Unknown',
-          relId: edges.edgeRelIds[i],
-        });
-      }
-    }
-
-    // Insert in batches
-    for (let i = 0; i < rows.length; i += batchSize) {
-      const end = Math.min(i + batchSize, rows.length);
-      const values: string[] = [];
-
-      for (let j = i; j < end; j++) {
-        const row = rows[j];
-        values.push(`(${row.sourceId}, ${row.targetId}, '${row.relType}', ${row.relId})`);
-      }
-
-      if (values.length > 0) {
-        await conn.query(`INSERT INTO relationships VALUES ${values.join(', ')}`);
-      }
-    }
-
-    console.log(`[DuckDB] Registered relationships table with ${rows.length} rows`);
   }
 
   /**
@@ -466,15 +256,4 @@ export class DuckDBIntegration {
     this.initialized = false;
     this.initPromise = null;
   }
-}
-
-/**
- * Escape a string for SQL (prevent SQL injection)
- */
-function escapeSQL(value: string | null | undefined): string {
-  if (value === null || value === undefined) {
-    return '';
-  }
-  // Replace single quotes with two single quotes (SQL escape)
-  return value.replace(/'/g, "''");
 }

@@ -1,3 +1,7 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
 export {} // module boundary (stripped by transpiler)
 
 // ── MEP Equipment Schedule ──────────────────────────────────────────────
@@ -149,7 +153,7 @@ const palette = [
 ]
 const batches: Array<{ entities: BimEntity[]; color: string }> = []
 let colorIdx = 0
-for (const [type, entities] of Object.entries(byType).sort((a, b) => b[1].length - a[1].length)) {
+for (const [, entities] of Object.entries(byType).sort((a, b) => b[1].length - a[1].length)) {
   batches.push({ entities, color: palette[colorIdx % palette.length] })
   colorIdx++
 }

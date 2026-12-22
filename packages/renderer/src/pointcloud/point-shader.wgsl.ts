@@ -22,10 +22,20 @@
  * Round shape: fragment discards corners outside the unit disc, so
  * splats render as circles (not squares) at any size > ~3 px.
  */
+import { relativeToEyeWgsl } from '../shaders/relative-to-eye.wgsl.js';
+import { extraClipWgsl } from '../extra-clip-planes.js';
+
+import { colorTransferWgsl } from '../shaders/color-transfer.wgsl.js';
+
 export const pointShaderSource = `
+    ${colorTransferWgsl}
+    ${relativeToEyeWgsl}
+    ${extraClipWgsl}
     struct PointUniforms {
       viewProj: mat4x4<f32>,
       model: mat4x4<f32>,
+      drawableDeltaHigh: vec4<f32>,
+      drawableDeltaLow: vec4<f32>,
       colorOverride: vec4<f32>,
       // x = colorMode, y = pointSizePx, z = heightMin, w = heightMax
       colorModeAndExtras: vec4<f32>,
@@ -33,8 +43,24 @@ export const pointShaderSource = `
       sizing: vec4<f32>,
       sectionPlane: vec4<f32>,
       // x = assetExpressId (federation-aware globalId), y = sectionEnabled,
-      // z = roundShape, w = unused
+      // z = roundShape, w = reserved (was the 32-bit class mask before
+      // classMask below took over the full 0..255 LAS range, #1783)
       flags: vec4<u32>,
+      // x = previewStride (1 = render every point, N = render every
+      // Nth instance — used by the section-plane drag preview path).
+      // yzw reserved for future per-frame state.
+      extras: vec4<u32>,
+      // x = deviation centerOffset (m), y = deviation halfRange (m).
+      // Used by colorMode 5 (BIM↔scan deviation heatmap).
+      deviationRange: vec4<f32>,
+      // 256-bit LAS class-visibility bitmask packed as 8 u32 words
+      // (two vec4s). Bit (i % 32) of word (i / 32) set → class i shown.
+      classMask: array<vec4<u32>, 2>,
+      // Eye-relative crop bounds; flags.w enables this branch.
+      cropBoxMin: vec4<f32>,
+      cropBoxMax: vec4<f32>,
+      // Cutting planes beyond sectionPlane (#7545), eye-relative like it.
+      extraClip: ExtraClip,
     }
     @binding(0) @group(0) var<uniform> uniforms: PointUniforms;
 
@@ -43,6 +69,11 @@ export const pointShaderSource = `
       @location(1) rgbAndClass: vec4<f32>,   // unorm8x4 → 0..1 each
       @location(2) intensityPacked: u32,     // low 16 bits = intensity
       @location(3) entityId: u32,
+      // BIM↔scan signed distance, populated by the deviation compute
+      // pass. Zero when the user hasn't computed yet (or when no
+      // mesh is loaded). Bound from a separate vertex buffer so the
+      // existing 24-byte-per-point layout stays unchanged.
+      @location(4) deviation: f32,
     }
 
     struct VertexOutput {
@@ -76,6 +107,23 @@ export const pointShaderSource = `
       }
     }
 
+    // Diverging blue → white → red ramp for the BIM↔scan deviation
+    // heatmap. t is in [-1, 1] where −1 = scan-far on the negative
+    // side of the surface, 0 = exactly on surface, +1 = scan-far on
+    // the positive (outward-normal) side. Negative side (typically
+    // "inside" / "before" the wall) is blue; positive ("outside" /
+    // "past" the wall) is red.
+    fn deviation_ramp(t: f32) -> vec3<f32> {
+      let s = clamp(t, -1.0, 1.0);
+      if (s < 0.0) {
+        // Cool side: deep blue → white as |t| → 0.
+        let k = s + 1.0;       // [-1..0] → [0..1]
+        return mix(vec3<f32>(0.10, 0.30, 0.85), vec3<f32>(0.95, 0.95, 0.95), k);
+      }
+      // Warm side: white → red as t → 1.
+      return mix(vec3<f32>(0.95, 0.95, 0.95), vec3<f32>(0.85, 0.20, 0.10), s);
+    }
+
     fn height_ramp(t: f32) -> vec3<f32> {
       let s = clamp(t, 0.0, 1.0);
       if (s < 0.25) {
@@ -94,7 +142,27 @@ export const pointShaderSource = `
     }
 
     @vertex
-    fn vs_main(input: VertexInput, @builtin(vertex_index) vId: u32) -> VertexOutput {
+    fn vs_main(
+      input: VertexInput,
+      @builtin(vertex_index) vId: u32,
+      @builtin(instance_index) iId: u32,
+    ) -> VertexOutput {
+      // Preview-density stride cull. UI sets extras.x to e.g. 4
+      // while the user drags a section-plane slider so we render
+      // every 4th point and the drag stays responsive on huge scans.
+      // stride <= 1 is the no-op default.
+      let stride = max(1u, uniforms.extras.x);
+      if (stride > 1u && (iId % stride) != 0u) {
+        var skipped: VertexOutput;
+        // Push behind the near plane so the rasteriser drops it.
+        skipped.position = vec4<f32>(0.0, 0.0, -2.0, 1.0);
+        skipped.color = vec4<f32>(0.0);
+        skipped.worldPos = vec3<f32>(0.0);
+        skipped.entityId = 0u;
+        skipped.quadUv = vec2<f32>(0.0);
+        return skipped;
+      }
+
       // Quad corners (two triangles, CCW) in unit disc coords:
       //   tri 1: (-1,-1)(1,-1)(1,1)
       //   tri 2: (-1,-1)(1, 1)(-1,1)
@@ -108,8 +176,15 @@ export const pointShaderSource = `
       );
       let corner = corners[vId];
 
-      let worldPos4 = uniforms.model * vec4<f32>(input.position, 1.0);
-      var clipPos = uniforms.viewProj * worldPos4;
+      let localWorld = (uniforms.model * vec4<f32>(input.position, 1.0)).xyz;
+      // The CPU forms this delta in f64, then splits it. Never subtract two
+      // independently rounded map-grid origins in the point shader.
+      let drawable = RteDrawableUniform(
+        uniforms.drawableDeltaHigh,
+        uniforms.drawableDeltaLow,
+      );
+      let worldPos = rteWorldPosition(localWorld, drawable).xyz;
+      var clipPos = uniforms.viewProj * vec4<f32>(worldPos, 1.0);
 
       // Compute splat half-extent in pixels for the active size mode.
       let sizeMode = u32(uniforms.sizing.x);
@@ -127,7 +202,7 @@ export const pointShaderSource = `
       } else {
         // Project a world-radius offset to clip space, take pixel delta.
         // worldRadius is already a radius — no /2 needed here.
-        let edgePos = uniforms.viewProj * (worldPos4 + vec4<f32>(worldRadius, 0.0, 0.0, 0.0));
+        let edgePos = uniforms.viewProj * vec4<f32>(worldPos + vec3<f32>(worldRadius, 0.0, 0.0), 1.0);
         let centerNdcX = clipPos.x / max(abs(clipPos.w), 1e-6);
         let edgeNdcX = edgePos.x / max(abs(edgePos.w), 1e-6);
         let projectedPx = abs(edgeNdcX - centerNdcX) * 0.5 * viewport.x;
@@ -148,8 +223,25 @@ export const pointShaderSource = `
       let mode = u32(uniforms.colorModeAndExtras.x);
       let intensity01 = f32(input.intensityPacked & 0xffffu) / 65535.0;
       let classId = u32(round(input.rgbAndClass.a * 255.0));
+
+      // Per-class visibility — classMask is a 256-bit mask covering
+      // every LAS classification code, including user-defined 64..255
+      // (#1783). Hidden classes get pushed behind the near plane via a
+      // degenerate clipPos so they're culled before rasterisation;
+      // cheaper than fragment-stage discard.
+      let maskWordIdx = classId >> 5u;  // classId is 0..255 → word 0..7
+      let maskWord = uniforms.classMask[maskWordIdx >> 2u][maskWordIdx & 3u];
+      if (((maskWord >> (classId & 31u)) & 1u) == 0u) {
+        var output: VertexOutput;
+        output.position = vec4<f32>(0.0, 0.0, -2.0, 1.0);  // outside [0,1] reverse-Z → culled
+        output.color = vec4<f32>(0.0);
+        output.worldPos = vec3<f32>(0.0);
+        output.entityId = 0u;
+        output.quadUv = vec2<f32>(0.0);
+        return output;
+      }
       let heightT =
-        (worldPos4.y - uniforms.colorModeAndExtras.z) /
+        (worldPos.y - uniforms.colorModeAndExtras.z) /
         max(1e-6, uniforms.colorModeAndExtras.w - uniforms.colorModeAndExtras.z);
 
       var rgb: vec3<f32>;
@@ -159,13 +251,22 @@ export const pointShaderSource = `
         case 2u: { rgb = vec3<f32>(intensity01, intensity01, intensity01); }
         case 3u: { rgb = height_ramp(heightT); }
         case 4u: { rgb = uniforms.colorOverride.rgb; }
+        case 5u: {
+          // Deviation: shift by centerOffset so a non-zero baseline
+          // can be re-zeroed (handy when a scan has a global offset
+          // from the model). halfRange = 0 falls through to white.
+          let center = uniforms.deviationRange.x;
+          let half = max(uniforms.deviationRange.y, 1e-6);
+          let dt = (input.deviation - center) / half;
+          rgb = deviation_ramp(dt);
+        }
         default: { rgb = input.rgbAndClass.rgb; }
       }
 
       var output: VertexOutput;
       output.position = clipPos;
       output.color = vec4<f32>(rgb, 1.0);
-      output.worldPos = worldPos4.xyz;
+      output.worldPos = worldPos;
       output.entityId = input.entityId;
       output.quadUv = corner;
       return output;
@@ -193,8 +294,21 @@ export const pointShaderSource = `
         }
       }
 
+      if (extraClipClipped(uniforms.extraClip, input.worldPos)) {
+        discard;
+      }
+
+      if (uniforms.flags.w == 1u) {
+        if (any(input.worldPos < uniforms.cropBoxMin.xyz) || any(input.worldPos > uniforms.cropBoxMax.xyz)) {
+          discard;
+        }
+      }
+
       var output: FragmentOutput;
       output.color = input.color;
+      if (rasterSceneLinear) {
+        output.color = vec4f(srgbToLinear(input.color.rgb), input.color.a);
+      }
       // Prefer the asset-level expressId from the uniform when it's set
       // (federation needs to relabel post-stream, so we can't rely on
       // the per-vertex attribute that was baked at upload time).

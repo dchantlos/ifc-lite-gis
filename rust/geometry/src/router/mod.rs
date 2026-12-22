@@ -2,204 +2,266 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Geometry Router - Dynamic dispatch to geometry processors
+//! Geometry routing: [`RouterConfig`], caches and processor selection.
 //!
-//! Routes IFC representation entities to appropriate processors based on type.
+//! Walks, controllers and frames: `docs/architecture/geometry-pipeline.md`.
 
+pub(crate) mod annotation;
+mod annotation_polygon;
+mod annotation_style;
 mod caching;
-mod clipping;
-mod layers;
-mod processing;
-mod transforms;
-mod voids;
-mod voids_2d;
+mod brep_signatures;
+mod config;
+mod content_hash;
+pub(crate) mod diagnostics;
+mod diagnostics_recording;
+mod diagnostics_checked;
+pub(crate) mod frame_parts;
+pub(crate) mod instancing;
+pub(crate) mod item_cache_program;
+mod item_dedup_cache;
+pub(crate) mod layers;
+mod mapped_cache_ownership;
+pub(crate) mod mapped_item;
+pub(crate) mod processing;
+mod processor;
+mod product_admission;
+mod rtc_offset;
+pub(crate) mod structural;
+pub(crate) mod textured;
+mod topology_bounds;
+mod unit_admission;
+pub(crate) mod transforms;
+pub(crate) mod voids;
+pub use crate::representation::meshed_representations;
+pub(super) use crate::representation::{effective_element_rep_type, effective_rep_type, is_body_representation};
+pub use brep_signatures::SharedBrepSignatureCache;
+pub use config::RouterConfig;
+pub use content_hash::FACETED_BREP_DEDUP_FACE_LIMIT;
+pub(crate) use diagnostics::ClassificationKind;
+pub use diagnostics::{
+    aggregate_diagnostics, count_attributed_products, format_unsupported_breakdown, ClassificationStats,
+    BudgetRefusal, ClassificationSummary, GeometryDiagnostics, HostOpeningDiagnostic, OpeningDiagnostic, OpeningKindDiag, ReasonCount,
+    HostBbox, RectFastSummary, WorstHost, GEOMETRY_DIAGNOSTICS_SCHEMA_VERSION, UNATTRIBUTED_PRODUCT_ID,
+};
+pub use item_dedup_cache::{ItemDedupCache, ItemDedupCacheState};
+pub use mapped_cache_ownership::AccountedMappedItemCache;
+pub use processor::GeometryProcessor;
+pub use transforms::local_frame_set_enabled_override;
+pub use voids::{take_bool2d_stats, take_prism_defers, take_prism_stats, RectParam};
 
 #[cfg(test)]
 mod tests;
 
 use crate::material_layer_index::MaterialLayerIndex;
-use crate::processors::{
-    AdvancedBrepProcessor, BooleanClippingProcessor, ExtrudedAreaSolidProcessor,
-    FaceBasedSurfaceModelProcessor, FacetedBrepProcessor, MappedItemProcessor,
-    PolygonalFaceSetProcessor, RevolvedAreaSolidProcessor, ShellBasedSurfaceModelProcessor,
-    SweptDiskSolidProcessor, TriangulatedFaceSetProcessor,
-};
-use crate::{Mesh, Result};
+use diagnostics_checked::CsgScopeState;
+mod processor_registry;
+mod construction;
+mod dedup;
+mod setup;
+mod registration;
+pub(crate) use processor_registry::{builtin_family, builtin_processor, ProcessorOrigin};
+pub use processor_registry::ConstructionFamily;
+use processor_registry::ProcessorRegistry;
+use crate::{BoolFailure, Mesh, Result};
 use ifc_lite_core::{DecodedEntity, EntityDecoder, IfcSchema, IfcType};
 use nalgebra::Matrix4;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-/// Geometry processor trait
-/// Each processor handles one type of IFC representation
-pub trait GeometryProcessor {
-    /// Process entity into mesh
-    fn process(
-        &self,
-        entity: &DecodedEntity,
-        decoder: &mut EntityDecoder,
-        schema: &IfcSchema,
-    ) -> Result<Mesh>;
+/// Test/env override for [`GeometryRouter::build_dedup_extra_enabled`]:
+/// -1 = env default, 0 = forced off, 1 = forced on.
+static DEDUP_EXTRA_OVERRIDE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
 
-    /// Get supported IFC types
-    fn supported_types(&self) -> Vec<IfcType>;
-}
+/// Shared `IfcMappedItem` source cache: maps an `IfcRepresentationMap` express id
+/// to its SOURCE-coordinate (pre-`MappingTarget`, pre-placement, colour-free) item
+/// mesh. Build ONE per loaded model with
+/// [`GeometryRouter::new_mapped_item_cache`] and inject it into every per-element /
+/// per-batch router via [`GeometryRouter::enable_shared_mapped_item_cache`], so a
+/// source shared by many owning elements is meshed ONCE model-wide instead of once
+/// per element (a fresh router is built per element, so the per-router RefCell
+/// `mapped_item_cache` only dedups WITHIN one element — #1623). The value is the
+/// same source-coords mesh the RefCell would store; the per-occurrence
+/// `MappingTarget` transform + `instance_meta` are applied by the caller AFTER the
+/// lookup, so a cross-router cache hit is byte-identical to a fresh build.
+///
+/// `Arc<Mutex<_>>` so ONE cache outlives any single router (mirrors
+/// [`ItemDedupCache`]). The key is the source express id, stable per model; all
+/// routers in one pass share the same `unit_scale` / `tessellation_quality` / RTC
+/// (baked into the source mesh), so keying by id alone is sufficient within a pass
+/// — the wasm session drops this cache on a content swap AND on a
+/// `setTessellationQuality` change (which invalidates source-coord tessellation),
+/// exactly as the router's own `set_tessellation_quality` clears the RefCell.
+pub type SharedMappedItemCache = Arc<Mutex<FxHashMap<u32, Arc<Mesh>>>>;
+
+/// #1623 Phase 2 "don't-bake" instancing plan: `IfcRepresentationMap` express id ⇒
+/// `(occurrence_count, template_item_id)`, where `template_item_id` is the SMALLEST
+/// `IfcMappedItem` express id referencing that source (a deterministic, race-free
+/// choice of which occurrence materializes its geometry as the shared template).
+/// Only sources with `occurrence_count >= 2` appear. Built ONCE from the file scan
+/// and injected into every per-element / per-batch router via
+/// [`GeometryRouter::enable_output_instancing`]. When a mapped item's source is in
+/// this plan AND the occurrence is a single-solid ordinary product, the
+/// NON-template occurrences skip the per-occurrence vertex bake and emit an
+/// instance-only placeholder (empty geometry carrying [`crate::mesh::InstanceMeta`])
+/// instead of a full materialized mesh — the ~29s / 43M-vertex materialize this
+/// phase kills. `None` ⇒ every occurrence materializes (historical flat output,
+/// byte-identical); exporters and the determinism harness never arm it.
+pub type MappedInstancePlan = Arc<FxHashMap<u32, (u32, u32)>>;
 
 /// Geometry router - routes entities to processors
 pub struct GeometryRouter {
-    schema: IfcSchema,
-    processors: HashMap<IfcType, Arc<dyn GeometryProcessor>>,
+    schema: &'static IfcSchema,
+    processors: ProcessorRegistry,
     /// Cache for IfcRepresentationMap source geometry (MappedItem instancing)
-    /// Key: RepresentationMap entity ID, Value: Processed mesh
+    /// Key: RepresentationMap entity ID, Value: Processed mesh.
+    ///
+    /// Per-router FALLBACK used when no [`SharedMappedItemCache`] is injected
+    /// (native single-shot / non-streaming callers, tests). A fresh router is
+    /// built per element, so this only dedups mapped sources WITHIN one element;
+    /// the shared cache below promotes reuse to model-wide (#1623).
     mapped_item_cache: RefCell<FxHashMap<u32, Arc<Mesh>>>,
-    /// Cache for FacetedBrep geometry (batch processed)
-    /// Key: FacetedBrep entity ID, Value: Processed mesh
-    /// Uses Box to avoid copying large meshes, entries are taken (removed) when used
-    faceted_brep_cache: RefCell<FxHashMap<u32, Mesh>>,
-    /// Cache for geometry deduplication by content hash
-    /// Buildings with repeated floors have 99% identical geometry
-    /// Key: Hash of mesh content, Value: Processed mesh
+    /// SHARED `IfcMappedItem` source cache (#1623). When present, takes precedence
+    /// over the per-router `mapped_item_cache` so a source shared by many owning
+    /// elements is meshed ONCE model-wide (the per-router RefCell above resets per
+    /// element). Keyed by `IfcRepresentationMap` id ⇒ SOURCE-coords mesh; the
+    /// per-occurrence `MappingTarget` transform + `instance_meta` are applied AFTER
+    /// the lookup, so a cross-router hit is byte-identical to a fresh build. The
+    /// lock is held only for a map get/clone (hit) or insert (miss) — the source
+    /// meshing (which nests faceted-brep's rayon `par_iter`) runs OUTSIDE the
+    /// lock, so it is never held across a nested join (#1587). `None` ⇒ fallback.
+    shared_mapped_item_cache: Option<SharedMappedItemCache>,
+    /// Admission owner for `shared_mapped_item_cache` under bounded execution;
+    /// a plain shared cache is refused as unsupported coverage there.
+    accounted_mapped_cache: Option<AccountedMappedItemCache>,
+    /// Publishing accounts retained by this router's local caches.
+    mapped_cache_accounts: RefCell<Vec<crate::resource::ExecutionAccount>>,
+    /// Cache for geometry deduplication by content hash (buildings with
+    /// repeated floors have 99% identical geometry). Key: mesh-content hash.
     geometry_hash_cache: RefCell<FxHashMap<u64, Arc<Mesh>>>,
-    /// Unit scale factor (e.g., 0.001 for millimeters -> meters)
-    /// Applied to all mesh positions after processing
-    unit_scale: f64,
-    /// RTC (Relative-to-Center) offset for handling large coordinates
-    /// Subtracted from all world positions in f64 before converting to f32
-    /// This preserves precision for georeferenced models (e.g., Swiss UTM)
-    rtc_offset: (f64, f64, f64),
+    /// SHARED content-dedup of LOCAL (pre-placement, void-free) representation-ITEM
+    /// meshes, keyed by a 128-bit structural hash of the item subtree
+    /// (`content_hash::item_signature`). Skips the meshing + CSG for byte-identical
+    /// geometry the exporter failed to share via `IfcMappedItem` (Tekla connection
+    /// plates/bolts). The cached mesh is COLOUR-FREE; the per-instance
+    /// `geometry_id` (colour/palette/texture), voids and placement are applied by
+    /// the caller, so reuse never changes an instance's appearance.
+    ///
+    /// Shared by native and wasm routers. Lock only for lookup/insert, never for builds.
+    item_dedup_cache: Option<ItemDedupCache>,
+    /// Generic recursive hashes stay local: depth/cycle context may differ.
+    content_sig_memo: RefCell<FxHashMap<u32, u128>>,
+    shape_keys: RefCell<Option<Box<caching::ShapeKeys>>>,
+    shared_brep_signatures: Option<SharedBrepSignatureCache>,
+    /// Content-hash refs refused above `u32::MAX` (#3421/#3752); diagnostic only.
+    content_hash_oversized_ref_drops: RefCell<usize>,
+    /// The length unit was refused (#7678): nothing is meshed (`unit_admission`).
+    length_unit_refused: bool,
+    /// How this router meshes: scale, RTC, quality, local frame, small-cut
+    /// skip and the batch-local template mode (see [`RouterConfig`]).
+    config: RouterConfig,
+    /// See [`Self::set_reference_openings`].
+    reference_openings: bool,
     /// Material-layer buildup index. When set, `process_element_with_submeshes`
     /// and `process_element_with_submeshes_and_voids` first attempt to slice
     /// single-solid elements by their `IfcMaterialLayerSetUsage` buildup.
     material_layer_index: Option<Arc<MaterialLayerIndex>>,
+    /// The frame a voided host is being cut in (`transforms::cut_frame`).
+    cut_frame: transforms::cut_frame::CutFrameSlot,
+    #[cfg(not(target_arch = "wasm32"))] cut_cache: Option<voids::cut_cache::RouterCutCache>,
+    /// Boolean / CSG failures attributed by IFC product express ID. Populated
+    /// by the void-subtraction path (`apply_void_context`) when the BSP
+    /// kernel falls back to the un-cut host. Drainable via
+    /// [`Self::take_csg_failures`].
+    csg_failures: RefCell<FxHashMap<u32, Vec<BoolFailure>>>,
+    /// Stopped-product evidence, available only to an explicit diagnostic drain.
+    stopped_csg_failures: RefCell<FxHashMap<u32, Vec<BoolFailure>>>,
+    csg_scope: CsgScopeState,
+    /// Cumulative counters for opening classification (T1.1 / classifier fix
+    /// diagnostic). Tracks how many openings went through each branch of
+    /// `program::openings::classify` so a maintainer can verify the fix is firing on
+    /// real models. Drainable via [`Self::take_classification_stats`].
+    classification_stats: RefCell<ClassificationStats>,
+    /// Per-host opening diagnostic, keyed by host product express ID.
+    /// Captures everything the geometry pipeline knows about each host's
+    /// openings so a maintainer can answer "why didn't this wall's window
+    /// get cut?" from a console log alone. Drainable via
+    /// [`Self::take_host_opening_diagnostics`].
+    host_opening_diagnostics: RefCell<FxHashMap<u32, HostOpeningDiagnostic>>,
+    unchanged_rectangular_cuts: RefCell<FxHashMap<u32, bool>>,
+    /// REQUEST-LOCAL rect_fast fast-path engagement counters. Accumulated per-cut
+    /// by [`Self::record_rect_fast`] into THIS router (not a process-global), so a
+    /// native server running concurrent geometry passes — each with its own router
+    /// — gets isolated per-load `rectFast` diagnostics. Drainable via
+    /// [`Self::take_rect_fast_stats`]; the wasm batch path drains its one router,
+    /// the native path drains each per-element router and sums.
+    rect_fast_stats: RefCell<crate::rect_fast::RectFastStats>,
+    /// Diagnostic (#563): per-element outcome of layered-wall slicing — why a
+    /// sliceable wall did or didn't split into per-layer sub-meshes. Drained by
+    /// the wasm layer per batch and logged to the browser console (the geometry
+    /// crate can't `web_sys`). Drainable via [`Self::take_layer_slice_diag`].
+    layer_slice_diag: RefCell<Vec<(u32, &'static str)>>,
+    /// Host product express IDs that a void subtraction fully CONSUMED — its
+    /// openings together cover the whole host, so the correct result is an
+    /// empty mesh. Without this flag the empty mesh reads as a failed cut
+    /// and the element pipeline falls back to the un-cut host, re-rendering a
+    /// spurious solid. Queried via [`Self::host_consumed_by_void`].
+    voids_consumed_hosts: RefCell<FxHashSet<u32>>,
+    /// #1623 Phase 2 don't-bake plan (see [`MappedInstancePlan`]). `None` (default)
+    /// ⇒ every mapped-item occurrence materializes a full mesh, byte-identical to
+    /// the historical flat path. When armed, single-solid ordinary occurrences of a
+    /// repeated `IfcRepresentationMap` skip the per-occurrence vertex bake and emit
+    /// an instance-only placeholder instead. Scoped to this router (one per loaded
+    /// build), like [`RouterConfig::skip_small_cuts`].
+    output_instancing_plan: Option<MappedInstancePlan>,
+    /// #858 don't-bake exclusion: geometry-item ids of mapped SOURCES whose single
+    /// solid carries an `IfcIndexedColourMap` (per-triangle palette). Such a source
+    /// must NOT don't-bake — the flat path splits it into one mesh per palette group
+    /// (`split_mesh_by_indexed_colour`), but an instance placeholder resolves ONE
+    /// colour, collapsing the palette. Armed alongside the plan; when a candidate's
+    /// single-solid id is in this set the router routes it to the normal flat
+    /// materialize (byte-identical to instancing-off). `None`/empty ⇒ no exclusion.
+    indexed_colour_split_ids: Option<Arc<FxHashSet<u32>>>,
+    /// Set per element by the producer while it meshes an element whose
+    /// triangle order is load-bearing (a face set with an `IfcIndexedColourMap`
+    /// is split by triangle index, #858). Source hygiene then stays index-only,
+    /// because the #5313 T-junction repair reorders and re-counts triangles.
+    preserve_triangle_order: std::cell::Cell<bool>,
+    /// #1623 Phase 3 (batch-local mode only): the `IfcRepresentationMap` source ids
+    /// this router has already materialized as a batch-local template. The first
+    /// occurrence of a source inserts its id (materializes); later occurrences see
+    /// the id present and don't-bake. Reset implicitly per batch — a fresh router is
+    /// built per `produce_batch`. Unused (stays empty) in the native global mode.
+    instanced_sources_materialized: RefCell<FxHashSet<u32>>,
+    unsupported: RefCell<diagnostics::UnsupportedItemState>, // dropped items by `IfcType` + per-source bookkeeping
+    /// Instance + configuration generation checked by pending item programs.
+    execution_owner: ifc_lite_core::execution_owner::ExecutionOwner,
 }
 
 impl GeometryRouter {
-    /// Create new router with default processors
-    pub fn new() -> Self {
-        let schema = IfcSchema::new();
-        let schema_clone = schema.clone();
-        let mut router = Self {
-            schema,
-            processors: HashMap::new(),
-            mapped_item_cache: RefCell::new(FxHashMap::default()),
-            faceted_brep_cache: RefCell::new(FxHashMap::default()),
-            geometry_hash_cache: RefCell::new(FxHashMap::default()),
-            unit_scale: 1.0,             // Default to base meters
-            rtc_offset: (0.0, 0.0, 0.0), // Default to no offset
-            material_layer_index: None,
-        };
-
-        // Register default P0 processors
-        router.register(Box::new(ExtrudedAreaSolidProcessor::new(
-            schema_clone.clone(),
-        )));
-        router.register(Box::new(TriangulatedFaceSetProcessor::new()));
-        router.register(Box::new(PolygonalFaceSetProcessor::new()));
-        router.register(Box::new(MappedItemProcessor::new()));
-        router.register(Box::new(FacetedBrepProcessor::new()));
-        router.register(Box::new(BooleanClippingProcessor::new()));
-        router.register(Box::new(SweptDiskSolidProcessor::new(schema_clone.clone())));
-        router.register(Box::new(RevolvedAreaSolidProcessor::new(
-            schema_clone.clone(),
-        )));
-        router.register(Box::new(AdvancedBrepProcessor::new()));
-        router.register(Box::new(ShellBasedSurfaceModelProcessor::new()));
-        router.register(Box::new(FaceBasedSurfaceModelProcessor::new()));
-
-        router
-    }
-
-    /// Create router and extract unit scale from IFC file
-    /// Automatically finds IFCPROJECT and extracts length unit conversion
-    pub fn with_units(content: &str, decoder: &mut EntityDecoder) -> Self {
-        let mut scanner = ifc_lite_core::EntityScanner::new(content);
-        let mut scale = 1.0;
-
-        // Scan through file to find IFCPROJECT
-        while let Some((id, type_name, _, _)) = scanner.next_entity() {
-            if type_name == "IFCPROJECT" {
-                if let Ok(s) = ifc_lite_core::extract_length_unit_scale(decoder, id) {
-                    scale = s;
-                }
-                break;
-            }
-        }
-
-        Self::with_scale(scale)
-    }
-
-    /// Create router with unit scale extracted from IFC file AND RTC offset for large coordinates
-    /// This is the recommended method for georeferenced models (Swiss UTM, etc.)
-    ///
-    /// # Arguments
-    /// * `content` - IFC file content
-    /// * `decoder` - Entity decoder
-    /// * `rtc_offset` - RTC offset to subtract from world coordinates (typically model centroid)
-    pub fn with_units_and_rtc(
-        content: &str,
-        decoder: &mut ifc_lite_core::EntityDecoder,
-        rtc_offset: (f64, f64, f64),
-    ) -> Self {
-        let mut scanner = ifc_lite_core::EntityScanner::new(content);
-        let mut scale = 1.0;
-
-        // Scan through file to find IFCPROJECT
-        while let Some((id, type_name, _, _)) = scanner.next_entity() {
-            if type_name == "IFCPROJECT" {
-                if let Ok(s) = ifc_lite_core::extract_length_unit_scale(decoder, id) {
-                    scale = s;
-                }
-                break;
-            }
-        }
-
-        Self::with_scale_and_rtc(scale, rtc_offset)
-    }
-
-    /// Create router with pre-calculated unit scale
-    pub fn with_scale(unit_scale: f64) -> Self {
-        let mut router = Self::new();
-        router.unit_scale = unit_scale;
-        router
-    }
-
-    /// Create router with RTC offset for large coordinate handling
-    /// Use this for georeferenced models (e.g., Swiss UTM coordinates)
-    pub fn with_rtc(rtc_offset: (f64, f64, f64)) -> Self {
-        let mut router = Self::new();
-        router.rtc_offset = rtc_offset;
-        router
-    }
-
-    /// Create router with both unit scale and RTC offset
-    pub fn with_scale_and_rtc(unit_scale: f64, rtc_offset: (f64, f64, f64)) -> Self {
-        let mut router = Self::new();
-        router.unit_scale = unit_scale;
-        router.rtc_offset = rtc_offset;
-        router
-    }
-
     /// Set the RTC offset for large coordinate handling
     pub fn set_rtc_offset(&mut self, offset: (f64, f64, f64)) {
-        self.rtc_offset = offset;
+        self.execution_owner.changed();
+        self.config.rtc_offset = offset;
     }
 
-    /// Get the current RTC offset
+    /// Get the current RTC offset. Zero while a voided host is cut in its
+    /// root frame, which applies the offset afterwards (`transforms::cut_frame`).
     pub fn rtc_offset(&self) -> (f64, f64, f64) {
-        self.rtc_offset
+        if self.in_cut_frame() { (0.0, 0.0, 0.0) } else { self.config.rtc_offset }
     }
 
     /// Check if RTC offset is active (non-zero)
     #[inline]
     pub fn has_rtc_offset(&self) -> bool {
-        self.rtc_offset.0 != 0.0 || self.rtc_offset.1 != 0.0 || self.rtc_offset.2 != 0.0
+        let (x, y, z) = self.rtc_offset();
+        x != 0.0 || y != 0.0 || z != 0.0
     }
 
     /// Get the current unit scale factor
     pub fn unit_scale(&self) -> f64 {
-        self.unit_scale
+        self.config.unit_scale
     }
 
     /// Attach a material-layer buildup index. After this, sub-mesh processing
@@ -214,76 +276,32 @@ impl GeometryRouter {
         self.material_layer_index.as_deref()
     }
 
+    /// True when `element_id` carries a sliceable `IfcMaterialLayerSetUsage`, i.e.
+    /// `process_element_with_submeshes` would split it into per-layer sub-meshes.
+    /// Lets the mesh producer render the wall as ONE solid in 3D while still
+    /// emitting the per-layer slices (tagged section-only) for the 2D cut.
+    #[inline]
+    pub fn is_material_layer_sliceable(&self, element_id: u32) -> bool {
+        self.material_layer_index()
+            .is_some_and(|idx| idx.is_sliceable(element_id))
+    }
+
     /// Scale mesh positions from file units to meters
-    /// Only applies scaling if unit_scale != 1.0
     #[inline]
     fn scale_mesh(&self, mesh: &mut Mesh) {
-        if self.unit_scale != 1.0 {
-            let scale = self.unit_scale as f32;
-            for pos in mesh.positions.iter_mut() {
-                *pos *= scale;
-            }
-        }
+        processing::scale_positions(mesh, self.unit_scale());
     }
 
     /// Scale the translation component of a transform matrix from file units to meters
     /// The rotation/scale part stays unchanged, only translation (column 3) is scaled
     #[inline]
     fn scale_transform(&self, transform: &mut Matrix4<f64>) {
-        if self.unit_scale != 1.0 {
-            transform[(0, 3)] *= self.unit_scale;
-            transform[(1, 3)] *= self.unit_scale;
-            transform[(2, 3)] *= self.unit_scale;
+        let scale = self.unit_scale();
+        if scale != 1.0 {
+            transform[(0, 3)] *= scale;
+            transform[(1, 3)] *= scale;
+            transform[(2, 3)] *= scale;
         }
-    }
-
-    /// Register a geometry processor
-    pub fn register(&mut self, processor: Box<dyn GeometryProcessor>) {
-        let processor_arc: Arc<dyn GeometryProcessor> = Arc::from(processor);
-        for ifc_type in processor_arc.supported_types() {
-            self.processors.insert(ifc_type, Arc::clone(&processor_arc));
-        }
-    }
-
-    /// Batch preprocess FacetedBrep entities for maximum parallelism
-    /// Call this before processing elements to enable batch triangulation
-    /// across all FacetedBrep entities instead of per-entity parallelism
-    pub fn preprocess_faceted_breps(&self, brep_ids: &[u32], decoder: &mut EntityDecoder) {
-        if brep_ids.is_empty() {
-            return;
-        }
-
-        // Use batch processing for parallel triangulation.
-        // Convert RTC from meters to file units so the Brep processor
-        // subtracts the offset in the same coordinate space as the vertices.
-        let processor = FacetedBrepProcessor::new();
-        let rtc_file_units = (
-            self.rtc_offset.0 / self.unit_scale,
-            self.rtc_offset.1 / self.unit_scale,
-            self.rtc_offset.2 / self.unit_scale,
-        );
-        let large_coord_threshold_file_units = 10000.0 / self.unit_scale;
-        let results = processor.process_batch(
-            brep_ids,
-            decoder,
-            rtc_file_units,
-            large_coord_threshold_file_units,
-        );
-
-        // Store results in cache (preallocate to avoid rehashing)
-        let mut cache = self.faceted_brep_cache.borrow_mut();
-        cache.reserve(results.len());
-        for (brep_idx, mesh) in results {
-            let brep_id = brep_ids[brep_idx];
-            cache.insert(brep_id, mesh);
-        }
-    }
-
-    /// Take FacetedBrep from cache (removes entry since each BREP is only used once)
-    /// Returns owned Mesh directly - no cloning needed
-    #[inline]
-    pub fn take_cached_faceted_brep(&self, brep_id: u32) -> Option<Mesh> {
-        self.faceted_brep_cache.borrow_mut().remove(&brep_id)
     }
 
     /// Resolve an element's ObjectPlacement to a scaled world-space transform matrix.
@@ -296,21 +314,20 @@ impl GeometryRouter {
         entity: &DecodedEntity,
         decoder: &mut EntityDecoder,
     ) -> Result<[f64; 16]> {
-        let mut transform = self.get_placement_transform_from_element(entity, decoder)?;
-        self.scale_transform(&mut transform);
-        let mut result = [0.0f64; 16];
-        result.copy_from_slice(transform.as_slice());
-        Ok(result)
+        self.admit_placement_scale()?;
+        let transform = self.element_world_placement(entity, decoder)?;
+        Ok(crate::math::mat4::col_major_array(&transform))
     }
 
     /// Get schema reference
     pub fn schema(&self) -> &IfcSchema {
-        &self.schema
+        self.schema
     }
 }
 
-impl Default for GeometryRouter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[cfg(test)]
+mod reference_opening_tests;
+#[cfg(test)]
+mod annotation_tests;
+#[cfg(test)]
+mod structural_tests;

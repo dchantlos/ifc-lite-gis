@@ -1,0 +1,26 @@
+{
+  "name": "@ifc-lite/report-contract",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "description": "Shared reviewed error report protocol",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "node ../../scripts/typecheck-tests.mjs",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@mergifyio/vitest": "^2026.11.8",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.0"
+  }
+}

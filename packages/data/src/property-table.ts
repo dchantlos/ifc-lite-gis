@@ -9,26 +9,44 @@
 
 import type { StringTable } from './string-table.js';
 import { PropertyValueType } from './types.js';
-import type { StringTable as StringTableType } from './string-table.js';
+import { groupPropertySetsByInstance } from './group-property-sets.js';
+import {
+  getPropertyValue,
+  comparePropertyValues,
+  __resetListParseWarningLatch,
+} from './property-table-value.js';
+
+import { literalUnitId } from './literal-unit.js';
+
+export { comparePropertyValues, __resetListParseWarningLatch };
 
 export interface PropertySet {
   name: string;
   globalId: string;
   properties: Property[];
+  /** A door/window lining or panel set: its values are attributes of an IFC record, not `IfcProperty` rows, so it is read-only (an edit would export as a second `IfcPropertySet`). */
+  predefined?: true;
 }
 
 export interface Property {
   name: string;
   type: PropertyValueType;
   value: PropertyValue;
+  /** Candidate values of a multi-valued (enumerated / bounded / list / table) property — IDS facet checks pass when ANY matches (#1766). Absent for single values. */ values?: string[];
+  /** Symbol of the property's own explicit `Unit`; an unresolvable unit reference is `#<id>` (#4833). Absent when the value is in the project's unit assignment. */
   unit?: string;
+  /** Scale of the explicit `unit` to its SI base (`mm` → `1e-3`), only when it resolved; `unit` without it means "a unit we could not read": neither convertible nor project-unit. */ unitSiScale?: number;
+  /** Additive SI offset of `unit` (°F: `si = value * unitSiScale + unitSiOffset`), only when it has one. */ unitSiOffset?: number;
+  /** Raw IFC measure value type (e.g. "IFCVOLUMETRICFLOWRATEMEASURE") that resolves the file's declared display unit (#1573). Absent when the value type has no measure semantics. */
+  dataType?: string;
+  /** `IfcPropertyTableValue`: columns differ in type by design, so no single `dataType` (#5224). */ dataTypeMixed?: true;
+  /** Subtype of a non-single value; rules read a list/enumerated/table `values` member by member (#5475). */ structure?: 'enumerated' | 'bounded' | 'list' | 'table' | 'reference' | 'complex';
 }
 
 export type PropertyValue = string | number | boolean | null | PropertyValue[];
 
 export interface PropertyTable {
   readonly count: number;
-  
   entityId: Uint32Array;
   psetName: Uint32Array;
   psetGlobalId: Uint32Array;
@@ -39,14 +57,24 @@ export interface PropertyTable {
   valueInt: Int32Array;
   valueBool: Uint8Array;
   unitId: Int32Array;
-  
+  /** See {@link PropertyTableColumns.dataType}. */
+  dataType?: Uint32Array;
   entityIndex: Map<number, number[]>;
   psetIndex: Map<number, number[]>;
   propIndex: Map<number, number[]>;
-  
   getForEntity(expressId: number): PropertySet[];
   getPropertyValue(expressId: number, psetName: string, propName: string): PropertyValue | null;
-  findByProperty(propName: string, operator: string, value: PropertyValue): number[];
+  /**
+   * Find entity ids whose property `propName` satisfies `operator`/`value`.
+   * When `psetName` is given, only matches within that property set (a
+   * same-named property in another pset does not match).
+   */
+  findByProperty(
+    propName: string,
+    operator: string,
+    value: PropertyValue,
+    psetName?: string,
+  ): number[];
 }
 
 export class PropertyTableBuilder {
@@ -63,7 +91,7 @@ export class PropertyTableBuilder {
   
   build(): PropertyTable {
     const count = this.rows.length;
-    
+
     // Allocate columnar arrays
     const entityId = new Uint32Array(count);
     const psetName = new Uint32Array(count);
@@ -75,26 +103,22 @@ export class PropertyTableBuilder {
     const valueInt = new Int32Array(count);
     const valueBool = new Uint8Array(count).fill(255); // 255 = null
     const unitId = new Int32Array(count).fill(-1);
-    
-    // Build indices
-    const entityIndex = new Map<number, number[]>();
-    const psetIndex = new Map<number, number[]>();
-    const propIndex = new Map<number, number[]>();
-    
+    const dataType = this.rows.some((row) => row.dataType) ? new Uint32Array(count) : undefined;
+
     // Fill arrays
     for (let i = 0; i < count; i++) {
       const row = this.rows[i];
-      
+
       entityId[i] = row.entityId;
       const psetNameIdx = this.strings.intern(row.psetName);
       const psetGlobalIdIdx = this.strings.intern(row.psetGlobalId);
       const propNameIdx = this.strings.intern(row.propName);
-      
+
       psetName[i] = psetNameIdx;
       psetGlobalId[i] = psetGlobalIdIdx;
       propName[i] = propNameIdx;
       propType[i] = row.propType;
-      
+
       // Store value based on type
       switch (row.propType) {
         case PropertyValueType.String:
@@ -118,98 +142,165 @@ export class PropertyTableBuilder {
           valueString[i] = this.strings.intern(JSON.stringify(row.value));
           break;
       }
-      
-      if (row.unitId !== undefined) {
+
+      if (row.unitSymbol) {
+        unitId[i] = literalUnitId(row.unitSymbol, this.strings);
+      } else if (row.unitId !== undefined) {
         unitId[i] = row.unitId;
       }
-      
-      // Build indices
-      addToIndex(entityIndex, row.entityId, i);
-      addToIndex(psetIndex, psetNameIdx, i);
-      addToIndex(propIndex, propNameIdx, i);
+      if (dataType && row.dataType) dataType[i] = this.strings.intern(row.dataType);
     }
-    
-    const strings = this.strings;
-    const table: PropertyTable = {
-      count,
-      entityId,
-      psetName,
-      psetGlobalId,
-      propName,
-      propType,
-      valueString,
-      valueReal,
-      valueInt,
-      valueBool,
-      unitId,
-      entityIndex,
-      psetIndex,
-      propIndex,
-      
-      getForEntity: (id) => {
-        const rowIndices = entityIndex.get(id) || [];
-        const psets = new Map<string, PropertySet>();
-        
-        for (const idx of rowIndices) {
-          const psetNameStr = strings.get(psetName[idx]);
-          const psetGlobalIdStr = strings.get(psetGlobalId[idx]);
-          
-          if (!psets.has(psetNameStr)) {
-            psets.set(psetNameStr, {
-              name: psetNameStr,
-              globalId: psetGlobalIdStr,
-              properties: [],
-            });
-          }
-          
-          const pset = psets.get(psetNameStr)!;
-          const propNameStr = strings.get(propName[idx]);
-          const propValue = getPropertyValue(table, idx, strings);
-          
-          pset.properties.push({
-            name: propNameStr,
-            type: propType[idx],
-            value: propValue,
-          });
-        }
-        
-        return Array.from(psets.values());
+
+    return propertyTableFromColumns(
+      {
+        count,
+        entityId,
+        psetName,
+        psetGlobalId,
+        propName,
+        propType,
+        valueString,
+        valueReal,
+        valueInt,
+        valueBool,
+        unitId,
+        ...(dataType ? { dataType } : {}),
       },
-      
-      getPropertyValue: (id, pset, prop) => {
-        const rowIndices = entityIndex.get(id) || [];
-        const psetIdx = strings.indexOf(pset);
-        const propIdx = strings.indexOf(prop);
-        
-        for (const idx of rowIndices) {
-          if (psetName[idx] === psetIdx && propName[idx] === propIdx) {
-            return getPropertyValue(table, idx, strings);
-          }
-        }
-        
-        return null;
-      },
-      
-      findByProperty: (prop, operator, value) => {
-        const propIdx = strings.indexOf(prop);
-        if (propIdx < 0) return [];
-        
-        const rowIndices = propIndex.get(propIdx) || [];
-        const results: number[] = [];
-        
-        for (const idx of rowIndices) {
-          const propValue = getPropertyValue(table, idx, strings);
-          if (compareValues(propValue, operator, value)) {
-            results.push(entityId[idx]);
-          }
-        }
-        
-        return results;
-      },
-    };
-    
-    return table;
+      this.strings,
+    );
   }
+}
+
+/**
+ * Plain-data column representation of a `PropertyTable`. The three lookup
+ * indices (entity/pset/prop → row indices) are intentionally absent — they
+ * are derived from the parallel arrays in `propertyTableFromColumns`.
+ */
+export interface PropertyTableColumns {
+  count: number;
+  entityId: Uint32Array;
+  psetName: Uint32Array;
+  psetGlobalId: Uint32Array;
+  propName: Uint32Array;
+  propType: Uint8Array;
+  valueString: Uint32Array;
+  valueReal: Float64Array;
+  valueInt: Int32Array;
+  valueBool: Uint8Array;
+  unitId: Int32Array;
+  /** String index of each row's IFC measure type ({@link Property.dataType}), 0 for none. Absent when no row has one. */
+  dataType?: Uint32Array;
+}
+
+/** Rebuild a live `PropertyTable` (closures + indices) from column data. */
+export function propertyTableFromColumns(columns: PropertyTableColumns, strings: StringTable): PropertyTable {
+  const {
+    count,
+    entityId,
+    psetName,
+    psetGlobalId,
+    propName,
+    propType,
+    valueString,
+    valueReal,
+    valueInt,
+    valueBool,
+    unitId,
+    dataType,
+  } = columns;
+
+  const entityIndex = new Map<number, number[]>();
+  const psetIndex = new Map<number, number[]>();
+  const propIndex = new Map<number, number[]>();
+  for (let i = 0; i < count; i++) {
+    addToIndex(entityIndex, entityId[i], i);
+    addToIndex(psetIndex, psetName[i], i);
+    addToIndex(propIndex, propName[i], i);
+  }
+
+  const table: PropertyTable = {
+    count,
+    entityId,
+    psetName,
+    psetGlobalId,
+    propName,
+    propType,
+    valueString,
+    valueReal,
+    valueInt,
+    valueBool,
+    unitId,
+    ...(dataType ? { dataType } : {}),
+    entityIndex,
+    psetIndex,
+    propIndex,
+
+    getForEntity: (id) => {
+      const rowIndices = entityIndex.get(id) || [];
+      return groupPropertySetsByInstance(
+        rowIndices,
+        psetName,
+        psetGlobalId,
+        propName,
+        propType,
+        strings,
+        (idx) => getPropertyValue(table, idx, strings),
+        dataType,
+        unitId,
+      );
+    },
+
+    getPropertyValue: (id, pset, prop) => {
+      const rowIndices = entityIndex.get(id) || [];
+      const psetIdx = strings.indexOf(pset);
+      const propIdx = strings.indexOf(prop);
+      for (const idx of rowIndices) {
+        if (psetName[idx] === psetIdx && propName[idx] === propIdx) {
+          return getPropertyValue(table, idx, strings);
+        }
+      }
+      return null;
+    },
+
+    findByProperty: (prop, operator, value, pset) => {
+      const propIdx = strings.indexOf(prop);
+      if (propIdx < 0) return [];
+      // When a property-set is named, only rows in that pset match; a property
+      // of the same name in a different pset must not. An unknown pset name
+      // matches nothing.
+      const psetIdx = pset === undefined ? -1 : strings.indexOf(pset);
+      if (pset !== undefined && psetIdx < 0) return [];
+      const rowIndices = propIndex.get(propIdx) || [];
+      const results: number[] = [];
+      for (const idx of rowIndices) {
+        if (psetIdx >= 0 && psetName[idx] !== psetIdx) continue;
+        const propValue = getPropertyValue(table, idx, strings);
+        if (comparePropertyValues(propValue, operator, value)) {
+          results.push(entityId[idx]);
+        }
+      }
+      return results;
+    },
+  };
+  return table;
+}
+
+/** Extract column data from a `PropertyTable` for transport. */
+export function propertyTableToColumns(table: PropertyTable): PropertyTableColumns {
+  return {
+    count: table.count,
+    entityId: table.entityId,
+    psetName: table.psetName,
+    psetGlobalId: table.psetGlobalId,
+    propName: table.propName,
+    propType: table.propType,
+    valueString: table.valueString,
+    valueReal: table.valueReal,
+    valueInt: table.valueInt,
+    valueBool: table.valueBool,
+    unitId: table.unitId,
+    ...(table.dataType ? { dataType: table.dataType } : {}),
+  };
 }
 
 interface PropertyRow {
@@ -220,6 +311,8 @@ interface PropertyRow {
   propType: PropertyValueType;
   value: PropertyValue;
   unitId?: number;
+  unitSymbol?: string;
+  dataType?: string;
 }
 
 function addToIndex(index: Map<number, number[]>, key: number, value: number): void {
@@ -229,72 +322,4 @@ function addToIndex(index: Map<number, number[]>, key: number, value: number): v
     index.set(key, list);
   }
   list.push(value);
-}
-
-function getPropertyValue(table: PropertyTable, idx: number, strings: StringTableType): PropertyValue {
-  const type = table.propType[idx];
-  
-  switch (type) {
-    case PropertyValueType.String:
-    case PropertyValueType.Label:
-    case PropertyValueType.Identifier:
-    case PropertyValueType.Text:
-    case PropertyValueType.Enum:
-      return table.valueString[idx] >= 0 ? strings.get(table.valueString[idx]) : null;
-    case PropertyValueType.Real:
-      return table.valueReal[idx];
-    case PropertyValueType.Integer:
-      return table.valueInt[idx];
-    case PropertyValueType.Boolean:
-    case PropertyValueType.Logical:
-      const boolVal = table.valueBool[idx];
-      return boolVal === 255 ? null : boolVal === 1;
-    case PropertyValueType.List:
-      const listStr = strings.get(table.valueString[idx]);
-      try {
-        return JSON.parse(listStr);
-      } catch {
-        return [];
-      }
-    default:
-      return null;
-  }
-}
-
-function compareValues(propValue: PropertyValue, operator: string, value: PropertyValue): boolean {
-  if (propValue === null || value === null) return false;
-  
-  if (typeof propValue === 'number' && typeof value === 'number') {
-    switch (operator) {
-      case '>=':
-        return propValue >= value;
-      case '>':
-        return propValue > value;
-      case '<=':
-        return propValue <= value;
-      case '<':
-        return propValue < value;
-      case '=':
-      case '==':
-        return propValue === value;
-      case '!=':
-        return propValue !== value;
-    }
-  }
-  
-  if (typeof propValue === 'string' && typeof value === 'string') {
-    switch (operator) {
-      case '=':
-      case '==':
-        return propValue === value;
-      case '!=':
-        return propValue !== value;
-      case 'contains':
-        return propValue.includes(value);
-      case 'startsWith':
-        return propValue.startsWith(value);
-    }
-  }
-  
-  return false;
 }

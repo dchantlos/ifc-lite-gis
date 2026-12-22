@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "ifc-lite-export"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Domain-format exporters for ifc-lite (HBJSON, OBJ, glTF/GLB, CSV, JSON, JSON-LD, STEP/IFC, IFC5/IFCX, Merged, Parquet/.bos)."
+
+[dependencies]
+ifc-lite-core = { workspace = true }
+ifc-lite-geometry = { workspace = true }
+# 2D polygon union of per-element footprint outlines (CityJSON LoD0/LoD1),
+# shared with `ifc-lite-geometry`. Only with the `cityjson` feature.
+i_overlay = { workspace = true, optional = true }
+geometry-predicates.workspace = true
+ifc-lite-processing = { workspace = true }
+rustc-hash.workspace = true
+# Bulk little-endian reinterpret of f32/u32 slices to bytes (glTF vertex encoding)
+# (the XXH3-128 mesh-dedup key lives in `ifc_lite_core::hash::ContentHash`).
+bytemuck = "1.25"
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+nalgebra.workspace = true
+num-bigint = "0.4"
+# PNG encode for opt-in glTF textures (#7955 J5). The default-on feature keeps
+# native glTF exports available; the workspace WASM consumer disables it.
+png = { workspace = true, optional = true }
+
+# Parquet/.bos export (Arrow + Parquet + a zip writer) is gated behind the
+# `parquet-bos` feature and kept OUT of the default set, so the default engine
+# wasm stays lean. The writer emits uncompressed Parquet, so no codec feature
+# (zstd's C build does not target wasm32): the separate GeoParquet payload
+# (rust/geoparquet-wasm) opts in for the CLI's GeoParquet export. arrow/parquet/zip
+# versions come from `[workspace.dependencies]`, shared with the server.
+arrow = { workspace = true, optional = true }
+parquet = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
+
+[features]
+# Standalone/native builds retain textured GLB export. The default WASM engine
+# depends through the workspace with defaults off, avoiding the PNG encoder.
+default = ["gltf-textures", "cityjson"]
+gltf-textures = ["dep:png"]
+# The CityJSON 2.0 writer (`try_export_cityjson`). Default-on for native builds
+# and tests; the default engine wasm depends with defaults off and so never
+# compiles it (its mere presence in the crate changed the engine's inlining and
+# grew the viewer download), while the separate export payload
+# (rust/rhino-wasm, `@ifc-lite/wasm/rhino`) enables it.
+cityjson = ["dep:i_overlay"]
+# `cityjson` for the opt-in GeoParquet footprint column, which reuses its
+# footprint outline and map-frame resolver.
+parquet-bos = ["dep:arrow", "dep:parquet", "dep:zip", "cityjson"]
+# Passthrough for `ifc_lite_processing::unwrap_ifczip`. Off by default: it pulls in
+# `zip`, which switches `flate2` to its zlib-rs backend for the whole build.
+ifczip = ["ifc-lite-processing/ifczip"]
+# Surfaces the processing crate's faceted-brep phase timing (Instant-gated, native
+# only) so `--example glb_export_profile` can attribute per-part brep wall time.
+observability = ["ifc-lite-processing/observability"]
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# Test-only (publish = false). Path-only: cargo strips it when packaging.
+ifc-lite-testkit = { path = "../testkit" }
+# Round-trip oracle: the exported terrain is read back by ifc-lite's own LandXML parser.
+ifc-lite-landxml = { workspace = true }
+# Pins long values of the shared #7675 complex-property vector by digest.
+sha2 = { workspace = true }

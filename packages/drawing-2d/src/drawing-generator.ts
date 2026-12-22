@@ -14,35 +14,26 @@
  */
 
 import type { MeshData } from '@ifc-lite/geometry';
+import { selectModelMeshes } from '@ifc-lite/geometry/geometry-class';
 import type {
   SectionConfig,
-  SectionPlaneConfig,
+  SectionAxis,
   Drawing2D,
   DrawingLine,
-  DrawingPolygon,
-  CutSegment,
-  Bounds2D,
-  LineCategory,
   ProfileEntry,
+  MeshOutline2D,
 } from './types.js';
-import { DEFAULT_SECTION_CONFIG, makeEntityKey } from './types.js';
-import { SectionCutter } from './section-cutter.js';
-import { PolygonBuilder } from './polygon-builder.js';
-import { EdgeExtractor, getViewDirection } from './edge-extractor.js';
-import { HiddenLineClassifier } from './hidden-line.js';
-import { mergeDrawingLines, deduplicateLines } from './line-merger.js';
+import { createSectionConfig } from './section-config.js';
 import { HatchGenerator } from './hatch-generator.js';
 import { SVGExporter } from './svg-exporter.js';
 import type { SVGExportOptions } from './svg-exporter.js';
-import { GPUSectionCutter, isGPUComputeAvailable } from './gpu-section-cutter.js';
-import { projectProfiles } from './profile-projector.js';
-import {
-  boundsEmpty,
-  boundsExtendPoint,
-  boundsExtendLine,
-  projectTo2D,
-  lineLength,
-} from './math.js';
+import { GPUSectionCutter } from './gpu-section-cutter.js';
+import { meshArraySource, type DrawingMeshSource } from './drawing-mesh-source.js';
+import { DrawingSession } from './drawing-session.js';
+import type { LikeCutKey } from './cut-join.js';
+import { storeyCutElevation, type StoreyCut } from './storey-cut.js';
+import { generateWithPlanSymbols, type PlanSymbolOptions } from './symbols/opening-symbols.js';
+import type { LevelStorey, LevelMarkerOptions } from './level-markers.js';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // TYPES
@@ -59,8 +50,57 @@ export interface GeneratorOptions {
   includeEdges: boolean;
   /** Merge collinear line segments */
   mergeLines: boolean;
+  /**
+   * Optional winding-robust outline provider (the Rust `meshOutline2d` WASM
+   * binding, issue #979). When supplied, non-extruded geometry projects via
+   * this footprint outline instead of the normal-based mesh silhouette (which
+   * ifc-lite's unreliable winding can break). Return `null` to fall back to
+   * silhouette extraction for that mesh.
+   *
+   * CARDINAL planes only: the callback receives just (axis, flipped) and its
+   * output is in cardinal projection space, so on a custom (face-picked)
+   * plane the generator bypasses it and uses the plane-aware silhouette path
+   * instead (PR #2644 review).
+   */
+  outlineProvider?: (mesh: MeshData, axis: SectionAxis, flipped: boolean) => MeshOutline2D | null;
+  /**
+   * Pre-projected lines merged in BEFORE the hidden-line stage (issue #2042):
+   * the section RIM of a CPU half-space clip. Build them with
+   * `projectWorldLineSeeds`, never a hand-rolled projection — they must share
+   * this config's plane basis and view-depth convention.
+   *
+   * They are classified alongside the projection lines even though they carry
+   * `category: 'cut'`: cutter-produced cut lines sit in the plane at view
+   * depth 0 and can never be occluded, but on an oblique 3D view a rim edge
+   * can sit behind other geometry and must print dashed.
+   */
+  extraLines?: DrawingLine[];
+  /**
+   * Which cut polygons draw as one region where they touch (no mitre line at
+   * an L corner, no line across a T): a key per polygon, alike when equal,
+   * `null` never joined. Defaults to `sameMaterialCutKey` (walls, slabs, roofs
+   * and columns, each with its own kind, of one `IfcMaterial` id). `false`
+   * draws every polygon's own outline, as before. Polygons stay one per
+   * element and layer; a joined one carries `DrawingPolygon.outline`.
+   */
+  likeCuts?: LikeCutKey | false;
+  /** Optional opt-in bound on hidden-line depth-buffer pixel size in model units (`0`/omitted keeps 1024 px). */
+  maxPixelSize?: number;
+  /** Optional cap on total hidden-line depth-buffer pixels added by `maxPixelSize` (`0` disables the cap). */
+  maxPixels?: number;
   /** Progress callback */
   onProgress?: (stage: string, progress: number) => void;
+  /** Abandons the drawing between batches: the promise rejects with the signal's reason. */
+  signal?: AbortSignal;
+  /**
+   * Storeys to mark with level markers (#12707). Opt-in: unset, the drawing
+   * carries none. Only a cardinal vertical section or elevation gets them; see
+   * `withLevelMarkers`. Applied when the drawing is finished, on a batch session
+   * (`beginDrawing`) as on `generateFromSource`.
+   */
+  levelStoreys?: readonly LevelStorey[];
+  /** How the level markers are drawn and labelled (with `levelStoreys`). */
+  levelMarkerOptions?: LevelMarkerOptions;
 }
 
 const DEFAULT_OPTIONS: GeneratorOptions = {
@@ -83,15 +123,10 @@ export interface GeneratorProgress {
 
 export class Drawing2DGenerator {
   private gpuCutter: GPUSectionCutter | null = null;
-  private cpuCutter: SectionCutter | null = null;
-  private polygonBuilder = new PolygonBuilder();
-  private edgeExtractor = new EdgeExtractor(30); // 30° crease angle
-  private hiddenLineClassifier = new HiddenLineClassifier({ resolution: 1024 });
   private hatchGenerator = new HatchGenerator();
   private svgExporter = new SVGExporter();
 
   private gpuDevice: GPUDevice | null = null;
-  private initialized = false;
 
   /**
    * Initialize the generator with optional GPU device
@@ -102,11 +137,11 @@ export class Drawing2DGenerator {
       this.gpuCutter = new GPUSectionCutter(gpuDevice);
       await this.gpuCutter.initialize(100000); // Initial capacity
     }
-    this.initialized = true;
   }
 
   /**
-   * Generate a complete 2D drawing from meshes
+   * Generate a complete 2D drawing from a resident mesh array. Type-library
+   * geometry (`geometryClass` 1/2) is left out, as in the viewer's Model view.
    */
   async generate(
     meshes: MeshData[],
@@ -114,241 +149,46 @@ export class Drawing2DGenerator {
     options: Partial<GeneratorOptions> = {},
     profiles?: ProfileEntry[],
   ): Promise<Drawing2D> {
+    return this.generateFromSource(meshArraySource(selectModelMeshes(meshes)), config, options, profiles);
+  }
+
+  /**
+   * Generate a complete 2D drawing from a replayable source (#10264), in at
+   * most two passes and without holding the source's meshes: see
+   * `DrawingMeshSource`. The result equals `generate` over one pass's meshes.
+   * An error thrown by the source (a stale or replaced generation) or an
+   * aborted `options.signal` rejects the drawing; nothing partial is returned.
+   */
+  async generateFromSource(
+    source: DrawingMeshSource,
+    config: SectionConfig,
+    options: Partial<GeneratorOptions> = {},
+    profiles?: ProfileEntry[],
+  ): Promise<Drawing2D> {
+    const session = this.beginDrawing(config, options, profiles);
+    try {
+      for await (const batch of source.pass('geometry')) await session.addGeometry(batch);
+      const needs = session.endGeometry();
+      if (needs.depthRaster || needs.openSurfaceEntities.size > 0) {
+        for await (const batch of source.pass('occlusion')) session.addOcclusion(batch);
+      }
+      return session.finish();
+    } catch (error) {
+      session.cancel();
+      throw error;
+    }
+  }
+
+  /**
+   * Start one drawing fed batch by batch (see `DrawingSession`): for callers
+   * that lease geometry chunk by chunk. `generateFromSource` drives the same.
+   */
+  beginDrawing(config: SectionConfig, options: Partial<GeneratorOptions> = {}, profiles?: readonly ProfileEntry[]): DrawingSession {
     const opts = { ...DEFAULT_OPTIONS, ...options };
-    const startTime = performance.now();
-
-    const report = (stage: string, progress: number) => {
-      opts.onProgress?.(stage, progress);
-    };
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // STAGE 1: Section Cutting
-    // ─────────────────────────────────────────────────────────────────────────
-    report('cutting', 0);
-
-    let cutSegments: CutSegment[];
-
-    if (opts.useGPU && this.gpuCutter && this.gpuDevice) {
-      // GPU path
-      cutSegments = await this.gpuCutter.cutMeshes(meshes, config.plane);
-    } else {
-      // CPU path
-      if (!this.cpuCutter || this.cpuCutter === null) {
-        this.cpuCutter = new SectionCutter(config.plane);
-      }
-      const cutResult = this.cpuCutter.cutMeshes(meshes);
-      cutSegments = cutResult.segments;
-    }
-
-    report('cutting', 1);
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // STAGE 2: Polygon Reconstruction
-    // ─────────────────────────────────────────────────────────────────────────
-    report('polygons', 0);
-
-    const cutPolygons = this.polygonBuilder.buildPolygons(cutSegments);
-
-    report('polygons', 1);
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // STAGE 3: Convert Cut Segments to Drawing Lines
-    // ─────────────────────────────────────────────────────────────────────────
-    const cutLines: DrawingLine[] = cutSegments.map((seg) => ({
-      line: { start: seg.p0_2d, end: seg.p1_2d },
-      category: 'cut' as LineCategory,
-      visibility: 'visible' as const,
-      entityId: seg.entityId,
-      ifcType: seg.ifcType,
-      modelIndex: seg.modelIndex,
-      depth: 0,
-    }));
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // STAGE 4: Edge Extraction (Projection Lines)
-    // ─────────────────────────────────────────────────────────────────────────
-    let projectionLines: DrawingLine[] = [];
-    let silhouetteLines: DrawingLine[] = [];
-
-    if (opts.includeProjection || opts.includeEdges) {
-      report('edges', 0);
-
-      if (profiles && profiles.length > 0 && opts.includeProjection) {
-        // ── Clean path: profile-based projection (no tessellation artifacts) ──
-        projectionLines = projectProfiles(profiles, config.plane, config.projectionDepth);
-      }
-
-      if (opts.includeEdges) {
-        // Feature edges and silhouettes always come from the mesh edge extractor
-        // Extract feature edges from all meshes
-        const allEdges = this.edgeExtractor.extractEdgesFromMeshes(meshes);
-
-        // Filter edges in projection range
-        const projectionEdges = this.edgeExtractor.filterEdgesByDepth(
-          allEdges,
-          config.plane.axis,
-          config.plane.position,
-          config.projectionDepth,
-          config.plane.flipped
-        );
-
-        // Get view direction for silhouette detection
-        const viewDir = getViewDirection(config.plane.axis, config.plane.flipped);
-
-        // Extract silhouettes
-        const silhouettes = this.edgeExtractor.extractSilhouettes(projectionEdges, viewDir);
-
-        silhouetteLines = this.edgeExtractor.edgesToDrawingLines(
-          silhouettes,
-          config.plane.axis,
-          config.plane.flipped,
-          'silhouette',
-          config.plane.position
-        );
-
-        if (opts.includeProjection) {
-          const profileKeys = new Set(
-            (profiles ?? []).map((profile) => makeEntityKey(profile.modelIndex, profile.expressId))
-          );
-          const creaseEdges = projectionEdges.filter((edge) => {
-            if (edge.type !== 'crease' || silhouettes.includes(edge)) {
-              return false;
-            }
-            if (profileKeys.size === 0) {
-              return true;
-            }
-            return !profileKeys.has(makeEntityKey(edge.modelIndex, edge.entityId));
-          });
-
-          projectionLines = [
-            ...projectionLines,
-            ...this.edgeExtractor.edgesToDrawingLines(
-              creaseEdges,
-              config.plane.axis,
-              config.plane.flipped,
-              'projection',
-              config.plane.position
-            ),
-          ];
-        }
-      } else if (opts.includeProjection) {
-        // No edge extraction requested, but projection is enabled.
-        // Use crease-edge fallback for entities not covered by profile extraction.
-        const profileKeys = new Set(
-          (profiles ?? []).map((profile) => makeEntityKey(profile.modelIndex, profile.expressId))
-        );
-        const allEdges = this.edgeExtractor.extractEdgesFromMeshes(meshes);
-        const projectionEdges = this.edgeExtractor.filterEdgesByDepth(
-          allEdges,
-          config.plane.axis,
-          config.plane.position,
-          config.projectionDepth,
-          config.plane.flipped
-        );
-        const creaseEdges = projectionEdges.filter((e) => {
-          if (e.type !== 'crease') return false;
-          if (profileKeys.size === 0) return true;
-          return !profileKeys.has(makeEntityKey(e.modelIndex, e.entityId));
-        });
-        projectionLines = [
-          ...projectionLines,
-          ...this.edgeExtractor.edgesToDrawingLines(
-            creaseEdges,
-            config.plane.axis,
-            config.plane.flipped,
-            'projection',
-            config.plane.position
-          ),
-        ];
-      }
-
-      // Filter out outlier lines that are abnormally long (likely artifacts)
-      // Use cut polygon bounds to determine reasonable max line length
-      const cutBounds = this.computeBounds(cutLines);
-      if (cutBounds.min.x < cutBounds.max.x && cutBounds.min.y < cutBounds.max.y) {
-        const boundsWidth = cutBounds.max.x - cutBounds.min.x;
-        const boundsHeight = cutBounds.max.y - cutBounds.min.y;
-        const boundsDiagonal = Math.sqrt(boundsWidth * boundsWidth + boundsHeight * boundsHeight);
-        // Allow lines up to 1.5x the diagonal of the cut area
-        const maxLineLength = boundsDiagonal * 1.5;
-
-        silhouetteLines = silhouetteLines.filter((line) => lineLength(line.line) <= maxLineLength);
-        projectionLines = projectionLines.filter((line) => lineLength(line.line) <= maxLineLength);
-      }
-
-      report('edges', 1);
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // STAGE 5: Hidden Line Removal
-    // ─────────────────────────────────────────────────────────────────────────
-    let allLines = [...cutLines, ...projectionLines, ...silhouetteLines];
-
-    if (opts.includeHiddenLines && (projectionLines.length > 0 || silhouetteLines.length > 0)) {
-      report('hidden', 0);
-
-      // Compute bounds for depth buffer
-      const bounds = this.computeBounds(allLines);
-
-      // Build depth buffer and classify lines
-      this.hiddenLineClassifier.buildDepthBuffer(
-        meshes,
-        config.plane.axis,
-        config.plane.position,
-        config.projectionDepth,
-        config.plane.flipped,
-        bounds
-      );
-
-      // Only classify non-cut lines
-      const linesToClassify = allLines.filter((l) => l.category !== 'cut');
-      const classifiedLines = this.hiddenLineClassifier.applyVisibility(linesToClassify);
-
-      // Recombine with cut lines (always visible)
-      allLines = [...cutLines, ...classifiedLines];
-
-      report('hidden', 1);
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // STAGE 6: Line Merging
-    // ─────────────────────────────────────────────────────────────────────────
-    if (opts.mergeLines) {
-      report('merging', 0);
-      allLines = mergeDrawingLines(allLines);
-      report('merging', 1);
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // FINALIZE
-    // ─────────────────────────────────────────────────────────────────────────
-    const bounds = this.computeBounds(allLines);
-    const processingTimeMs = performance.now() - startTime;
-
-    // Count line categories
-    const cutLineCount = allLines.filter((l) => l.category === 'cut').length;
-    const projectionLineCount = allLines.filter((l) => l.category === 'projection').length;
-    const hiddenLineCount = allLines.filter((l) => l.visibility === 'hidden').length;
-    const silhouetteLineCount = allLines.filter((l) => l.category === 'silhouette').length;
-
-    report('complete', 1);
-
-    return {
-      config,
-      lines: allLines,
-      cutPolygons,
-      projectionPolygons: [], // TODO: implement projection polygon extraction
-      bounds,
-      stats: {
-        cutLineCount,
-        projectionLineCount,
-        hiddenLineCount,
-        silhouetteLineCount,
-        polygonCount: cutPolygons.length,
-        totalTriangles: meshes.reduce((sum, m) => sum + m.indices.length / 3, 0),
-        processingTimeMs,
-      },
-    };
+    // GPU path. Falls back to CPU when a custom (face-picked) plane is active
+    // because GPUSectionCutter still assumes cardinal axes.
+    const gpuCutter = opts.useGPU && this.gpuDevice && !config.plane.customPlane ? this.gpuCutter : null;
+    return new DrawingSession(config, opts, profiles, gpuCutter);
   }
 
   /**
@@ -386,19 +226,6 @@ export class Drawing2DGenerator {
   }
 
   /**
-   * Compute bounds from lines
-   */
-  private computeBounds(lines: DrawingLine[]): Bounds2D {
-    let bounds = boundsEmpty();
-
-    for (const line of lines) {
-      bounds = boundsExtendLine(bounds, line.line);
-    }
-
-    return bounds;
-  }
-
-  /**
    * Dispose GPU resources
    */
   dispose(): void {
@@ -407,7 +234,6 @@ export class Drawing2DGenerator {
       this.gpuCutter = null;
     }
     this.gpuDevice = null;
-    this.initialized = false;
   }
 }
 
@@ -416,55 +242,43 @@ export class Drawing2DGenerator {
 // ═══════════════════════════════════════════════════════════════════════════
 
 /**
- * Create a section configuration from simple parameters
- */
-export function createSectionConfig(
-  axis: 'x' | 'y' | 'z',
-  position: number,
-  options: Partial<Omit<SectionConfig, 'plane'>> = {}
-): SectionConfig {
-  return {
-    plane: {
-      axis,
-      position,
-      flipped: false,
-    },
-    ...DEFAULT_SECTION_CONFIG,
-    ...options,
-  };
-}
-
-/**
- * Quick helper to generate a floor plan
+ * Quick helper to generate a floor plan. `elevation` is the render-frame Y of
+ * the cut, or a {@link StoreyCut} height above a storey floor, which is moved
+ * into that frame with {@link storeyCutElevation}. With `openingSymbols`, a
+ * door swing uses the element's total height and a window frame requires a
+ * mesh piece that spans the cut. With `stairArrows`, each drawn stair flight
+ * that rises along one straight run gets a walking-line UP arrow over its drawn
+ * treads; see {@link PlanSymbolOptions.stairArrows} (#12694).
  */
 export async function generateFloorPlan(
   meshes: MeshData[],
-  elevation: number,
-  options?: Partial<GeneratorOptions>
+  elevation: number | StoreyCut,
+  options?: Partial<GeneratorOptions> & PlanSymbolOptions
 ): Promise<Drawing2D> {
+  const cutY = typeof elevation === 'number'
+    ? elevation
+    : storeyCutElevation(elevation.storeyElevation, elevation.cutHeight, elevation.frame);
   const generator = new Drawing2DGenerator();
   try {
     await generator.initialize();
-
-    const config = createSectionConfig('y', elevation, {
-      projectionDepth: 3, // 3 meters below cut
-      scale: 100,
-    });
-
-    return await generator.generate(meshes, config, options);
+    const config = createSectionConfig('y', cutY, { projectionDepth: 3, scale: 100 });
+    // Select the Model-view meshes first: dropping symbolized doors and windows
+    // must not change which type-library geometry generate() keeps.
+    return await generateWithPlanSymbols(selectModelMeshes(meshes), config, options, (drawn) => generator.generate(drawn, config, options));
   } finally {
     generator.dispose();
   }
 }
 
 /**
- * Quick helper to generate a section
+ * Quick helper to generate a section or elevation. With `openingSymbols`, a door or window facing the view gets
+ * its dashed opening lines (`planSymbols` of kind `opening-lines`, #13064); see {@link PlanSymbolOptions}.
  */
 export async function generateSection(
   meshes: MeshData[],
   axis: 'x' | 'z',
   position: number,
-  options?: Partial<GeneratorOptions>
+  options?: Partial<GeneratorOptions> & PlanSymbolOptions
 ): Promise<Drawing2D> {
   const generator = new Drawing2DGenerator();
   try {
@@ -475,7 +289,7 @@ export async function generateSection(
       scale: 100,
     });
 
-    return await generator.generate(meshes, config, options);
+    return await generateWithPlanSymbols(meshes, config, options, (drawn) => generator.generate(drawn, config, options));
   } finally {
     generator.dispose();
   }

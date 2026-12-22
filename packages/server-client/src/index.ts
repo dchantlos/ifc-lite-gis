@@ -29,6 +29,25 @@
  */
 
 export * from './client.js';
+export { assertProcessedModelHash, isProcessedModelRef, normalizeProcessedModelHash, processedModelSize, type ProcessedModelRef } from './processed-model.js';
 export * from './types.js';
-export { decodeParquetGeometry, decodeOptimizedParquetGeometry, isParquetAvailable } from './parquet-decoder.js';
-export { decodeDataModel, type DataModel, type Quantity, type QuantitySet } from './data-model-decoder.js';
+export { IfcServerError } from './server-error.js';
+export { decodeParquetGeometry, decodeParquetGeometryShapes, decodeOptimizedParquetGeometry, isParquetAvailable } from './parquet-decoder.js';
+export type { SharedShape, SharedShapeGeometry, SharedShapeOccurrence } from './parquet-shared-shapes.js';
+// The per-batch decoders of a cross-batch stream (#5407), for a consumer that
+// kept the batches (object storage, a browser cache) and replays them without
+// the live SSE response `parseParquetStream` reads.
+export { SharedShapeTracker } from './parquet-shared-shapes.js';
+export { StreamShapeStore, decodeCrossBatch, decodeCrossBatchShapes } from './parquet-stream-shapes.js';
+export {
+  decodeDataModel,
+  ServerEntityIndex,
+  type ServerEntityColumns,
+  type EntityMetadata,
+  type DataModel,
+  type Quantity,
+  type QuantitySet,
+  type ClassificationAssociation,
+  type MaterialAssociation,
+  type DocumentAssociation,
+} from './data-model-decoder.js';

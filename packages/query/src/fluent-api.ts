@@ -33,7 +33,7 @@ export class QueryBuilder {
     /**
      * Filter by property value
      */
-    withProperty(propertySetName: string, propertyName: string, value?: any): this {
+    withProperty(propertySetName: string, propertyName: string, value?: unknown): this {
         const previousFilter = this.currentFilter;
         if (value !== undefined) {
             this.currentFilter = (entity) => {
@@ -86,6 +86,7 @@ export class QueryInterface {
         return this.entityTable.getEntity(id);
     }
 
+    // Query 2.x keeps permissive map values. Typing them as PropertySet broke unchecked lookups with TS2532 (#13430, #13649).
     /**
      * Get properties for entity
      */

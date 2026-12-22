@@ -7,24 +7,30 @@
  */
 
 import { ensureParquetInit } from './parquet-decoder.js';
+import { flagColumn } from './parquet-nullable.js';
+import { decodeDataModelTail, readLengthPrefixedSection, readRequiredSection } from './data-model-tail.js';
+import { readParquetToArrow } from './parquet-row-groups.js';
+import { ServerEntityIndex } from './server-entity-index.js';
 
-export interface EntityMetadata {
-  entity_id: number;
-  type_name: string;
-  global_id?: string;
-  name?: string;
-  description?: string;
-  object_type?: string;
-  has_geometry: boolean;
-}
+// `DataModel.entities` is a `ServerEntityIndex`: re-exported with its row types so
+// this module stays the one import for a decoded payload (and for the index's tests).
+export { ServerEntityIndex, type EntityMetadata, type ServerEntityColumns } from './server-entity-index.js';
 
-export interface Property {
+interface Property {
   property_name: string;
   property_value: string;
   property_type: string;
+  /** Raw IFC measure/value type tag (e.g. "IFCLENGTHMEASURE"), when present.
+   *  Added with the data-model v3 payload; `undefined` for older servers. */
+  data_type?: string;
+  /** IfcPropertyTableValue: no single `data_type` by design (#5224). v7 payload. */
+  data_type_mixed?: true;
+  /** Candidate value array for multi-valued properties (enumerated / bounded /
+   *  list / table), for IDS any-match checks. v5 payload; absent otherwise. */
+  values?: string[];
 }
 
-export interface PropertySet {
+interface PropertySet {
   pset_id: number;
   pset_name: string;
   properties: Property[];
@@ -43,13 +49,17 @@ export interface QuantitySet {
   quantities: Quantity[];
 }
 
-export interface Relationship {
+interface Relationship {
   rel_type: string;
   relating_id: number;
   related_id: number;
+  /** Express id of the `IfcRel*` entity this row came from. v6 payload (issue
+   *  #3860); `undefined` for older servers. `0` on the synthetic
+   *  `TYPEHASPROPERTYSETS` rows, which no IFC entity declares. */
+  rel_id?: number;
 }
 
-export interface SpatialNode {
+interface SpatialNode {
   entity_id: number;
   parent_id: number;
   level: number;
@@ -61,7 +71,7 @@ export interface SpatialNode {
   element_ids: number[];
 }
 
-export interface SpatialHierarchy {
+interface SpatialHierarchy {
   nodes: SpatialNode[];
   project_id: number;
   element_to_storey: Map<number, number>;
@@ -70,99 +80,168 @@ export interface SpatialHierarchy {
   element_to_space: Map<number, number>;
 }
 
+/** A classification reference associated with one element. */
+export interface ClassificationAssociation {
+  element_id: number;
+  /** Classification system name (`IfcClassification.Name`). */
+  system_name?: string;
+  /** Code / `IfcClassificationReference.Identification`. */
+  identification?: string;
+  /** Human-readable reference name. */
+  name?: string;
+  /** Location / URI. */
+  location?: string;
+}
+
+/** A material (or one material layer) associated with an element. */
+export interface MaterialAssociation {
+  element_id: number;
+  /** IfcRelAssociatesMaterial id; absent on older server payloads. */
+  association_id?: number;
+  definition_id?: number;
+  member_count?: number;
+  /** Effective resolved definition kind (a *Usage is reported as its set);
+   * absent on older server payloads. */
+  kind?: 'IfcMaterial' | 'IfcMaterialLayerSet' | 'IfcMaterialProfileSet' | 'IfcMaterialConstituentSet' | 'IfcMaterialList';
+  /** Name of a layer, profile, or constituent set; absent for a single material or list. */
+  set_name?: string;
+  /** 0-based member index within its set or list (0 for a single material). */
+  layer_index: number;
+  /** Tapered profiles retain an independent member index at each endpoint. */
+  profile_position?: 'Start' | 'End';
+  profile_id?: number;
+  profile_type?: string;
+  profile_name?: string;
+  material_name: string;
+  /** Whether IfcMaterial.Name was present, including an authored empty string. */
+  material_name_present?: boolean;
+  material_id?: number;
+  member_name?: string;
+  material_category?: string;
+  fraction?: number;
+  /** Layer thickness in metres (already unit-scaled); absent if not a layer. */
+  thickness?: number;
+  is_ventilated?: boolean;
+  category?: string;
+}
+
+/** A document associated with an element. */
+export interface DocumentAssociation {
+  element_id: number;
+  identification?: string;
+  name?: string;
+  location?: string;
+  description?: string;
+}
+
 export interface DataModel {
-  entities: Map<number, EntityMetadata>;
+  entities: ServerEntityIndex;
   propertySets: Map<number, PropertySet>;
   quantitySets: Map<number, QuantitySet>;
   relationships: Relationship[];
+  /**
+   * Classification references per element (`IfcRelAssociatesClassification`).
+   * Empty when served by an older server / cache that predates this field.
+   */
+  classifications: ClassificationAssociation[];
+  /** Materials / material layers per element (`IfcRelAssociatesMaterial`). */
+  materials: MaterialAssociation[];
+  /** Documents per element (`IfcRelAssociatesDocument`). */
+  documents: DocumentAssociation[];
   spatialHierarchy: SpatialHierarchy;
 }
 
 /**
- * Decode data model from Parquet buffer.
- *
- * OPTIMIZED: Uses toArray() for bulk string extraction instead of per-element .get() calls.
- * Arrow's .get(i) is slow for strings (offset lookup + UTF-8 decode per call).
- * toArray() decodes all strings in one pass which is 10-20x faster for large datasets.
+ * Decode data model from Parquet buffer. Bulk string columns use toArray()
+ * instead of per-element .get() (10-20x faster, no per-row UTF-8 decode); a
+ * NULLABLE numeric column is the exception — see `nullableFloat64Column` in
+ * `parquet-nullable.ts` for why toArray() alone silently turns a null into 0.
  *
  * Format: [entities_len][entities_data][properties_len][properties_data][quantities_len][quantities_data][relationships_len][relationships_data][spatial_len][spatial_data]
  */
 export async function decodeDataModel(data: ArrayBuffer): Promise<DataModel> {
   // Initialize WASM module (only runs once)
   const parquet = await ensureParquetInit();
-  // apache-arrow's browser export map hides the `.d.ts` from TS5's
-  // strict resolver — fall back to `any` for the dynamic import.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const arrow: any = await import('apache-arrow');
+  // Ambient types in `vendor-types.d.ts` cover `tableFromIPC` and `Table`.
+  const arrow = await import('apache-arrow');
 
   const view = new DataView(data);
   let offset = 0;
 
   // Read entities Parquet section
-  const entitiesLen = view.getUint32(offset, true);
-  offset += 4;
-  const entitiesData = new Uint8Array(data, offset, entitiesLen);
-  offset += entitiesLen;
+  let section = readRequiredSection(view, data, 0, data.byteLength, offset, 'entities');
+  const entitiesData = section.data;
+  offset = section.offset;
 
   // Read properties Parquet section
-  const propertiesLen = view.getUint32(offset, true);
-  offset += 4;
-  const propertiesData = new Uint8Array(data, offset, propertiesLen);
-  offset += propertiesLen;
+  section = readRequiredSection(view, data, 0, data.byteLength, offset, 'properties');
+  const propertiesData = section.data;
+  offset = section.offset;
 
   // Read quantities Parquet section
-  const quantitiesLen = view.getUint32(offset, true);
-  offset += 4;
-  const quantitiesData = new Uint8Array(data, offset, quantitiesLen);
-  offset += quantitiesLen;
+  section = readRequiredSection(view, data, 0, data.byteLength, offset, 'quantities');
+  const quantitiesData = section.data;
+  offset = section.offset;
 
   // Read relationships Parquet section
-  const relationshipsLen = view.getUint32(offset, true);
-  offset += 4;
-  const relationshipsData = new Uint8Array(data, offset, relationshipsLen);
-  offset += relationshipsLen;
+  section = readRequiredSection(view, data, 0, data.byteLength, offset, 'relationships');
+  const relationshipsData = section.data;
+  offset = section.offset;
 
   // Read spatial Parquet section
-  const spatialLen = view.getUint32(offset, true);
-  offset += 4;
-  const spatialData = new Uint8Array(data, offset, spatialLen);
+  section = readRequiredSection(view, data, 0, data.byteLength, offset, 'spatial');
+  const spatialData = section.data;
+  offset = section.offset;
 
-  // Parse Parquet tables
-  const entitiesTable = parquet.readParquet(entitiesData);
-  const propertiesTable = parquet.readParquet(propertiesData);
-  const relationshipsTable = parquet.readParquet(relationshipsData);
+  // Read an optional appended length-prefixed section. Returns null only when
+  // no length prefix remains — i.e. an older server/cache that omits the
+  // classification/material/document tables (see the writer in
+  // parquet_data_model.rs). Once a prefix is present, a zero length or a length
+  // that overruns the buffer means the payload is malformed, so we throw rather
+  // than silently dropping data as if it were an old payload.
+  const readOptionalSection = (label: string): Uint8Array<ArrayBuffer> | null => {
+    const r = readLengthPrefixedSection(view, data, 0, data.byteLength, offset, label, false);
+    offset = r.offset;
+    return r.data;
+  };
+  const classificationsData = readOptionalSection('classifications');
+  const materialsData = readOptionalSection('materials');
+  const documentsData = readOptionalSection('documents');
 
-  // Convert to Arrow tables
-  const entitiesArrow = arrow.tableFromIPC(entitiesTable.intoIPCStream());
-  const propertiesArrow = arrow.tableFromIPC(propertiesTable.intoIPCStream());
-  const relationshipsArrow = arrow.tableFromIPC(relationshipsTable.intoIPCStream());
+  const readTable = (bytes: Uint8Array<ArrayBuffer>) => readParquetToArrow(parquet, arrow, bytes);
+  const entitiesArrow = await readTable(entitiesData);
+  const propertiesArrow = await readTable(propertiesData);
+  const relationshipsArrow = await readTable(relationshipsData);
 
   // OPTIMIZED: Extract ALL columns as arrays upfront
   // This is MUCH faster than calling .get(i) millions of times
   // toArray() decodes all strings in one pass vs per-element offset lookup + UTF-8 decode
   const entityIds = entitiesArrow.getChild('entity_id')?.toArray() as Uint32Array;
-  const hasGeometry = entitiesArrow.getChild('has_geometry')?.toArray() as Uint8Array;
+  const hasGeometry = flagColumn(entitiesArrow, 'has_geometry');
   const typeNames = entitiesArrow.getChild('type_name')?.toArray() as string[];
   const globalIds = entitiesArrow.getChild('global_id')?.toArray() as (string | null)[];
   const names = entitiesArrow.getChild('name')?.toArray() as (string | null)[];
   // Description and object_type may not be present in older server versions
   const descriptions = entitiesArrow.getChild('description')?.toArray() as (string | null)[] | undefined;
   const objectTypes = entitiesArrow.getChild('object_type')?.toArray() as (string | null)[] | undefined;
-  const entityCount = entityIds.length;
+  // tag / predefined_type arrive with the v4 payload (issue #1765).
+  const tags = entitiesArrow.getChild('tag')?.toArray() as (string | null)[] | undefined;
+  const predefinedTypes = entitiesArrow.getChild('predefined_type')?.toArray() as (string | null)[] | undefined;
 
-  // Build entity map with pre-extracted arrays (no per-element .get() calls)
-  const entities = new Map<number, EntityMetadata>();
-  for (let i = 0; i < entityCount; i++) {
-    entities.set(entityIds[i], {
-      entity_id: entityIds[i],
-      type_name: typeNames[i] ?? '',
-      global_id: globalIds[i] || undefined,
-      name: names[i] || undefined,
-      description: descriptions?.[i] || undefined,
-      object_type: objectTypes?.[i] || undefined,
-      has_geometry: hasGeometry[i] !== 0,
-    });
-  }
+  // Keep the extracted columns as-is — no per-entity Map or objects (issue
+  // #1841: V8 caps Map at 2^24 entries; rows materialize lazily on access).
+  const entities = new ServerEntityIndex({
+    count: entityIds.length,
+    expressId: entityIds,
+    typeName: typeNames,
+    globalId: globalIds,
+    name: names,
+    description: descriptions,
+    objectType: objectTypes,
+    tag: tags,
+    predefinedType: predefinedTypes,
+    hasGeometry,
+  });
 
   // OPTIMIZED: Extract all property columns as arrays upfront
   const psetIds = propertiesArrow.getChild('pset_id')?.toArray() as Uint32Array;
@@ -170,6 +249,11 @@ export async function decodeDataModel(data: ArrayBuffer): Promise<DataModel> {
   const propertyNamesArr = propertiesArrow.getChild('property_name')?.toArray() as string[];
   const propertyValuesArr = propertiesArrow.getChild('property_value')?.toArray() as string[];
   const propertyTypesArr = propertiesArrow.getChild('property_type')?.toArray() as string[];
+  // Additive v3 column — absent (undefined) for older-server payloads.
+  const dataTypesArr = propertiesArrow.getChild('data_type')?.toArray() as (string | null)[] | undefined;
+  // Additive v5 column: JSON-encoded candidate arrays, sparse (issue #1766).
+  const valuesJsonArr = propertiesArrow.getChild('values_json')?.toArray() as (string | null)[] | undefined;
+  const dataTypeMixedCol = propertiesArrow.getChild('data_type_mixed'); // v7 (#5224)
 
   const propertySets = new Map<number, PropertySet>();
   for (let i = 0; i < psetIds.length; i++) {
@@ -186,12 +270,14 @@ export async function decodeDataModel(data: ArrayBuffer): Promise<DataModel> {
       property_name: propertyNamesArr[i] ?? '',
       property_value: propertyValuesArr[i] ?? '',
       property_type: propertyTypesArr[i] ?? '',
+      data_type: dataTypesArr?.[i] ?? undefined,
+      values: parseValuesJson(valuesJsonArr?.[i]),
+      ...(dataTypeMixedCol?.get(i) === true ? { data_type_mixed: true as const } : {}),
     });
   }
 
   // OPTIMIZED: Parse quantities Parquet table
-  const quantitiesTable = parquet.readParquet(quantitiesData);
-  const quantitiesArrow = arrow.tableFromIPC(quantitiesTable.intoIPCStream());
+  const quantitiesArrow = await readTable(quantitiesData);
 
   // Extract all quantity columns as arrays upfront
   const qsetIds = quantitiesArrow.getChild('qset_id')?.toArray() as Uint32Array;
@@ -224,6 +310,10 @@ export async function decodeDataModel(data: ArrayBuffer): Promise<DataModel> {
   const relTypesArr = relationshipsArrow.getChild('rel_type')?.toArray() as string[];
   const relatingIds = relationshipsArrow.getChild('relating_id')?.toArray() as Uint32Array;
   const relatedIds = relationshipsArrow.getChild('related_id')?.toArray() as Uint32Array;
+  // rel_id arrives with the v6 payload (issue #3860). An older server sends no
+  // such column: leave the field absent rather than defaulting to 0, so a
+  // caller can tell "no id on the wire" from the genuine 0 on synthetic rows.
+  const relIds = relationshipsArrow.getChild('rel_id')?.toArray() as Uint32Array | undefined;
 
   // Pre-allocate array for better performance
   const relationships: Relationship[] = new Array(relatingIds.length);
@@ -233,128 +323,34 @@ export async function decodeDataModel(data: ArrayBuffer): Promise<DataModel> {
       relating_id: relatingIds[i],
       related_id: relatedIds[i],
     };
+    if (relIds !== undefined) relationships[i].rel_id = relIds[i];
   }
 
-  // Parse spatial hierarchy - format: [nodes_len][nodes_data][element_to_storey_len][element_to_storey_data]...
-  const spatialView = new DataView(spatialData.buffer, spatialData.byteOffset, spatialData.byteLength);
-  let spatialOffset = 0;
-
-  // Read nodes table
-  const nodesLen = spatialView.getUint32(spatialOffset, true);
-  spatialOffset += 4;
-  const nodesData = new Uint8Array(spatialData.buffer, spatialData.byteOffset + spatialOffset, nodesLen);
-  spatialOffset += nodesLen;
-
-  // Read lookup tables
-  const elementToStoreyLen = spatialView.getUint32(spatialOffset, true);
-  spatialOffset += 4;
-  const elementToStoreyData = new Uint8Array(spatialData.buffer, spatialData.byteOffset + spatialOffset, elementToStoreyLen);
-  spatialOffset += elementToStoreyLen;
-
-  const elementToBuildingLen = spatialView.getUint32(spatialOffset, true);
-  spatialOffset += 4;
-  const elementToBuildingData = new Uint8Array(spatialData.buffer, spatialData.byteOffset + spatialOffset, elementToBuildingLen);
-  spatialOffset += elementToBuildingLen;
-
-  const elementToSiteLen = spatialView.getUint32(spatialOffset, true);
-  spatialOffset += 4;
-  const elementToSiteData = new Uint8Array(spatialData.buffer, spatialData.byteOffset + spatialOffset, elementToSiteLen);
-  spatialOffset += elementToSiteLen;
-
-  const elementToSpaceLen = spatialView.getUint32(spatialOffset, true);
-  spatialOffset += 4;
-  const elementToSpaceData = new Uint8Array(spatialData.buffer, spatialData.byteOffset + spatialOffset, elementToSpaceLen);
-  spatialOffset += elementToSpaceLen;
-
-  // Read project_id (final u32)
-  const projectId = spatialView.getUint32(spatialOffset, true);
-
-  // OPTIMIZED: Parse nodes Parquet table with bulk array extraction
-  const nodesTable = parquet.readParquet(nodesData);
-  const nodesArrow = arrow.tableFromIPC(nodesTable.intoIPCStream());
-
-  // Extract ALL columns as arrays upfront (same optimization as entities)
-  const spatialEntityIds = nodesArrow.getChild('entity_id')?.toArray() as Uint32Array;
-  const parentIdsArr = nodesArrow.getChild('parent_id')?.toArray() as Uint32Array;
-  const levels = nodesArrow.getChild('level')?.toArray() as Uint16Array;
-  const pathsArr = nodesArrow.getChild('path')?.toArray() as string[];
-  const spatialTypeNamesArr = nodesArrow.getChild('type_name')?.toArray() as string[];
-  const spatialNamesArr = nodesArrow.getChild('name')?.toArray() as (string | null)[];
-  const elevationsArr = nodesArrow.getChild('elevation')?.toArray() as (number | null)[];
-  const childrenIdsList = nodesArrow.getChild('children_ids');
-  const elementIdsList = nodesArrow.getChild('element_ids');
-
-  // Pre-allocate array for spatial nodes
-  const nodeCount = spatialEntityIds.length;
-  const spatialNodes: SpatialNode[] = new Array(nodeCount);
-
-  for (let i = 0; i < nodeCount; i++) {
-    // For list arrays, we still need .get(i) but use spread for faster copy
-    let childrenIds: number[] = [];
-    let elementIds: number[] = [];
-
-    if (childrenIdsList) {
-      const childrenVector = childrenIdsList.get(i) as { toArray(): Uint32Array } | null;
-      if (childrenVector) {
-        // Use spread operator - slightly faster than Array.from for small arrays
-        childrenIds = [...childrenVector.toArray()];
-      }
-    }
-
-    if (elementIdsList) {
-      const elementVector = elementIdsList.get(i) as { toArray(): Uint32Array } | null;
-      if (elementVector) {
-        elementIds = [...elementVector.toArray()];
-      }
-    }
-
-    spatialNodes[i] = {
-      entity_id: spatialEntityIds[i],
-      parent_id: parentIdsArr[i] ?? 0,
-      level: levels[i],
-      path: pathsArr[i] ?? '',
-      type_name: spatialTypeNamesArr[i] ?? '',
-      name: spatialNamesArr[i] || undefined,
-      elevation: elevationsArr[i] ?? undefined,
-      children_ids: childrenIds,
-      element_ids: elementIds,
-    };
-  }
-
-  // OPTIMIZED: Parse lookup tables in parallel using Promise.all
-  // Each table is independent, so we can parse them concurrently
-  const parseLookupTable = (tableData: Uint8Array): Map<number, number> => {
-    const table = parquet.readParquet(tableData);
-    const arrowTable = arrow.tableFromIPC(table.intoIPCStream());
-    const elemIds = arrowTable.getChild('element_id')?.toArray() as Uint32Array;
-    const spatIds = arrowTable.getChild('spatial_id')?.toArray() as Uint32Array;
-    const map = new Map<number, number>();
-    for (let i = 0; i < elemIds.length; i++) {
-      map.set(elemIds[i], spatIds[i]);
-    }
-    return map;
-  };
-
-  // Parse all 4 lookup tables (these are typically small, but parallelizing still helps)
-  const [elementToStorey, elementToBuilding, elementToSite, elementToSpace] = [
-    parseLookupTable(elementToStoreyData),
-    parseLookupTable(elementToBuildingData),
-    parseLookupTable(elementToSiteData),
-    parseLookupTable(elementToSpaceData),
-  ];
+  const tail = await decodeDataModelTail(spatialData, classificationsData, materialsData, documentsData, readTable);
 
   return {
     entities,
     propertySets,
     quantitySets,
     relationships,
-    spatialHierarchy: {
-      nodes: spatialNodes,
-      project_id: projectId,
-      element_to_storey: elementToStorey,
-      element_to_building: elementToBuilding,
-      element_to_site: elementToSite,
-      element_to_space: elementToSpace,
-    },
+    ...tail,
   };
+}
+
+/** Parse a v5 `values_json` cell into the candidate array; undefined for
+ *  null/absent cells. A malformed cell is logged (never silently swallowed —
+ *  it would make IDS fall back to the display value and risk a false result)
+ *  and treated as no candidates so the rest of the payload still decodes. */
+function parseValuesJson(cell: string | null | undefined): string[] | undefined {
+  if (!cell) return undefined;
+  try {
+    const parsed = JSON.parse(cell);
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed.map(String) : undefined;
+  } catch (err) {
+    console.warn(
+      `[data-model-decoder] malformed values_json, dropping property candidates: ${String(cell).slice(0, 120)}`,
+      err,
+    );
+    return undefined;
+  }
 }

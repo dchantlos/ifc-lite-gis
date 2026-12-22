@@ -18,7 +18,8 @@
  */
 
 import { createHeadlessContext, createStreamingContext } from '../loader.js';
-import { printJson, fatal, hasFlag, getFlag, validateViewerPort } from '../output.js';
+import { printJson, fatal, hasFlag, getFlag, validateViewerPort, validateLimit } from '../output.js';
+import { formatErrorMessage } from './cli-bim-types.js';
 
 /** Known flags that take a value argument */
 const EVAL_VALUE_FLAGS = new Set(['--type', '--limit', '--viewer']);
@@ -76,9 +77,20 @@ export async function evalCommand(args: string[]): Promise<void> {
       return 'Ifc' + trimmed;
     });
     let entities = bim.query().byType(...types).toArray();
-    if (limitStr) entities = entities.slice(0, parseInt(limitStr, 10));
+    // Validated, not parseInt'd: a non-numeric --limit yields NaN and
+    // slice(0, NaN) returns [], so a typo silently evaluated nothing and
+    // reported success. Same guard as export --limit.
+    const evalLimit = validateLimit(limitStr);
+    if (evalLimit !== undefined) entities = entities.slice(0, evalLimit);
 
-    const results: any[] = [];
+    interface EvalEntityResult {
+      Name: string;
+      Type: string;
+      GlobalId: string;
+      result?: unknown;
+      error?: string;
+    }
+    const results: EvalEntityResult[] = [];
     const evalFn = buildEvalFunction(expression, ['bim', 'ref', 'entity']);
 
     for (const entity of entities) {
@@ -91,12 +103,12 @@ export async function evalCommand(args: string[]): Promise<void> {
           GlobalId: entity.globalId,
           result: resolved ?? null,
         });
-      } catch (err: any) {
+      } catch (err: unknown) {
         results.push({
           Name: entity.name,
           Type: entity.type,
           GlobalId: entity.globalId,
-          error: err.message,
+          error: formatErrorMessage(err),
         });
       }
     }
@@ -106,7 +118,7 @@ export async function evalCommand(args: string[]): Promise<void> {
     } else {
       for (const r of results) {
         const val = r.error ? `ERROR: ${r.error}` : formatValue(r.result);
-        process.stdout.write(`${r.Name ?? r.GlobalId}: ${val}\n`);
+        process.stdout.write(`${r.Name || r.GlobalId}: ${val}\n`);
       }
       process.stderr.write(`\n${results.length} entities evaluated\n`);
     }
@@ -131,8 +143,8 @@ export async function evalCommand(args: string[]): Promise<void> {
     } else {
       process.stdout.write(String(resolved) + '\n');
     }
-  } catch (err: any) {
-    fatal(`Evaluation error: ${err.message}`);
+  } catch (err: unknown) {
+    fatal(`Evaluation error: ${formatErrorMessage(err)}`);
   }
 }
 

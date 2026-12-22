@@ -4,20 +4,22 @@
 
 import { mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import { getPackageVersion } from '../utils/config-fixers.js';
+import { writeServerNativeExamples } from './server-native-examples.js';
+import { getPinnedPackageVersion } from '../utils/config-fixers.js';
 
 /**
  * Scaffold a native-binary IFC processing server with TypeScript client examples.
  * No Docker required -- the server binary is downloaded and run via npm scripts.
  */
 export function createServerNativeTemplate(targetDir: string, projectName: string) {
-  const serverBinVersion = getPackageVersion('@ifc-lite/server-bin');
-  const serverClientVersion = getPackageVersion('@ifc-lite/server-client');
+  const serverBinVersion = getPinnedPackageVersion('@ifc-lite/server-bin');
+  const serverClientVersion = getPinnedPackageVersion('@ifc-lite/server-client');
 
   // package.json
   writeFileSync(join(targetDir, 'package.json'), JSON.stringify({
     name: projectName,
     version: '0.1.0',
+    private: true,
     type: 'module',
     description: 'IFC processing server (native binary) with TypeScript client',
     scripts: {
@@ -39,7 +41,7 @@ export function createServerNativeTemplate(targetDir: string, projectName: strin
       '@types/node': '^20.0.0',
     },
     optionalDependencies: {
-      'parquet-wasm': '^0.6.0',
+      'parquet-wasm': '^0.7.2',
       'apache-arrow': '^17.0.0',
     },
   }, null, 2));
@@ -106,7 +108,7 @@ MAX_BATCH_SIZE=1000
 # Cache directory (relative or absolute path)
 CACHE_DIR=./.cache
 
-# Cache retention in days
+# Days after it was written that a cache entry expires (0 = keep until deleted)
 CACHE_MAX_AGE_DAYS=7
 `);
 
@@ -143,169 +145,7 @@ npm-debug.log*
   // Create src directory
   mkdirSync(join(targetDir, 'src'));
 
-  // src/example.ts
-  writeFileSync(join(targetDir, 'src', 'example.ts'), `/**
- * IFC-Lite Native Server Example
- *
- * This example demonstrates using the IFC-Lite server with native binary.
- * No Docker required - the binary is downloaded and run automatically.
- *
- * Usage:
- *   1. Start the server: npm run server:start
- *   2. In another terminal: npm run example ./your-model.ifc
- */
-
-import { IfcServerClient } from '@ifc-lite/server-client';
-import { readFileSync, existsSync } from 'fs';
-
-const SERVER_URL = process.env.SERVER_URL || 'http://localhost:8080';
-
-async function main() {
-  const client = new IfcServerClient({
-    baseUrl: SERVER_URL,
-    timeout: 300000,
-  });
-
-  // Check server
-  console.log('Checking server health...');
-  try {
-    const health = await client.health();
-    console.log(\`Server status: \${health.status}\`);
-  } catch (error) {
-    console.error('Failed to connect to server.');
-    console.error('Start it with: npm run server:start');
-    process.exit(1);
-  }
-
-  const ifcPath = process.argv[2];
-  if (!ifcPath) {
-    console.log(\`
-Usage: npm run example <path-to-ifc-file>
-
-Example:
-  npm run example ./model.ifc
-\`);
-    return;
-  }
-
-  if (!existsSync(ifcPath)) {
-    console.error(\`File not found: \${ifcPath}\`);
-    process.exit(1);
-  }
-
-  const nodeBuffer = readFileSync(ifcPath);
-  const buffer = nodeBuffer.buffer.slice(
-    nodeBuffer.byteOffset,
-    nodeBuffer.byteOffset + nodeBuffer.byteLength,
-  ) as ArrayBuffer;
-  console.log(\`\\nParsing: \${ifcPath}\`);
-  console.log(\`File size: \${(nodeBuffer.length / 1024 / 1024).toFixed(2)} MB\`);
-
-  const startTime = performance.now();
-
-  try {
-    const parquetAvailable = await client.isParquetSupported();
-
-    if (parquetAvailable) {
-      console.log('Using Parquet format (15x smaller)');
-      const result = await client.parseParquet(buffer);
-      const elapsed = performance.now() - startTime;
-
-      console.log(\`\\nComplete in \${elapsed.toFixed(0)}ms\`);
-      console.log(\`  Meshes: \${result.meshes.length}\`);
-      console.log(\`  Payload: \${(result.parquet_stats.payload_size / 1024).toFixed(1)} KB\`);
-
-      if (result.stats) {
-        console.log(\`  Triangles: \${result.stats.total_triangles}\`);
-      }
-    } else {
-      console.log('Using JSON format');
-      const result = await client.parse(buffer);
-      const elapsed = performance.now() - startTime;
-
-      console.log(\`\\nComplete in \${elapsed.toFixed(0)}ms\`);
-      console.log(\`  Meshes: \${result.meshes.length}\`);
-    }
-  } catch (error) {
-    console.error('Parse failed:', error);
-    process.exit(1);
-  }
-}
-
-main().catch(console.error);
-`);
-
-  // src/example-stream.ts
-  writeFileSync(join(targetDir, 'src', 'example-stream.ts'), `/**
- * IFC-Lite Native Server Streaming Example
- *
- * For large files (>50MB) - geometry arrives in batches.
- *
- * Usage:
- *   1. Start the server: npm run server:start
- *   2. In another terminal: npm run example:stream ./large-model.ifc
- */
-
-import { IfcServerClient } from '@ifc-lite/server-client';
-import { readFileSync, existsSync } from 'fs';
-
-const SERVER_URL = process.env.SERVER_URL || 'http://localhost:8080';
-
-async function main() {
-  const client = new IfcServerClient({
-    baseUrl: SERVER_URL,
-    timeout: 600000,
-  });
-
-  try {
-    await client.health();
-    console.log('Server connected');
-  } catch {
-    console.error('Server not available. Start with: npm run server:start');
-    process.exit(1);
-  }
-
-  const ifcPath = process.argv[2];
-  if (!ifcPath || !existsSync(ifcPath)) {
-    console.log('Usage: npm run example:stream <path-to-ifc-file>');
-    process.exit(1);
-  }
-
-  const parquetAvailable = await client.isParquetSupported();
-  if (!parquetAvailable) {
-    console.error('Streaming requires parquet-wasm and apache-arrow.');
-    console.error('Install with: npm install parquet-wasm apache-arrow');
-    process.exit(1);
-  }
-
-  const nodeBuffer = readFileSync(ifcPath);
-  const buffer = nodeBuffer.buffer.slice(
-    nodeBuffer.byteOffset,
-    nodeBuffer.byteOffset + nodeBuffer.byteLength,
-  ) as ArrayBuffer;
-  console.log(\`\\nStreaming: \${ifcPath} (\${(nodeBuffer.length / 1024 / 1024).toFixed(1)} MB)\`);
-
-  const startTime = performance.now();
-  let totalMeshes = 0;
-
-  try {
-    const result = await client.parseParquetStream(buffer, (batch) => {
-      totalMeshes += batch.meshes.length;
-      console.log(\`  Batch #\${batch.batch_number}: +\${batch.meshes.length} meshes (total: \${totalMeshes})\`);
-    });
-
-    const elapsed = performance.now() - startTime;
-    console.log(\`\\nComplete in \${elapsed.toFixed(0)}ms\`);
-    console.log(\`  Total meshes: \${result.total_meshes}\`);
-
-  } catch (error) {
-    console.error('Streaming failed:', error);
-    process.exit(1);
-  }
-}
-
-main().catch(console.error);
-`);
+  writeServerNativeExamples(targetDir);
 
   // src/index.ts
   writeFileSync(join(targetDir, 'src', 'index.ts'), `/**
@@ -336,7 +176,7 @@ IFC processing server using native binary - no Docker required.
 
 \`\`\`bash
 # Install dependencies (downloads server binary automatically)
-npm install
+npm ci
 
 # Start the server
 npm run server:start
@@ -366,17 +206,16 @@ npm run example ./your-model.ifc
 
 ## Configuration
 
-Set environment variables to configure the server:
+Set environment variables (or the matching kebab-case flags) to configure the server:
 
 \`\`\`bash
-# Custom port
-PORT=3001 npm run server:start
 
 # Debug logging
 RUST_LOG=debug npm run server:start
 
-# Multiple options
+# Multiple options, as variables or as flags (--port sets PORT)
 PORT=3001 WORKER_THREADS=8 npm run server:start
+npm run server:start -- --port 3001 --worker-threads 8
 \`\`\`
 
 See \`.env.example\` for all options.
@@ -412,8 +251,8 @@ npx create-ifc-lite my-app --template server
 
 ## Learn More
 
-- [IFC-Lite Documentation](https://louistrue.github.io/ifc-lite/)
-- [GitHub Repository](https://github.com/louistrue/ifc-lite)
+- [IFC-Lite Documentation](https://ifclite.dev/docs/)
+- [GitHub Repository](https://github.com/LTplus-AG/ifc-lite)
 `);
 
   console.log('  Created package.json');

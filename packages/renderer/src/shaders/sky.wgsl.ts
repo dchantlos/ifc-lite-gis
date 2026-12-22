@@ -1,0 +1,100 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+/**
+ * Procedural sky background — a single fullscreen triangle drawn at the far
+ * plane (reverse-Z: z = 0) before any geometry. Analytic zenith/horizon/
+ * ground gradient plus a sun disc + glow, driven by the same sun direction
+ * the geometry lighting uses.
+ *
+ * Tonemapping note: the geometry shader applies its highlight roll-off and
+ * sRGB encode at the end of its fragment stage (not in a post pass), so the
+ * sky runs the same shared functions or it would read as a different "film
+ * stock" than the model. The gradient colours are linear radiance.
+ *
+ * Both projection modes use a perspective-style fan of view rays so the
+ * orthographic sky still has a gradient. The shader writes the object-ID clear
+ * value so the sky cannot be picked.
+ *
+ * The below-horizon blend spans -0.5 to 0 (#5583). A narrower blend creates an
+ * abrupt band in a downward-pitched view. Complement the ascending smoothstep
+ * because reversed constant edges fail shader validation. The sun disc is
+ * slightly oversized for visibility, fades after sunset, and stays off the
+ * ground. Keep these notes outside the template to avoid shipping them as JS.
+ */
+import { colorTransferWgsl } from './color-transfer.wgsl.js';
+
+export const skyShaderSource = `
+        struct SkyUniforms {
+          camRight: vec3<f32>,
+          tanHalfFovX: f32,
+          camUp: vec3<f32>,
+          tanHalfFovY: f32,
+          camForward: vec3<f32>,
+          exposure: f32,
+          sunDirection: vec3<f32>,
+          sunIntensity: f32,
+          zenithColor: vec3<f32>,
+          lensShiftX: f32,
+          horizonColor: vec3<f32>,
+          lensShiftY: f32,
+          groundColor: vec3<f32>,
+          _pad2: f32,
+        }
+        @binding(0) @group(0) var<uniform> sky: SkyUniforms;
+
+        struct VertexOutput {
+          @builtin(position) position: vec4<f32>,
+          @location(0) ndc: vec2<f32>,
+        }
+
+        @vertex
+        fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOutput {
+          let x = f32((vi << 1u) & 2u) * 2.0 - 1.0;
+          let y = f32(vi & 2u) * 2.0 - 1.0;
+          var out: VertexOutput;
+          out.position = vec4<f32>(x, y, 0.0, 1.0);
+          out.ndc = vec2<f32>(x, y);
+          return out;
+        }
+
+        ${colorTransferWgsl}
+
+        struct FragmentOutput {
+          @location(0) color: vec4<f32>,
+          @location(1) objectIdEncoded: vec4<f32>,
+        }
+
+        @fragment
+        fn fs_main(input: VertexOutput) -> FragmentOutput {
+          let dir = normalize(
+            sky.camForward
+            + (input.ndc.x - sky.lensShiftX) * sky.tanHalfFovX * sky.camRight
+            + (input.ndc.y - sky.lensShiftY) * sky.tanHalfFovY * sky.camUp
+          );
+          let elevation = dir.y;
+
+          let zenithMix = pow(clamp(elevation, 0.0, 1.0), 0.45);
+          var color = mix(sky.horizonColor, sky.zenithColor, zenithMix);
+
+          let groundMix = 1.0 - smoothstep(-0.5, 0.0, elevation);
+          color = mix(color, sky.groundColor, groundMix);
+
+          let cosSun = dot(dir, sky.sunDirection);
+          let disc = smoothstep(0.99985, 0.99995, cosSun);
+          let glow = pow(max(cosSun, 0.0), 350.0) * 0.5
+                   + pow(max(cosSun, 0.0), 24.0) * 0.12;
+          let sunVisible = smoothstep(-0.06, 0.02, sky.sunDirection.y) * (1.0 - groundMix);
+          let sunTint = vec3<f32>(1.0, 0.92, 0.78);
+          color += (disc * 6.0 + glow) * max(sky.sunIntensity, 0.0) * sunVisible * sunTint;
+
+          color *= sky.exposure;
+          color = rasterSceneColor(color);
+
+          var out: FragmentOutput;
+          out.color = vec4<f32>(color, 1.0);
+          out.objectIdEncoded = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+          return out;
+        }
+      `;

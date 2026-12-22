@@ -15,9 +15,13 @@
  *   ifc-lite analyze model.ifc --viewer 3456 --rules rules.json
  */
 
+import { localModelPath } from '../model-input.js';
+import { guardOutputs } from '../same-file.js';
 import { readFile } from 'node:fs/promises';
+import { viewerUrl } from '@ifc-lite/viewer-core/url';
 import { createStreamingContext } from '../loader.js';
-import { fatal, getFlag, hasFlag, printJson, validateViewerPort } from '../output.js';
+import { exactNumber } from './number-flags.js';
+import { fatal, getFlag, hasFlag, positionals, printJson, validateViewerPort, writeOutput } from '../output.js';
 import type { BimContext, EntityRef, EntityData } from '@ifc-lite/sdk';
 
 interface AnalyzeRule {
@@ -52,11 +56,12 @@ const NAMED_COLORS: Record<string, [number, number, number, number]> = {
   gray: [0.5, 0.5, 0.5, 1],
 };
 
-function resolveColor(c: string | undefined): [number, number, number, number] {
+export function resolveColor(c: string | undefined): [number, number, number, number] {
   if (!c) return [1, 0, 0, 1];
   if (NAMED_COLORS[c.toLowerCase()]) return NAMED_COLORS[c.toLowerCase()];
-  const parts = c.split(',').map(Number);
-  if (parts.length >= 3) return [parts[0], parts[1], parts[2], parts[3] ?? 1];
+  const parts = c.split(',').map(exactNumber);
+  // A component that is blank or not a number (`1,abc,0`, `,0.5,0`) falls back to red like a malformed list.
+  if (parts.length >= 3 && parts.every((p) => !Number.isNaN(p))) return [parts[0], parts[1], parts[2], parts[3] ?? 1];
   return [1, 0, 0, 1];
 }
 
@@ -137,7 +142,9 @@ function getNumericValue(
   return getQuantityValue(bim, ref, undefined, path);
 }
 
-function evaluateWhere(
+const warnedThresholds = new Set<string>();
+
+export function evaluateWhere(
   bim: BimContext,
   ref: EntityRef,
   whereClause: string,
@@ -162,8 +169,14 @@ function evaluateWhere(
     }
   }
 
-  const numExpected = parseFloat(expected);
-  if (value === undefined || isNaN(numExpected)) return false;
+  // The whole threshold must be a number: `parseFloat('3,5')` is 3, so a
+  // decimal comma matched against the wrong limit.
+  const numExpected = exactNumber(expected);
+  if (Number.isNaN(numExpected) && !warnedThresholds.has(expected)) {
+    warnedThresholds.add(expected);
+    process.stderr.write(`Warning: --where threshold ${JSON.stringify(expected)} is not a number (decimal point only; text is not compared), so it matches nothing.\n`);
+  }
+  if (value === undefined || Number.isNaN(numExpected)) return false;
   switch (op) {
     case '>': return value > numExpected;
     case '<': return value < numExpected;
@@ -175,17 +188,35 @@ function evaluateWhere(
   }
 }
 
-async function sendViewerCommand(port: number, cmd: Record<string, unknown>): Promise<void> {
-  await fetch(`http://localhost:${port}/api/command`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(cmd),
-  }).catch(() => {});
+/** The viewer results are pushed to; `failed` once a command did not reach it or was refused. */
+type ViewerTarget = { port: number; failed: boolean };
+
+/**
+ * Push one command. The first failure is reported as `view --send` does and stops further
+ * commands; the analysis goes on, because its matches do not depend on the viewer.
+ */
+async function sendViewerCommand(viewer: ViewerTarget, cmd: Record<string, unknown>): Promise<void> {
+  if (viewer.failed) return;
+  let failure: string;
+  try {
+    const resp = await fetch(viewerUrl(viewer.port, '/api/command'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(cmd),
+    });
+    if (resp.ok) return;
+    failure = `Viewer HTTP ${resp.status}: ${resp.statusText}`;
+  } catch (e: unknown) {
+    failure = `Could not connect to viewer at port ${viewer.port}: ${(e as Error).message}`;
+  }
+  viewer.failed = true;
+  process.exitCode = 1;
+  process.stderr.write(`Error: ${failure}\n`);
 }
 
 async function runRule(
   bim: BimContext,
-  viewerPort: number,
+  viewer: ViewerTarget,
   rule: AnalyzeRule,
 ): Promise<MatchResult> {
   // Get all entities of the specified type
@@ -212,9 +243,16 @@ async function runRule(
 
   const matchedIds = matched.map(e => e.ref.expressId);
 
-  // Push visualization — isolate BEFORE colorize so colors aren't wiped
-  if (rule.isolate && matchedIds.length > 0) {
-    await sendViewerCommand(viewerPort, {
+  // Push visualization — isolate BEFORE colorize so colors aren't wiped.
+  // Send whenever `--isolate` was requested, even when the rule matched
+  // nothing: `viewer-html.ts`'s `isolateEntities` handler fades every
+  // entity NOT in `ids` (empty `ids` fades everything), so an empty send
+  // correctly shows "this rule matched zero elements" as an empty
+  // viewport. Gating on `matchedIds.length > 0` used to skip the command
+  // entirely in that case, silently leaving whatever was on screen before
+  // instead of reflecting the zero-match result.
+  if (rule.isolate) {
+    await sendViewerCommand(viewer, {
       action: 'isolateEntities',
       ids: matchedIds,
     });
@@ -243,7 +281,7 @@ async function runRule(
     for (const [bucket, ids] of buckets) {
       const t = (bucket + 0.5) / BUCKET_COUNT;
       const color = interpolateColor(t, palette);
-      await sendViewerCommand(viewerPort, {
+      await sendViewerCommand(viewer, {
         action: 'colorizeEntities',
         ids,
         color,
@@ -251,7 +289,7 @@ async function runRule(
     }
   } else if (matchedIds.length > 0) {
     const color = resolveColor(rule.color);
-    await sendViewerCommand(viewerPort, {
+    await sendViewerCommand(viewer, {
       action: 'colorizeEntities',
       ids: matchedIds,
       color,
@@ -259,7 +297,7 @@ async function runRule(
   }
 
   if (rule.flyto && matchedIds.length > 0) {
-    await sendViewerCommand(viewerPort, {
+    await sendViewerCommand(viewer, {
       action: 'flyto',
       ids: matchedIds,
     });
@@ -273,26 +311,35 @@ async function runRule(
   };
 }
 
+/**
+ * Every flag `analyzeCommand` reads with `getFlag`. Positional detection skips
+ * the token after each one, so a flag value written before the file path
+ * (`analyze --name Walls model.ifc`) is never taken as the input file. Keep
+ * this in step with the `getFlag` calls below.
+ */
+const ANALYZE_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '--viewer', '--rules', '--out', '--name', '--type', '--missing', '--where',
+  '--heatmap', '--palette', '--color',
+]);
+
 export async function analyzeCommand(args: string[]): Promise<void> {
   const viewerPortStr = getFlag(args, '--viewer');
   if (!viewerPortStr) {
-    fatal('Usage: ifc-lite analyze <file.ifc> --viewer <port> [options]\n\n--viewer is required to push results to the 3D viewer.');
+    fatal('Usage: ifc-lite analyze <file.ifc> --viewer <port> [--out file] [options]\n\n--viewer is required to push results to the 3D viewer.');
   }
   const viewerPort = validateViewerPort(viewerPortStr)!;
 
   const rulesFile = getFlag(args, '--rules');
   const jsonOutput = hasFlag(args, '--json');
+  const outPath = getFlag(args, '--out');
 
   // Find the IFC file
-  const positional = args.filter(
-    a => !a.startsWith('-') &&
-    !['--viewer', '--rules', '--type', '--missing', '--where', '--color',
-      '--heatmap', '--palette', '--out'].includes(args[args.indexOf(a) - 1] ?? ''),
-  );
+  const positional = positionals(args, ANALYZE_VALUE_FLAGS);
   if (positional.length === 0) {
     fatal('Usage: ifc-lite analyze <file.ifc> --viewer <port> [options]');
   }
   const filePath = positional[0];
+  guardOutputs([localModelPath(filePath), rulesFile], { '--out': outPath });
 
   // Load model with streaming viewer support
   process.stderr.write(`Loading ${filePath}...\n`);
@@ -322,9 +369,10 @@ export async function analyzeCommand(args: string[]): Promise<void> {
     }];
   }
 
+  const viewer: ViewerTarget = { port: viewerPort, failed: false };
   const results: MatchResult[] = [];
   for (const rule of rules) {
-    const result = await runRule(bim, viewerPort, rule);
+    const result = await runRule(bim, viewer, rule);
     results.push(result);
 
     if (!jsonOutput) {
@@ -334,7 +382,13 @@ export async function analyzeCommand(args: string[]): Promise<void> {
     }
   }
 
-  if (jsonOutput) {
+  if (outPath) {
+    // --out was previously excluded from positional-arg detection (so its
+    // value was never mistaken for the input file) but never actually
+    // written — a silent no-op. Route the results there, mirroring the
+    // writeOutput convention used by every other file-producing command.
+    await writeOutput(JSON.stringify(results, null, 2) + '\n', outPath);
+  } else if (jsonOutput) {
     printJson(results);
   } else {
     // Summary line

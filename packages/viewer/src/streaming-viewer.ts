@@ -17,15 +17,16 @@ import type {
   VisibilityBackendMethods,
   EntityRef,
 } from '@ifc-lite/sdk';
+import { viewerUrl } from './url.js';
 
 /** Post a command to the running viewer server. Fire-and-forget. */
 function sendCommand(port: number, cmd: Record<string, unknown>): void {
-  fetch(`http://localhost:${port}/api/command`, {
+  fetch(viewerUrl(port, '/api/command'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(cmd),
   }).catch(() => {
-    /* silent — viewer may have closed */
+    // swallow-ok: fire-and-forget streaming command; viewer server may have already closed
   });
 }
 
@@ -57,7 +58,8 @@ export function createStreamingViewerAdapter(port: number): ViewerBackendMethods
     },
 
     resetColors(refs?: EntityRef[]): void {
-      if (refs && refs.length > 0) {
+      if (refs?.length === 0) return;
+      if (refs) {
         sendCommand(port, {
           action: 'resetColorEntities',
           ids: refsToIds(refs),
@@ -75,6 +77,16 @@ export function createStreamingViewerAdapter(port: number): ViewerBackendMethods
     },
 
     setSection(section: unknown): void {
+      // `bim.viewer.clearSection()` calls this with `null` (see
+      // ViewerNamespace.clearSection). The server's 'section' handler falls
+      // back to a default y-axis plane through the model center when
+      // `cmd.section` is falsy, rather than clearing anything — so a null
+      // section must go over the wire as the server's dedicated
+      // 'clearSection' action, not as `{action: 'section', section: null}`.
+      if (section === null) {
+        sendCommand(port, { action: 'clearSection' });
+        return;
+      }
       sendCommand(port, {
         action: 'section',
         section,

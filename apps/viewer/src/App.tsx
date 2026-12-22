@@ -9,20 +9,62 @@
  * at boot, react to popstate, and switch by prefix. The handful of routes:
  *
  *   /                  → main WebGL viewer (default)
- *   /settings          → desktop-shell account / API-key management (Tauri)
+ *   /scene-viewer      → the GIS fork's full-screen ArcGIS scene
  *   /mcp[/...]         → @ifc-lite/mcp marketing surface
  */
 
-import { ViewerLayout } from './components/viewer/ViewerLayout';
-import { SettingsPage } from './components/viewer/SettingsPage';
-import { McpLanding } from './components/mcp/McpLanding';
-import { McpPlayground } from './components/mcp/McpPlayground';
-import { ArcgisSceneViewerPage } from './components/viewer/properties/ArcgisSceneViewerPage';
-import { BimProvider } from './sdk/BimProvider';
+import { ViewerRoot } from './components/viewer/ViewerRoot';
+import type { FileSourceProviderFactory } from './services/sources/source-host';
 import { Toaster } from './components/ui/toast';
-import { useEffect, useState } from 'react';
+import { ChunkErrorBoundary } from './components/ChunkErrorBoundary';
+import { StaleDeploymentNotice } from './components/StaleDeploymentNotice';
+import { Suspense, useEffect, useState } from 'react';
+import { lazyChunk } from '@/lib/lazy-chunk';
+import { HostingAnalytics } from './components/HostingAnalytics';
+import { usePrivacyDisclosure } from './hooks/usePrivacyDisclosure';
+import { HANDOFF_CALLBACK, HANDOFF_PATH, normalizeRoutePath, SCENE_VIEWER_PATH } from './route-path';
+import { isFeatureEnabled } from '@/lib/features';
 
-export function App() {
+// The /mcp marketing surface pulls in three.js (HeroScene / PlaygroundViewer)
+// and its own component tree — none of which the main `/` viewer route needs.
+// Statically importing McpLanding/McpPlayground dragged all of it into the
+// entry's static import graph, so `/` preloaded three.js (~140 KB br) and the
+// marketing chunks on every first paint. Loading these two roots lazily moves
+// three.js + the marketing code into their own async chunks, off the `/`
+// critical path. ViewerLayout stays static — it IS the `/` route, so keeping it
+// eager avoids an extra round-trip for the overwhelmingly common case.
+const McpLanding = lazyChunk(() =>
+  import('./components/mcp/McpLanding').then((m) => ({ default: m.McpLanding })),
+);
+const McpPlayground = lazyChunk(() =>
+  import('./components/mcp/McpPlayground').then((m) => ({ default: m.McpPlayground })),
+);
+const RteGpuWitness = lazyChunk(() =>
+  import('./e2e/RteGpuWitness').then((m) => ({ default: m.RteGpuWitness })),
+);
+
+const RegistryLaunchRoute = lazyChunk(() => import('./components/sources/RegistryLaunchRoute'));
+const ArcgisSceneViewerPage = lazyChunk(() => import('./components/viewer/properties/ArcgisSceneViewerPage'));
+
+// Neutral full-viewport placeholder while a lazy MCP route chunk loads. Both
+// /mcp routes render on a near-black stage (McpLanding's `NIGHT` = #0a0a0c), so
+// matching it here means the async chunk resolves with no color flash.
+function RouteFallback() {
+  return <div style={{ minHeight: '100vh', background: '#0a0a0c' }} />;
+}
+
+export interface AppProps {
+  /** Host-supplied file-source providers; see `ViewerBootstrapOptions` in `bootstrap.tsx`. */
+  sourceProviders?: readonly FileSourceProviderFactory[];
+}
+
+/** The first-visit notice on the pages outside the viewer; analytics there start after it. */
+function StandalonePrivacyNotice() {
+  usePrivacyDisclosure({ standalone: true });
+  return null;
+}
+
+export function App({ sourceProviders }: AppProps = {}) {
   const [pathname, setPathname] = useState(() => window.location.pathname);
 
   useEffect(() => {
@@ -37,51 +79,74 @@ export function App() {
   // IFCs in-browser, but uses its own minimal pipeline (parser → headless
   // backend → BimContext) rather than the full viewer stack.
   //
-  // Strip the Vite base path (e.g. "/ifc-lite-gis/" on GitHub Pages, "/"
-  // locally) before matching routes so the same checks work on both hosts.
-  const baseUrl = import.meta.env.BASE_URL || '/';
-  const baseTrimmed = baseUrl.replace(/\/$/, '');
-  const withoutBase = baseTrimmed && pathname.startsWith(baseTrimmed)
-    ? pathname.slice(baseTrimmed.length) || '/'
-    : pathname;
-
   // Normalise the trailing slash before matching so `/mcp/playground/`
   // (e.g. shared from a browser address bar that auto-appends `/`) hits
   // the playground branch instead of falling through to the landing.
-  const normalizedPath = withoutBase.length > 1 && withoutBase.endsWith('/')
-    ? withoutBase.slice(0, -1)
-    : withoutBase;
+  const normalizedPath = normalizeRoutePath(pathname);
+  if (normalizedPath === SCENE_VIEWER_PATH && isFeatureEnabled('privacy.third-party')) {
+    return (
+      <ChunkErrorBoundary key={normalizedPath} label="3D view">
+        <Suspense fallback={<RouteFallback />}>
+          <ArcgisSceneViewerPage />
+        </Suspense>
+      </ChunkErrorBoundary>
+    );
+  }
+  if (normalizedPath === HANDOFF_PATH || normalizedPath === HANDOFF_CALLBACK) {
+    return (
+      <ChunkErrorBoundary key="open-artifact" label="Registry model">
+        <Suspense fallback={<RouteFallback />}>
+          <RegistryLaunchRoute renderViewer={loader => <ViewerRoot sourceProviders={sourceProviders}>{loader}</ViewerRoot>} />
+        </Suspense>
+      </ChunkErrorBoundary>
+    );
+  }
+  if (normalizedPath === '/rte-gpu-witness') {
+    return (
+      <ChunkErrorBoundary key={normalizedPath} label="RTE GPU witness">
+        <Suspense fallback={<RouteFallback />}>
+          <RteGpuWitness />
+        </Suspense>
+      </ChunkErrorBoundary>
+    );
+  }
+  // The two MCP branches below return the same fragment shape, so React
+  // reconciles their ChunkErrorBoundary as ONE instance by type + position and
+  // carries `state.error` across a route change: a failed playground chunk would
+  // leave the fallback up on /mcp, whose chunk is a different file that may well
+  // load. Keying by route makes each one its own instance.
   if (normalizedPath === '/mcp/playground') {
     return (
       <>
-        <McpPlayground />
+        <ChunkErrorBoundary key={normalizedPath} label="MCP playground" tone="night">
+          <Suspense fallback={<RouteFallback />}>
+            <McpPlayground />
+          </Suspense>
+        </ChunkErrorBoundary>
         <Toaster />
+        <StaleDeploymentNotice />
+        <StandalonePrivacyNotice />
+        <HostingAnalytics />
       </>
     );
   }
   if (normalizedPath === '/mcp' || normalizedPath.startsWith('/mcp/')) {
     return (
       <>
-        <McpLanding />
+        <ChunkErrorBoundary key={normalizedPath} label="MCP page" tone="night">
+          <Suspense fallback={<RouteFallback />}>
+            <McpLanding />
+          </Suspense>
+        </ChunkErrorBoundary>
         <Toaster />
-      </>
-    );
-  }
-  if (normalizedPath === '/scene-viewer') {
-    return (
-      <>
-        <ArcgisSceneViewerPage />
-        <Toaster />
+        <StaleDeploymentNotice />
+        <StandalonePrivacyNotice />
+        <HostingAnalytics />
       </>
     );
   }
 
-  return (
-    <BimProvider>
-      {pathname === '/settings' ? <SettingsPage /> : <ViewerLayout />}
-      <Toaster />
-    </BimProvider>
-  );
+  return <ViewerRoot sourceProviders={sourceProviders} />;
 }
 
 export default App;

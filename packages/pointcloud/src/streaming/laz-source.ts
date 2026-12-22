@@ -15,68 +15,18 @@
 
 import type { DecodedPointChunk } from '../types.js';
 import {
+  bboxInDecodedFrame,
   decodeLasPoints,
   parseLasHeader,
   sampleMaxRgbChannel,
   type LasHeader,
 } from '../formats/las.js';
+import { loadLazPerf, type LasZipInstance, type LazPerfModule } from './laz-perf-loader.js';
 import type {
   DownsampleHint,
   PointSourceInfo,
   StreamingPointSource,
 } from './types.js';
-
-interface LasZipInstance {
-  delete(): void;
-  open(ptr: number, length: number): void;
-  getPoint(dest: number): void;
-  getCount(): number;
-  getPointLength(): number;
-  getPointFormat(): number;
-}
-
-interface LazPerfModule {
-  LASZip: { new (): LasZipInstance };
-  HEAPU8: Uint8Array;
-  _malloc(size: number): number;
-  _free(ptr: number): void;
-}
-
-let modulePromise: Promise<LazPerfModule> | null = null;
-
-async function loadLazPerf(): Promise<LazPerfModule> {
-  if (!modulePromise) {
-    modulePromise = (async () => {
-      // Dynamic import keeps `laz-perf` out of bundles that don't touch
-      // LAZ. The package is shipped as CommonJS (`lib/{node,web}/index.js`),
-      // and Vite/webpack wrap CJS imports under `.default` — but the way
-      // they do that varies, so probe every shape we might see:
-      //   • { createLazPerf }                     — pure-ESM build
-      //   • { default: { createLazPerf } }        — Vite default-wrapper
-      //   • { default: createLazPerf }            — esModuleInterop on a fn
-      //   • module-as-function (legacy UMD)        — `lazPerf` IS the factory
-      const ns = (await import('laz-perf')) as unknown as Record<string, unknown>;
-      type Factory = () => Promise<LazPerfModule>;
-      const dflt = ns.default as Record<string, unknown> | (() => unknown) | undefined;
-      const candidates: Array<unknown> = [
-        ns.createLazPerf,
-        typeof dflt === 'object' && dflt !== null ? (dflt as Record<string, unknown>).createLazPerf : undefined,
-        dflt,
-        // Some bundlers expose the CJS module as the namespace object itself.
-        ns,
-      ];
-      const factory = candidates.find((c) => typeof c === 'function') as Factory | undefined;
-      if (!factory) {
-        const keys = Object.keys(ns as Record<string, unknown>).join(', ');
-        throw new Error(
-          `laz-perf: could not find createLazPerf factory (saw keys: ${keys || '<empty>'})`,
-        );
-      }
-      return factory();
-    })();
-  }
-  return modulePromise;
-}
 
 export class LazStreamingSource implements StreamingPointSource {
   private blob: Blob;
@@ -87,17 +37,26 @@ export class LazStreamingSource implements StreamingPointSource {
   private mod: LazPerfModule | null = null;
   private laszip: LasZipInstance | null = null;
   private header: LasHeader | null = null;
-  private fileBytes: Uint8Array | null = null;
   private filePtr = 0;
   private pointPtr = 0;
   private pointBuffer: Uint8Array | null = null;
   private cursor = 0;
   private rgbScale = 1;
+  private originOffset?: readonly [number, number, number];
 
-  constructor(blob: Blob, options: { label?: string; downsample?: DownsampleHint } = {}) {
+  constructor(
+    blob: Blob,
+    options: {
+      label?: string;
+      downsample?: DownsampleHint;
+      /** See `decodeLasPoints`'s `originOffset` param (issue #1804). */
+      originOffset?: readonly [number, number, number];
+    } = {},
+  ) {
     this.blob = blob;
     this.downsample = options.downsample ?? { stride: 1 };
     this.label = options.label;
+    this.originOffset = options.originOffset;
   }
 
   async open(signal?: AbortSignal): Promise<PointSourceInfo> {
@@ -107,7 +66,7 @@ export class LazStreamingSource implements StreamingPointSource {
     // All allocations happen against locals first; only commit them to
     // `this.*` after every step succeeds. On failure (abort, parse,
     // wasm load), the catch frees the partial state so a retry doesn't
-    // hit the early-return at line 1 with a half-open instance.
+    // hit the early return with a half-open instance.
     let mod: LazPerfModule | undefined;
     let filePtr = 0;
     let pointPtr = 0;
@@ -122,6 +81,9 @@ export class LazStreamingSource implements StreamingPointSource {
       abortIfAborted(signal);
 
       filePtr = mod._malloc(bytes.byteLength);
+      if (!filePtr) throw new Error('LazStreamingSource: could not allocate compressed file buffer');
+      // LASZip borrows the heap copy. The temporary JS buffer can be collected
+      // after open() even while this source is still streaming.
       mod.HEAPU8.set(bytes, filePtr);
 
       laszip = new mod.LASZip();
@@ -129,6 +91,7 @@ export class LazStreamingSource implements StreamingPointSource {
 
       const pointSize = laszip.getPointLength();
       pointPtr = mod._malloc(pointSize);
+      if (!pointPtr) throw new Error('LazStreamingSource: could not allocate point buffer');
       const pointBuffer = new Uint8Array(pointSize);
 
       let rgbScale = 1;
@@ -144,12 +107,12 @@ export class LazStreamingSource implements StreamingPointSource {
         const max = sampleMaxRgbChannel(tempBuf, header);
         rgbScale = max > 0 && max <= 255 ? 65535 / 255 : 1;
         laszip.delete();
+        laszip = undefined;
         laszip = new mod.LASZip();
         laszip.open(filePtr, bytes.byteLength);
       }
 
       // Commit — every allocation succeeded.
-      this.fileBytes = bytes;
       this.mod = mod;
       this.filePtr = filePtr;
       this.laszip = laszip;
@@ -161,13 +124,7 @@ export class LazStreamingSource implements StreamingPointSource {
       return this.toInfo(header);
     } catch (err) {
       // Partial allocations — free what we got before throwing.
-      try { laszip?.delete(); } catch { /* cleanup — safe to ignore */ }
-      if (mod && pointPtr) {
-        try { mod._free(pointPtr); } catch { /* cleanup — safe to ignore */ }
-      }
-      if (mod && filePtr) {
-        try { mod._free(filePtr); } catch { /* cleanup — safe to ignore */ }
-      }
+      releaseLaszipResources(laszip, mod, pointPtr, filePtr);
       throw err;
     }
   }
@@ -205,36 +162,28 @@ export class LazStreamingSource implements StreamingPointSource {
     }
     this.cursor += sourceTake;
 
-    return decodeLasPoints(slab, this.header, decodedCount, pointSize, this.rgbScale);
+    return decodeLasPoints(slab, this.header, decodedCount, pointSize, this.rgbScale, this.originOffset);
   }
 
   close(): void {
-    try {
-      this.laszip?.delete();
-    } catch {
-      /* cleanup — safe to ignore */
-    }
-    if (this.mod && this.pointPtr) {
-      try { this.mod._free(this.pointPtr); } catch { /* cleanup — safe to ignore */ }
-    }
-    if (this.mod && this.filePtr) {
-      try { this.mod._free(this.filePtr); } catch { /* cleanup — safe to ignore */ }
-    }
+    const { laszip, mod, pointPtr, filePtr } = this;
     this.laszip = null;
     this.mod = null;
     this.header = null;
-    this.fileBytes = null;
     this.pointBuffer = null;
     this.filePtr = 0;
     this.pointPtr = 0;
     this.cursor = 0;
+    releaseLaszipResources(laszip, mod, pointPtr, filePtr);
   }
 
   private toInfo(header: LasHeader): PointSourceInfo {
     const stride = Math.max(1, this.downsample.stride | 0);
     return {
       totalPointCount: stride === 1 ? header.pointCount : Math.ceil(header.pointCount / stride),
-      bbox: header.bbox,
+      // Points are emitted with `originOffset` already subtracted, so the
+      // reported box must be translated to match — see `bboxInDecodedFrame`.
+      bbox: bboxInDecodedFrame(header.bbox, this.originOffset),
       hasColor: header.hasRgb,
       hasClassification: true,
       hasIntensity: true,
@@ -246,5 +195,27 @@ export class LazStreamingSource implements StreamingPointSource {
 function abortIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw new DOMException('Aborted', 'AbortError');
+  }
+}
+
+function releaseLaszipResources(
+  laszip: LasZipInstance | null | undefined,
+  mod: LazPerfModule | null | undefined,
+  pointPtr: number,
+  filePtr: number,
+): void {
+  try {
+    laszip?.delete();
+  } catch (error) {
+    console.warn('[pointcloud/LAZ] Could not delete LASZip reader:', error);
+  }
+  if (!mod) return;
+  for (const [ptr, buffer] of [[pointPtr, 'point buffer'], [filePtr, 'compressed file buffer']] as const) {
+    if (!ptr) continue;
+    try {
+      mod._free(ptr);
+    } catch (error) {
+      console.warn(`[pointcloud/LAZ] Could not free ${buffer}:`, error);
+    }
   }
 }
