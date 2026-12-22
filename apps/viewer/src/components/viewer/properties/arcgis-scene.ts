@@ -6,6 +6,7 @@ import '@arcgis/core/assets/esri/themes/light/main.css';
 import WebScene from '@arcgis/core/WebScene';
 import SceneView from '@arcgis/core/views/SceneView';
 import Graphic from '@arcgis/core/Graphic';
+import type Extent from '@arcgis/core/geometry/Extent';
 import Mesh from '@arcgis/core/geometry/Mesh';
 import Point from '@arcgis/core/geometry/Point';
 import { geographicToWebMercator } from '@arcgis/core/geometry/support/webMercatorUtils';
@@ -26,13 +27,8 @@ export function createArcgisView(container: HTMLDivElement, preview: boolean) {
     container, map,
     qualityProfile: preview ? 'low' : 'high',
     ...(preview ? { ui: { components: [] } } : {}),
-    environment: {
-      lighting: {
-        type: 'sun',
-        date: new Date(preview ? '2026-06-21T12:00:00Z' : '2026-06-21T18:00:00Z'),
-        directShadowsEnabled: !preview,
-      },
-    },
+    // Illuminate the model independently of longitude. Daylight can still switch to a real sun.
+    environment: { lighting: { type: 'virtual', directShadowsEnabled: false } },
   });
 }
 
@@ -63,6 +59,26 @@ export function showLocationPin(view: SceneView, placement: ArcgisPlacement) {
   return pin;
 }
 
+// ArcGIS fits a bounding sphere, leaving long, thin structures tiny on wide screens.
+// Measure the tilted extent, leaving a margin for perspective as the camera moves closer.
+function closerScale(view: SceneView, extent: Extent) {
+  const corner = extent.center.clone();
+  let coverage = 0;
+  for (const x of [extent.xmin, extent.xmax]) {
+    for (const y of [extent.ymin, extent.ymax]) {
+      for (const z of [extent.zmin, extent.zmax]) {
+        corner.x = x;
+        corner.y = y;
+        corner.z = z;
+        const point = view.toScreen(corner);
+        if (!point) return;
+        coverage = Math.max(coverage, Math.abs(2 * point.x / view.width - 1), Math.abs(2 * point.y / view.height - 1));
+      }
+    }
+  }
+  if (coverage > 0 && coverage < 0.75) return view.scale * Math.max(0.5, coverage / 0.75);
+}
+
 export async function showSceneMesh(view: SceneView, { placement, glb }: ScenePayload, signal: AbortSignal, pin?: Graphic) {
   const anchor = sceneAnchor(view, placement);
   const url = URL.createObjectURL(new Blob([glb], { type: 'model/gltf-binary' }));
@@ -87,7 +103,11 @@ export async function showSceneMesh(view: SceneView, { placement, glb }: ScenePa
     const graphic = new Graphic({ geometry: mesh, symbol: { type: 'mesh-3d', symbolLayers: [{ type: 'fill' }] } });
     if (pin) view.graphics.remove(pin);
     view.graphics.add(graphic);
-    await view.goTo({ target: graphic, tilt: pin ? 60 : 55 }, { animate: false });
+    const tilt = pin ? 60 : 55;
+    await view.goTo({ target: graphic, tilt }, { animate: false, signal });
+    if (signal.aborted || !mesh.extent || view.interacting) return;
+    const scale = closerScale(view, mesh.extent);
+    if (scale) await view.goTo({ target: mesh.extent.center, tilt, scale }, { animate: false, signal });
   } finally {
     URL.revokeObjectURL(url);
   }

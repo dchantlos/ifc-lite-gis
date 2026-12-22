@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 import type { MeshData } from '@ifc-lite/geometry';
+import { rebaseOriginByRtcDelta } from '@ifc-lite/geometry/rtc-rebase';
 
 /**
  * Build a minimal GLB with all geometry merged into a SINGLE mesh.
@@ -31,17 +32,20 @@ export function buildMergedGLB(
   const positions = new Float32Array(totalVerts * 3);
   const colors = new Uint8Array(totalVerts * 4);
   const indices = new Uint32Array(totalIdxs);
+  const horizontalPivot = { x: pivot.x, y: 0, z: pivot.z };
 
   let vertOff = 0;
   let idxOff = 0;
   for (const m of meshes) {
     if (!m.positions?.length || !m.indices?.length) continue;
     const nv = m.positions.length / 3;
+    // The IFC renderer applies this translation per draw. A merged GLB has only one node.
+    const [dx, dy, dz] = rebaseOriginByRtcDelta(m.origin, horizontalPivot);
     for (let i = 0; i < m.positions.length; i += 3) {
       const offset = vertOff * 3 + i;
-      positions[offset] = m.positions[i] - pivot.x;
-      positions[offset + 1] = m.positions[i + 1];
-      positions[offset + 2] = m.positions[i + 2] - pivot.z;
+      positions[offset] = m.positions[i] + dx;
+      positions[offset + 1] = m.positions[i + 1] + dy;
+      positions[offset + 2] = m.positions[i + 2] + dz;
     }
     const r = Math.round((m.color?.[0] ?? 0.7) * 255);
     const g = Math.round((m.color?.[1] ?? 0.7) * 255);
