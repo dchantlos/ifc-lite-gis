@@ -8,6 +8,15 @@ Citations to `evidence/`, `tests/evidence/` and `docs/architecture/evidence/` pa
 at commit [`f98785c722`](https://github.com/LTplus-AG/ifc-lite/tree/f98785c722); the retained
 bundles left the tree in #9054.
 
+## GIS fork: wait for a visible location preview
+
+On FZK-Haus at 1280 x 720, the ArcGIS canvas sits entirely below the
+metadata panel's fold. Waiting for the IFC viewport to settle still let an
+invisible second renderer load tiles before the first hierarchy click.
+Waiting for intersection or keyboard focus as well eliminated those
+offscreen Esri requests in Chrome with SwiftShader. Scroll to Location
+and check that the scene still opens; a missing map would also record zero.
+
 ## An interval pre-filter cannot certify "on the plane" (#14233)
 
 **Shipped: `mixed::validate_one` checks supported seam endpoints with

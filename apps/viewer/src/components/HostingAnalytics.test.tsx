@@ -42,6 +42,15 @@ afterEach(() => {
 });
 
 describe('hosting page-view analytics honour the opt-out', () => {
+  it('does not request the Vercel script on GitHub Pages even after the notice', t => {
+    t.mock.getter(window.location, 'hostname', () => 'example.github.io');
+    consent.markPrivacyNoticeShown();
+    assert.equal(hosting.hostingAnalyticsAllowed(), true);
+    const before = scripts();
+    render(<hosting.HostingAnalytics />);
+    assert.equal(scripts(), before);
+  });
+
   it('is not injected for a visitor who opted out', () => {
     consentAdded.markPrivacyNoticeShown?.();
     consent.persistAnalyticsOptOut(true);

@@ -10,7 +10,7 @@
  * budgets.
  */
 
-import { Suspense, useState } from 'react';
+import { Suspense, useCallback, useState } from 'react';
 import { Box, Map as MapIcon } from 'lucide-react';
 import { ChunkErrorBoundary } from '@/components/ChunkErrorBoundary';
 import { Button } from '@/components/ui/button';
@@ -43,8 +43,23 @@ export function LocationMap(props: Props) {
 function LocationPreview(props: Props) {
   const { t } = useTranslation();
   const [provider, setProvider] = useState<typeof PROVIDERS[number]>('ArcGIS 3D');
-  const [webgl] = useState(() => probeMapWebglSupport());
-  if (!webgl.supported) return <MapLibreLocationMap {...props} />;
+  const [webgl, setWebgl] = useState<boolean | null>(null);
+  const startPreview = useCallback(() => setWebgl(probeMapWebglSupport().supported), []);
+  // A long metadata panel can put the whole scene below the fold. Let the
+  // main viewport use the GPU alone until the preview is actually reached.
+  const observePreview = useCallback((node: HTMLDivElement | null) => {
+    if (!node) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      startPreview();
+      return;
+    }
+    const observer = new IntersectionObserver(entries => {
+      if (node.isConnected && entries.some(entry => entry.isIntersecting)) startPreview();
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [startPreview]);
+  if (webgl === false) return <MapLibreLocationMap {...props} />;
 
   return (
     <div>
@@ -52,12 +67,15 @@ function LocationPreview(props: Props) {
         {PROVIDERS.map(name => (
           <Button key={name} type="button" size="segment" variant="ghost"
             className="min-h-7 flex-1 gap-1 px-1.5 text-muted-foreground hover:bg-active-surface-hover aria-pressed:bg-active-surface aria-pressed:text-foreground aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-border [&_svg]:size-3.5 aria-pressed:[&_svg]:text-overlay-accent"
+            onFocus={name === 'ArcGIS 3D' ? startPreview : undefined}
             aria-pressed={provider === name} onClick={() => setProvider(name)}>
             {name === 'ArcGIS 3D' ? <Box /> : <MapIcon />}{name}
           </Button>
         ))}
       </fieldset>
-      {provider === 'MapLibre 2D' ? <MapLibreLocationMap {...props} /> : (
+      {provider === 'MapLibre 2D' ? <MapLibreLocationMap {...props} /> : webgl === null ? (
+        <div ref={observePreview}><LocationMapWaiting label={t('common.loading')} /></div>
+      ) : (
         <ChunkErrorBoundary label="3D view">
           <Suspense fallback={<LocationMapWaiting label={t('common.loading')} />}>
             <ArcgisLocationMap {...props} />

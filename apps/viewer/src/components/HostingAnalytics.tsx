@@ -45,5 +45,9 @@ export function hostingAnalyticsBeforeSend(event: BeforeSendEvent): BeforeSendEv
 export function HostingAnalytics() {
   const enabled = isFeatureEnabled('privacy.vercel-analytics');
   const allowed = useSyncExternalStore(subscribeAnalyticsConsent, hostingAnalyticsAllowed, () => false);
-  return enabled && allowed ? <Analytics beforeSend={hostingAnalyticsBeforeSend} /> : null;
+  if (!enabled || !allowed) return null;
+  // GitHub Pages and local previews do not serve Vercel's /_vercel/insights endpoint.
+  const { hostname } = window.location;
+  if (hostname.endsWith('.github.io') || ['localhost', '127.0.0.1', '[::1]'].includes(hostname)) return null;
+  return <Analytics beforeSend={hostingAnalyticsBeforeSend} />;
 }

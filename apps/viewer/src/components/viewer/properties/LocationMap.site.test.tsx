@@ -10,7 +10,7 @@ import { fixtureModel, fixtureModels } from '@/test/store-fixture.js';
 import { useViewerStore } from '@/store';
 import { GeoreferencingPanel } from './GeoreferencingPanel.js';
 import { cleanup, render, waitFor } from '@/test/render.js';
-import { markMapWebglUnsupported, resetMapWebglSupportForTests } from '@/lib/geo/map-webgl-support.js';
+import { getMapWebglVerdict, markMapWebglUnsupported, resetMapWebglSupportForTests } from '@/lib/geo/map-webgl-support.js';
 import { readSiteLocationReference, siteLocationDisagreement } from '@/lib/geo/site-location-disagreement.js';
 import { reprojectPointToLatLon } from '@/lib/geo/reproject.js';
 import { LocationMap } from './LocationMap.js';
@@ -67,6 +67,20 @@ it('disables both GIS map providers when the host disallows third-party requests
   } finally {
     resetFeaturesForTest();
   }
+});
+
+it('keeps an offscreen ArcGIS preview idle but starts it on keyboard focus', async t => {
+  t.mock.method(HTMLCanvasElement.prototype, 'getContext', () => null);
+  useViewerStore.setState({ loading: false });
+  const ui = render(<GatedLocationMap mapConversion={conversion} projectedCRS={{ ...crs, name: 'EPSG:32632' }} />);
+  const selected = () => ui.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
+  await waitFor(() => selected() !== null || getMapWebglVerdict() !== null, 'the scene has settled');
+  assert.equal(getMapWebglVerdict(), null, 'no WebGL context requested before the map enters view');
+  const button = selected();
+  assert.ok(button);
+  assert.equal(button.textContent, 'ArcGIS 3D');
+  act(() => button.focus());
+  assert.equal(getMapWebglVerdict()?.supported, false, 'keyboard users reach the same WebGL capability gate');
 });
 
 it('ArcGIS uses the selected IfcSite for a placeholder operation but honors a real edited origin', async () => {
