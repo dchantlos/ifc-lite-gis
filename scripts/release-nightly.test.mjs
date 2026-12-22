@@ -551,10 +551,11 @@ test('CONFIG: the snapshot template produces what isNightlyOf accepts', () => {
 const release = workflow('release.yml');
 const nightlyJob = release.jobs.nightly;
 const step = (name) => nightlyJob.steps.find((s) => s.name === name);
+const upstreamOnly = "github.repository == 'LTplus-AG/ifc-lite'";
 
-test('#13830 denied manual runs fail before checkout instead of skipping the route job', () => {
+test('#13830 only upstream routes releases, and denied manual runs fail before checkout', () => {
   const { route } = release.jobs;
-  assert.equal(route.if, undefined);
+  assert.equal(route.if, upstreamOnly);
   const [guard, checkout] = route.steps;
   assert.match(checkout.uses, /^actions\/checkout@/);
   assert.equal(guard.if, undefined);
@@ -586,12 +587,12 @@ test('WIRING: the nightly runs in release.yml, in release-publish, on schedule a
   for (const job of ['verify-npm-publish', 'verify-crates-publish']) assert.match(release.jobs[job].if, /github\.event_name == 'push'/, job);
 });
 
-test('#13830: scheduled failures are reported even when routing skips the nightly job', () => {
+test('#13830: upstream reports scheduled failures even when routing skips the nightly job', () => {
   const report = release.jobs['report-nightly-failure'];
   assert.equal(nightlyJob.needs, 'route');
   assert.deepEqual(report.needs, ['route', 'nightly']);
   assert.equal(report.uses, './.github/workflows/report-scheduled-failure.yml');
-  assert.equal(report.if, "always() && github.event_name == 'schedule' && (needs.route.result != 'success' || needs.nightly.result != 'success')");
+  assert.equal(report.if, `always() && ${upstreamOnly} && github.event_name == 'schedule' && (needs.route.result != 'success' || needs.nightly.result != 'success')`);
   assert.equal(report.with.jobs, 'route, nightly');
   // oxlint-disable-next-line no-template-curly-in-string -- GitHub Actions expressions
   assert.equal(report.with.result, 'route=${{ needs.route.result }}, nightly=${{ needs.nightly.result }}');
