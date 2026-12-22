@@ -3,19 +3,21 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ExternalLink } from 'lucide-react';
+import { ExternalLink, MapPin } from 'lucide-react';
 import type SceneView from '@arcgis/core/views/SceneView';
 import type { GeometryResult } from '@ifc-lite/geometry';
 import { Button } from '@/components/ui/button';
 import { useDialogs } from '@/components/ui/confirm-dialog';
 import { toast } from '@/components/ui/toast';
 import { useChanged } from '@/hooks/useChanged';
-import { useTranslation } from '@/i18n';
+import { formatLocaleNumber, useTranslation } from '@/i18n';
 import { buildMergedGLB } from '@/lib/geo/buildMergedGLB';
 import { resolveArcgisPlacement, type ArcgisPlacement } from '@/lib/geo/arcgis-placement';
 import { SCENE_VIEWER_PATH, viewerPath } from '@/route-path';
+import { useViewerStore } from '@/store';
 import { withInstancedMeshes, withReleasedExportGeometry, type InstancedModelRange } from '@/utils/instancedExport';
 import { createArcgisView, SCENE_PAYLOAD, SCENE_READY, showLocationPin, showSceneMesh } from './arcgis-scene';
+import { updatePreviewTheme } from './arcgis-preview';
 import type { LocationMapProps } from './LocationMap';
 import { LocationMapWaiting } from './LocationMapWaiting';
 
@@ -40,7 +42,7 @@ export default function ArcgisLocationMap({
   dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale,
   geometryResult, instancedModelRange = null, siteLocation,
 }: LocationMapProps & { siteLocation?: boolean }) {
-  const { t } = useTranslation();
+  const { t, locale } = useTranslation();
   const { confirmDialog } = useDialogs();
   const [placement, setPlacement] = useState<ArcgisPlacement | null>(null);
   const [view, setView] = useState<SceneView | null>(null);
@@ -51,7 +53,10 @@ export default function ArcgisLocationMap({
   // A model or origin change replaces graphics, not the WebScene and its in-flight tile requests.
   const mountScene = useCallback((container: HTMLDivElement | null) => {
     if (!container) return;
-    const scene = createArcgisView(container, true);
+    const scene = createArcgisView(container, useViewerStore.getState().theme);
+    const unsubscribe = useViewerStore.subscribe((state, previous) => {
+      if (state.theme !== previous.theme) updatePreviewTheme(scene, state.theme);
+    });
     void scene.when().then(() => {
       if (!scene.destroyed) setView(scene);
     }).catch((reason: unknown) => {
@@ -60,6 +65,7 @@ export default function ArcgisLocationMap({
       setSceneError(reason instanceof Error ? reason.message : String(reason));
     });
     return () => {
+      unsubscribe();
       popupRequest.current?.abort();
       scene.destroy();
     };
@@ -132,21 +138,24 @@ export default function ArcgisLocationMap({
     }, { signal: request.signal });
   }
 
+  const degrees = (value: number) => formatLocaleNumber(locale, value, { minimumFractionDigits: 5, maximumFractionDigits: 5 });
   return (
-    <div className="space-y-1.5">
-      <div className="relative h-64 overflow-hidden border-y border-border">
-        <div ref={mountScene} className="absolute inset-0" />
+    <div className="mx-3 mb-2 border border-border">
+      <div className="relative aspect-video w-full min-w-0 min-h-44 max-h-64 overflow-hidden bg-muted">
+        <div ref={mountScene} className="absolute inset-0 [&_.esri-attribution]:!bg-background/90 [&_.esri-attribution]:!text-muted-foreground [&_.esri-attribution__link]:!text-foreground" />
         {!view && !sceneError && <LocationMapWaiting label={t('common.loading')} />}
         {(sceneError || error) && <div role="alert" className="absolute inset-x-2 top-2 bg-background p-2 text-xs text-destructive">{sceneError ?? error}</div>}
       </div>
       {placement && (
-        <div className="px-3 text-xs text-muted-foreground">
-          {t('properties.locationMap.heading')} · {placement.lat.toFixed(5)}, {placement.lon.toFixed(5)}
+        <div className="flex items-center justify-center gap-1.5 border-t border-border px-2 py-2 font-mono text-2xs text-muted-foreground" title={t('properties.locationMap.geometryLatLon')}>
+          <MapPin aria-hidden className="size-3.5 shrink-0 text-overlay-accent" />
+          <span className="sr-only">{t('properties.locationMap.heading')}</span>
+          {degrees(placement.lat)}° · {degrees(placement.lon)}°
         </div>
       )}
       {placement && geometryResult && (
-        <Button type="button" variant="outline" size="sm" className="w-full" onClick={openScene}>
-          <ExternalLink />{t('properties.locationMap.openScene')}
+        <Button type="button" variant="ghost" size="sm" className="h-auto min-h-8 w-full gap-1.5 whitespace-normal border-t border-border bg-muted px-2 py-1.5 hover:bg-active-surface-hover [&_svg]:size-3.5" onClick={openScene}>
+          {t('properties.locationMap.openScene')}<ExternalLink />
         </Button>
       )}
     </div>

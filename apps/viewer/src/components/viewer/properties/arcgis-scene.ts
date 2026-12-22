@@ -11,6 +11,8 @@ import Mesh from '@arcgis/core/geometry/Mesh';
 import Point from '@arcgis/core/geometry/Point';
 import { geographicToWebMercator } from '@arcgis/core/geometry/support/webMercatorUtils';
 import type { ArcgisPlacement } from '@/lib/geo/arcgis-placement';
+import type { ResolvedTheme } from '@/lib/theme-preference';
+import { previewBasemap, previewMeshSymbol } from './arcgis-preview';
 
 export const SCENE_READY = 'ifc-lite:scene-viewer-ready';
 export const SCENE_PAYLOAD = 'ifc-lite:scene-payload';
@@ -20,13 +22,13 @@ export interface ScenePayload {
   glb: ArrayBuffer;
 }
 
-export function createArcgisView(container: HTMLDivElement, preview: boolean) {
-  // The fork's curated IFClite Basemap includes buildings, trees, labels and ground.
-  const map = new WebScene({ portalItem: { id: '200b728276b34f6db53d787b98f20d14' } });
+export function createArcgisView(container: HTMLDivElement, previewTheme?: ResolvedTheme) {
+  const map = previewTheme
+    ? new WebScene({ basemap: previewBasemap(previewTheme), ground: 'world-elevation' })
+    : new WebScene({ portalItem: { id: '200b728276b34f6db53d787b98f20d14' } });
   return new SceneView({
     container, map,
-    qualityProfile: preview ? 'low' : 'high',
-    ...(preview ? { ui: { components: [] } } : {}),
+    ...(previewTheme ? { ui: { components: [] } } : { qualityProfile: 'high' }),
     // Illuminate the model independently of longitude. Daylight can still switch to a real sun.
     environment: { lighting: { type: 'virtual', directShadowsEnabled: false } },
   });
@@ -54,7 +56,7 @@ export function showLocationPin(view: SceneView, placement: ArcgisPlacement) {
     }] },
   });
   view.graphics.add(pin);
-  void view.goTo({ center: [placement.lon, placement.lat], zoom: 18, tilt: 60 }, { animate: false })
+  void view.goTo({ center: [placement.lon, placement.lat], zoom: 18, tilt: 48 }, { animate: false })
     .catch(error => { if (error?.name !== 'AbortError') console.warn('[ArcGIS] Could not frame the pin', error); });
   return pin;
 }
@@ -100,10 +102,14 @@ export async function showSceneMesh(view: SceneView, { placement, glb }: ScenePa
       }
     }
     if (signal.aborted) return;
-    const graphic = new Graphic({ geometry: mesh, symbol: { type: 'mesh-3d', symbolLayers: [{ type: 'fill' }] } });
+    const graphic = new Graphic({
+      geometry: mesh,
+      symbol: pin && view.map?.basemap ? previewMeshSymbol(view.map.basemap)
+        : { type: 'mesh-3d', symbolLayers: [{ type: 'fill' }] },
+    });
     if (pin) view.graphics.remove(pin);
     view.graphics.add(graphic);
-    const tilt = pin ? 60 : 55;
+    const tilt = pin ? 48 : 55;
     await view.goTo({ target: graphic, tilt }, { animate: false, signal });
     if (signal.aborted || !mesh.extent || view.interacting) return;
     const scale = closerScale(view, mesh.extent);

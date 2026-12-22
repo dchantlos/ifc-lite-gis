@@ -36,7 +36,7 @@ export default function ArcgisSceneViewerPage() {
     if (!container) return;
     const controller = new AbortController();
     const { signal } = controller;
-    const view = createArcgisView(container, false);
+    const view = createArcgisView(container);
     function fail(reason: unknown) {
       if (signal.aborted) return;
       console.error('[ArcGIS] Scene Viewer failed', reason);

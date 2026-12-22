@@ -11,6 +11,7 @@
  */
 
 import { Suspense, useState } from 'react';
+import { Box, Map as MapIcon } from 'lucide-react';
 import { ChunkErrorBoundary } from '@/components/ChunkErrorBoundary';
 import { Button } from '@/components/ui/button';
 import { useTranslation } from '@/i18n';
@@ -47,10 +48,13 @@ function LocationPreview(props: Props) {
 
   return (
     <div>
-      <fieldset aria-label={t('properties.locationMap.heading')} className="flex gap-1 px-3 py-1.5">
+      <fieldset aria-label={t('properties.locationMap.heading')} className="mx-3 mt-2 flex min-w-0 gap-1 border border-b-0 border-border bg-muted p-1">
         {PROVIDERS.map(name => (
-          <Button key={name} type="button" size="segment" variant="toggle" className="min-h-6"
-            aria-pressed={provider === name} onClick={() => setProvider(name)}>{name}</Button>
+          <Button key={name} type="button" size="segment" variant="ghost"
+            className="min-h-7 flex-1 gap-1 px-1.5 text-muted-foreground hover:bg-active-surface-hover aria-pressed:bg-active-surface aria-pressed:text-foreground aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-border [&_svg]:size-3.5 aria-pressed:[&_svg]:text-overlay-accent"
+            aria-pressed={provider === name} onClick={() => setProvider(name)}>
+            {name === 'ArcGIS 3D' ? <Box /> : <MapIcon />}{name}
+          </Button>
         ))}
       </fieldset>
       {provider === 'MapLibre 2D' ? <MapLibreLocationMap {...props} /> : (
