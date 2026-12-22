@@ -5,6 +5,7 @@
 # Keeps one open issue while `Test` is red on main, naming the first bad commit,
 # and closes it when main is green again. PRs run a fast lane, so some failures
 # can first appear on main, and a red push run otherwise notifies nobody.
+# Repositories without Issues get the verdict in the Actions summary instead.
 # Runs from the default branch's copy of this file, and checks out no code.
 name: Test red on main
 
@@ -28,7 +29,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Summarize the test run when issues are disabled
+        if: github.event.repository.has_issues == false
+        env:
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: echo "[Test on main]($RUN_URL) finished with **$CONCLUSION**. Issues are disabled on this repository." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Open, update or close the issue
+        if: github.event.repository.has_issues
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
