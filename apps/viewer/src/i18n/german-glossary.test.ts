@@ -16,8 +16,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-const I18N = new URL('./', import.meta.url).pathname;
+const I18N = fileURLToPath(new URL('./', import.meta.url));
 
 /** Top-level `'key': value` entries of a catalogue module (a plural object stays with its key). */
 function entries(source: string): Map<string, string> {

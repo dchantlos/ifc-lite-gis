@@ -298,7 +298,7 @@ export const propertiesDe = {
   "properties.locationMap.openScene": "IFC im Scene Viewer öffnen",
   "properties.locationMap.lineOfSight": "Sichtlinie",
   "properties.locationMap.viewshed": "Sichtfeld",
-  "properties.locationMap.sceneBlocked": "Erlauben Sie Pop-ups für diese Website, um die ArcGIS-Szene zu öffnen.",
+  "properties.locationMap.sceneBlocked": "Pop-ups für diese Website erlauben, um die ArcGIS-Szene zu öffnen.",
   "properties.locationMap.sceneTooLarge": "Das Modell überschreitet die Grenze von 15 Millionen Scheitelpunkten im Scene Viewer.",
   "properties.locationMap.largeScene": "Dieses große Modell benötigt möglicherweise viel Zeit und Arbeitsspeicher. Szene öffnen?",
   "properties.locationMap.searchTooltip": "Ort suchen",
