@@ -11,6 +11,7 @@
  * can be moved into a worker later without changing callers.
  */
 
+import { yieldForPaint } from '@ifc-lite/data';
 import type { IfcDataStore } from '@ifc-lite/parser';
 import type {
   RuleContext,
@@ -71,7 +72,7 @@ export async function runValidation(
       });
     }
     if (performance.now() - lastYield > yieldEvery) {
-      await new Promise((r) => setTimeout(r, 0));
+      await yieldForPaint();
       lastYield = performance.now();
     }
   }

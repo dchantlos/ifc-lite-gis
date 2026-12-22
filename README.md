@@ -4,6 +4,8 @@ This GIS fork opens georeferenced models with **ArcGIS 3D** in the Location pane
 
 The mini scene highlights the IFC in blue against a label-free Esri Gray Canvas that follows your light or dark theme. Open the full Scene Viewer for the original model colors, topographic map and place labels. Both views start with camera-relative lighting; use **Daylight** in Scene Viewer to adjust the sun and shadows.
 
+On [GitHub Pages](https://dchantlos.github.io/ifc-lite-gis/), allow pop-ups and keep the viewer tab open until the scene loads. The two tabs share the mesh once, locally. Reopen the scene from the Location panel to load the model again; a bookmark of the scene alone opens the map without the IFC.
+
 **Data validation → IFC quality** runs the fork's schema, georeferencing, and hierarchy checks alongside the upstream validation tools. For a local build use [the setup guide](docs/contributing/setup.md). Set `VITE_BASE=/ifc-lite-gis/` for GitHub Pages; local development defaults to `/`.
 
 <table align="center">

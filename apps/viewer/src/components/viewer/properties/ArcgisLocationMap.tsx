@@ -13,10 +13,10 @@ import { useChanged } from '@/hooks/useChanged';
 import { formatLocaleNumber, useTranslation } from '@/i18n';
 import { buildMergedGLB } from '@/lib/geo/buildMergedGLB';
 import { resolveArcgisPlacement, type ArcgisPlacement } from '@/lib/geo/arcgis-placement';
-import { SCENE_VIEWER_PATH, viewerPath } from '@/route-path';
 import { useViewerStore } from '@/store';
 import { withInstancedMeshes, withReleasedExportGeometry, type InstancedModelRange } from '@/utils/instancedExport';
-import { createArcgisView, SCENE_PAYLOAD, SCENE_READY, showLocationPin, showSceneMesh } from './arcgis-scene';
+import { createArcgisView, showLocationPin, showSceneMesh } from './arcgis-scene';
+import { sceneLaunch, sendScene } from './arcgis-scene-transfer';
 import { updatePreviewTheme } from './arcgis-preview';
 import type { LocationMapProps } from './LocationMap';
 import { LocationMapWaiting } from './LocationMapWaiting';
@@ -34,7 +34,7 @@ async function sceneGlb(geometry: GeometryResult, range: InstancedModelRange | n
       vertices += mesh.positions.length / 3;
       if (vertices > limit) return null;
     }
-    return buildMergedGLB(meshes, placement.pivot);
+    return new Blob([buildMergedGLB(meshes, placement.pivot)], { type: 'model/gltf-binary' });
   }, range?.modelId ? [range.modelId] : undefined, geometry);
 }
 
@@ -109,33 +109,27 @@ export default function ArcgisLocationMap({
       description: t('properties.locationMap.largeScene'), confirmLabel: t('properties.locationMap.openScene'),
     })) return;
 
-    // The same-origin child needs its opener to acknowledge readiness before the GLB transfer.
-    const popup = window.open(viewerPath(SCENE_VIEWER_PATH), '_blank');
-    if (!popup) {
+    const { id, url } = sceneLaunch();
+    if (!window.open(url, '_blank')) {
       toast.error(t('properties.locationMap.sceneBlocked'));
       return;
     }
     popupRequest.current?.abort();
     const request = new AbortController();
     popupRequest.current = request;
-    const timeout = window.setTimeout(() => {
-      request.abort();
-      if (!popup.closed) toast.error(t('properties.locationMap.mapLoadFailed'));
-    }, 60_000);
-    request.signal.addEventListener('abort', () => window.clearTimeout(timeout), { once: true });
-    window.addEventListener('message', event => {
-      if (event.source !== popup || event.origin !== window.location.origin || event.data?.type !== SCENE_READY) return;
-      request.abort();
-      void sceneGlb(geometryResult, instancedModelRange, placement, SCENE_LIMIT).then(glb => {
+    try {
+      await sendScene(id, request.signal, async () => {
+        const glb = await sceneGlb(geometryResult, instancedModelRange, placement, SCENE_LIMIT);
         if (!glb) throw new Error(t('properties.locationMap.sceneTooLarge'));
-        popup.postMessage({ type: SCENE_PAYLOAD, payload: { placement, glb } }, window.location.origin, [glb]);
-      }).catch((reason: unknown) => {
-        console.error('[ArcGIS] Scene transfer failed', reason);
-        const message = reason instanceof Error ? reason.message : String(reason);
-        toast.error(message);
-        popup.postMessage({ type: SCENE_PAYLOAD, error: message }, window.location.origin);
+        return { placement, glb };
       });
-    }, { signal: request.signal });
+    } catch (reason) {
+      if (request.signal.aborted) return;
+      console.error('[ArcGIS] Scene transfer failed', reason);
+      toast.error(reason instanceof Error && reason.name !== 'TimeoutError' ? reason.message : t('properties.locationMap.mapLoadFailed'));
+    } finally {
+      if (popupRequest.current === request) popupRequest.current = null;
+    }
   }
 
   const degrees = (value: number) => formatLocaleNumber(locale, value, { minimumFractionDigits: 5, maximumFractionDigits: 5 });

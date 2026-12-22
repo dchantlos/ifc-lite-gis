@@ -17,4 +17,10 @@
 
 import { mountViewer } from './bootstrap';
 
-mountViewer(document.getElementById('root')!);
+const staticHost = location.hostname.endsWith('.github.io') || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+mountViewer(document.getElementById('root')!, {
+  config: staticHost ? {
+    version: 1,
+    features: { default: 'all', disable: ['privacy.vercel-analytics'] },
+  } : undefined,
+});

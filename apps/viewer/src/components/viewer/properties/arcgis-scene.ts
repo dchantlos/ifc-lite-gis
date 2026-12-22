@@ -13,14 +13,7 @@ import { geographicToWebMercator } from '@arcgis/core/geometry/support/webMercat
 import type { ArcgisPlacement } from '@/lib/geo/arcgis-placement';
 import type { ResolvedTheme } from '@/lib/theme-preference';
 import { previewBasemap, previewMeshSymbol } from './arcgis-preview';
-
-export const SCENE_READY = 'ifc-lite:scene-viewer-ready';
-export const SCENE_PAYLOAD = 'ifc-lite:scene-payload';
-
-export interface ScenePayload {
-  placement: ArcgisPlacement;
-  glb: ArrayBuffer;
-}
+import type { ScenePayload } from './arcgis-scene-transfer';
 
 export function createArcgisView(container: HTMLDivElement, previewTheme?: ResolvedTheme) {
   const map = previewTheme
@@ -83,7 +76,7 @@ function closerScale(view: SceneView, extent: Extent) {
 
 export async function showSceneMesh(view: SceneView, { placement, glb }: ScenePayload, signal: AbortSignal, pin?: Graphic) {
   const anchor = sceneAnchor(view, placement);
-  const url = URL.createObjectURL(new Blob([glb], { type: 'model/gltf-binary' }));
+  const url = URL.createObjectURL(glb);
   try {
     const mesh = await Mesh.createFromGLTF(anchor, url);
     if (signal.aborted) return;

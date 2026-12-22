@@ -1,9 +1,9 @@
 # GitHub Pages deployment for the @ifc-lite/viewer SPA.
 #
 # Builds the viewer with VITE_BASE set to the repo subpath so assets resolve
-# correctly when served from `https://<user>.github.io/<repo>/`. Copies
-# `index.html` to `404.html` so client-side routes like `/scene-viewer`
-# resolve when refreshed (GitHub Pages otherwise serves a hard 404 page).
+# correctly when served from `https://<user>.github.io/<repo>/`. The Scene
+# Viewer needs a 200 response for service-worker isolation on navigation;
+# other client-side routes can use the 404.html fallback.
 
 name: Deploy viewer to GitHub Pages
 
@@ -62,14 +62,18 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=8192
         run: pnpm run build:e2e
 
-      - name: SPA fallback (copy index.html → 404.html)
-        run: cp apps/viewer/dist/index.html apps/viewer/dist/404.html
+      - name: Publish the Scene Viewer route and SPA fallback
+        working-directory: apps/viewer/dist
+        run: |
+          mkdir -p scene-viewer
+          cp index.html scene-viewer/index.html
+          cp index.html 404.html
 
       - name: Disable Jekyll
         run: touch apps/viewer/dist/.nojekyll
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: apps/viewer/dist
 
@@ -83,4 +87,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

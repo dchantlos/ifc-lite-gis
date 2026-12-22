@@ -119,6 +119,10 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+    env:
+      # Forks still generate and check the version diff. Only writing the PR
+      # requires a release credential, which is mandatory on upstream.
+      VERSION_WRITER: ${{ github.repository == 'LTplus-AG/ifc-lite' || secrets.RELEASE_PAT != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,8 +145,12 @@ jobs:
           name: ${{ needs.prepare.outputs.artifact }}
           path: ${{ runner.temp }}/version
 
+      - name: Report unconfigured fork version writer
+        if: needs.prepare.outputs.needed == 'true' && env.VERSION_WRITER != 'true'
+        run: echo "::notice::Version diff generated. Skipping version PR creation because RELEASE_PAT is not configured on this fork."
+
       - name: Check the release credential's API quota
-        if: needs.prepare.outputs.needed == 'true'
+        if: needs.prepare.outputs.needed == 'true' && env.VERSION_WRITER == 'true'
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PAT }}
         run: node scripts/check-release-credential-quota.mjs
@@ -150,7 +158,7 @@ jobs:
       - *current-main
 
       - name: Create or refresh the version PR
-        if: needs.prepare.outputs.needed == 'true'
+        if: needs.prepare.outputs.needed == 'true' && env.VERSION_WRITER == 'true'
         id: changesets
         uses: changesets/action@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
         with:

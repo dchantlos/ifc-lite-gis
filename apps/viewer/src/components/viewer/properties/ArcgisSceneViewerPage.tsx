@@ -12,7 +12,8 @@ import Search from '@arcgis/core/widgets/Search';
 import { useTranslation } from '@/i18n';
 import { AnalysisToolbar } from './AnalysisToolbar';
 import { createAddLayerPanel } from './AddLayerPanel';
-import { createArcgisView, SCENE_PAYLOAD, SCENE_READY, showSceneMesh, type ScenePayload } from './arcgis-scene';
+import { createArcgisView, showSceneMesh } from './arcgis-scene';
+import { receiveScene } from './arcgis-scene-transfer';
 
 function addWidgets(view: SceneView) {
   view.ui.add(new Search({ view }), { position: 'top-left', index: 0 });
@@ -40,36 +41,25 @@ export default function ArcgisSceneViewerPage() {
     function fail(reason: unknown) {
       if (signal.aborted) return;
       console.error('[ArcGIS] Scene Viewer failed', reason);
-      setError(reason instanceof Error ? reason.message : String(reason));
+      setError(reason instanceof Error && reason.name !== 'TimeoutError' ? reason.message : t('properties.locationMap.mapLoadFailed'));
     }
-    function receive(event: MessageEvent<{ type: string; payload?: ScenePayload; error?: string }>) {
-      if (event.source !== window.opener || event.origin !== window.location.origin || event.data?.type !== SCENE_PAYLOAD) return;
-      window.removeEventListener('message', receive);
-      const { payload, error: message } = event.data;
-      if (!payload?.placement || !(payload.glb instanceof ArrayBuffer)) {
-        fail(new Error(message ?? 'Invalid ArcGIS scene payload.'));
-        return;
-      }
-      void showSceneMesh(view, payload, signal).then(() => {
-        if (!signal.aborted) setWaiting(false);
-      }).catch(fail);
-    }
-    void view.when().then(() => {
+    void view.when().then(async () => {
       if (signal.aborted) return;
       addWidgets(view);
       setReadyView(view);
-      if (!window.opener) {
-        setWaiting(false);
-        return;
+      const payload = await receiveScene(window.location.hash, signal);
+      if (signal.aborted) return;
+      if (payload) {
+        window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+        await showSceneMesh(view, payload, signal);
       }
-      window.addEventListener('message', receive, { signal });
-      window.opener.postMessage({ type: SCENE_READY }, window.location.origin);
+      if (!signal.aborted) setWaiting(false);
     }).catch(fail);
     return () => {
       controller.abort();
       view.destroy();
     };
-  }, []);
+  }, [t]);
 
   return (
     <div className="fixed inset-0 bg-background">

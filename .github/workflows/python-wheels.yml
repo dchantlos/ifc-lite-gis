@@ -223,7 +223,11 @@ jobs:
       contents: read
       issues: write
     steps:
+      - name: Report the wheel failure in Actions when issues are disabled
+        if: github.event.repository.has_issues == false
+        run: echo "::warning::The wheel matrix did not complete successfully. Issues are disabled on this repository; see the build jobs above."
       - name: Open or update the issue
+        if: github.event.repository.has_issues
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
