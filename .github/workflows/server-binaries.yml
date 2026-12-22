@@ -341,7 +341,7 @@ jobs:
   report-red-on-main:
     name: Open an issue when main is red
     needs: [validate-server-binaries, validate-server-binaries-cross]
-    if: always() && github.repository == 'LTplus-AG/ifc-lite' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.validate-server-binaries.result != 'success' || needs.validate-server-binaries-cross.result != 'success')
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.validate-server-binaries.result != 'success' || needs.validate-server-binaries-cross.result != 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -349,6 +349,7 @@ jobs:
       issues: write
     steps:
       - name: Open or update the issue
+        if: github.repository == 'LTplus-AG/ifc-lite'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
