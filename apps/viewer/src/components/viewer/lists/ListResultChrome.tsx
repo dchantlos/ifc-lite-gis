@@ -9,12 +9,14 @@ import { ResultState } from '../result/ResultState';
 import { ResultCoverage, ResultSource, ResultView } from '../result/ResultView';
 import { useTranslation } from '@/i18n';
 import { formatLocaleCount } from './formatLocaleCount';
+import { useGisReview } from '../gis/GisWorkspace';
 
 /** Lists' native matched population is not a count of every entity scanned. */
 export function ListResultChrome({ result, visibleCount, filters, actions, children }: {
   result: ListResult; visibleCount: number; filters: ReactNode; actions: ReactNode; children: ReactNode;
 }) {
   const { t, locale } = useTranslation();
+  const compact = useGisReview() !== null;
   const definition = listRunDefinition(result);
   const models = listRunModels(result);
   const stale = useAnalysisStaleness(analysisStampOf(result));
@@ -38,10 +40,10 @@ export function ListResultChrome({ result, visibleCount, filters, actions, child
       population={rowCount ?? t('lists.resultChrome.matched', { count: result.totalCount })} />}
     coverage={<ResultCoverage status={!definition || !models ? 'uncertain' : stale ? 'stale' : models.omittedModels.length || models.unavailableSnapshotModels || unavailableRows || result.incompleteMaterials ? 'partial' : 'complete'}
       counts={t('lists.resultChrome.visible', { count: visibleCount })} incomplete={incomplete} />}
-    summary={<span className="text-xs text-muted-foreground">{rowCount ? t('lists.panel.runTime', { ms: result.executionTime.toFixed(0) }) : t('lists.panel.resultsSummary', {
+    summary={!compact && <span className="text-xs text-muted-foreground">{rowCount ? t('lists.panel.runTime', { ms: result.executionTime.toFixed(0) }) : t('lists.panel.resultsSummary', {
       count: result.totalCount, countDisplay: formatLocaleCount(result.totalCount, locale), ms: result.executionTime.toFixed(0),
     })}</span>}
-    filters={filters} actions={actions} rows={children} />;
+    inlineActions={compact} filters={filters} actions={actions} rows={children} />;
 }
 
 /** The engine records matches, while only an explicit empty snapshot proves no applicable population. */

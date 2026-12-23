@@ -25,6 +25,7 @@ import { EpsgLookupDialog, type EpsgResult } from './EpsgLookupDialog';
 import { FederationAlignmentControls } from './FederationAlignmentControls';
 import { PrecisionGridBadge } from './PrecisionGridBadge';
 import { LocationMap, type PickedPosition } from './location-map-gate';
+import { useGisReview } from '../gis/GisWorkspace';
 import { computeOrthogonalHeightForBaseAltitude } from '@/lib/geo/cesium-placement';
 import {
   detectScaleUnitMismatch,
@@ -78,6 +79,7 @@ export interface GeoreferencingPanelProps {
 
 export function GeoreferencingPanel({ georef, mapHost, modelId, enableEditing, schemaVersion, coordinateInfo, geometryResult, lengthUnitScale, storeyElevations }: GeoreferencingPanelProps) {
   const { t, locale } = useTranslation();
+  const gis = useGisReview();
   const georefMutations = useViewerStore(s => s.georefMutations);
   const setGeorefField = useViewerStore(s => s.setGeorefField);
   const setGeorefFields = useViewerStore(s => s.setGeorefFields);
@@ -275,7 +277,8 @@ export function GeoreferencingPanel({ georef, mapHost, modelId, enableEditing, s
     return <GeorefEmptyState key={modelId} storeyElevations={storeyElevations} coordinateInfo={coordinateInfo} lengthUnitScale={lengthUnitScale} onPlaced={requestAlignmentReload} georef={georef} modelId={modelId} editable={editable === true} schemaNotice={!canUseStandardGeoreferencing} />;
   }
 
-  const map = (
+  const siteContext = modelId && <SiteContextSection modelId={modelId} editable={editable === true} />;
+  const map = gis && gis.view !== 'model' ? null : (
     <LocationMap
       siteLocation={georef?.source === 'siteLocation' && !mutations?.projectedCRS && !mutations?.mapConversion}
       dataStore={modelId ? models.get(modelId)?.ifcDataStore ?? undefined : undefined}
@@ -324,7 +327,7 @@ export function GeoreferencingPanel({ georef, mapHost, modelId, enableEditing, s
       </div>
       {editable && modelId && mergedConversion && <VisualPlacement modelId={modelId} />}
       {mapHost ? createPortal(map, mapHost) : map}
-      {modelId && <SiteContextSection modelId={modelId} editable={editable === true} />}
+      {!gis && siteContext}
       {modelId && <GeorefDiagnosis modelId={modelId} editable={editable} mapUnitScale={mergedCRS?.mapUnitScale} shownInPanel={{ doubleGeoref: !!doubleGeoref, scaleMismatch: !!scaleMismatch }} />}
 
       {/* Doubly-georeferenced model (#2526). Informational, not a warning, and
@@ -371,6 +374,7 @@ export function GeoreferencingPanel({ georef, mapHost, modelId, enableEditing, s
       )}
 
       {modelId && <GeorefSiteLocation modelId={modelId} editable={editable} />}
+      {gis && siteContext}
       {!mergedConversion && editable && mergedCRS && <GeorefCompleteRow modelId={modelId} missing="conversion" onAddCoordinates={() => initializeMapConversionDefaults()} />}
 
       {/* World-view settings — only when the Cesium overlay is active */}

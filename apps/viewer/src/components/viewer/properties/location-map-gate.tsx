@@ -62,7 +62,7 @@ function LocationPreview(props: Props) {
   if (webgl === false) return <MapLibreLocationMap {...props} />;
 
   return (
-    <div>
+    <div className={props.fill ? 'flex flex-1 flex-col' : undefined}>
       <fieldset aria-label={t('properties.locationMap.heading')} className="mx-3 mt-2 flex min-w-0 gap-1 border border-b-0 border-border bg-muted p-1">
         {PROVIDERS.map(name => (
           <Button key={name} type="button" size="segment" variant="ghost"

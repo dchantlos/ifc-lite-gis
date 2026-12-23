@@ -14,6 +14,7 @@
  */
 
 import 'fake-indexeddb/auto';
+import { afterEach } from 'node:test';
 import type { BimContext } from '@ifc-lite/sdk';
 import { createBimContext } from '@ifc-lite/sdk';
 import { BimReactContext } from '@/sdk/BimProvider.js';
@@ -21,7 +22,7 @@ import { ExtensionHostContext } from '@/sdk/ExtensionHostProvider.js';
 import { ExtensionHostService } from '@/services/extensions/host.js';
 import { SourceHostProvider } from '@/services/sources/SourceHostProvider.js';
 import { ViewerLayout } from '@/components/viewer/ViewerLayout.js';
-import { render } from './render.js';
+import { cleanup, render } from './render.js';
 
 class StubExtensionHost extends ExtensionHostService {
   constructor() {
@@ -37,10 +38,19 @@ class StubExtensionHost extends ExtensionHostService {
   }
 }
 
+// A model load arms the extension miner's idle timer even in a headless shell.
+const hosts: StubExtensionHost[] = [];
+afterEach(async () => {
+  cleanup();
+  await Promise.all(hosts.splice(0).map(host => host.dispose()));
+});
+
 export function renderViewerLayout(): HTMLElement {
+  const host = new StubExtensionHost();
+  hosts.push(host);
   return render(
     <BimReactContext.Provider value={{} as BimContext}>
-      <ExtensionHostContext.Provider value={new StubExtensionHost()}>
+      <ExtensionHostContext.Provider value={host}>
         <SourceHostProvider>
           <ViewerLayout />
         </SourceHostProvider>

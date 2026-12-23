@@ -26,6 +26,7 @@ import { ChunkErrorBoundary } from '@/components/ChunkErrorBoundary';
 import { lazyChunk } from '@/lib/lazy-chunk';
 import { LiveViewerScope, useViewerStore } from '@/store';
 import { loadBuiltinCommands } from '@/lib/commands/modeling/lazy-edit-commands';
+import { GisMapSplit } from '../gis/GisWorkspace';
 import { MODEL_3D_MIN_PX, PLAN_MIN_PX, effectiveModelLayout, planPaneResize, planPaneWidth, splitFits, useMeasuredSplitWidth } from './model-layout';
 
 const PlanView = lazyChunk(() =>
@@ -85,6 +86,7 @@ export function ModelWorkspaceSplit({ children }: { children: ReactNode }) {
       {inWorkspace && picked && pick !== '3d' && width > 0 && !splitFits(width) && (
         <output data-model-layout-notice className="shrink-0 border-b border-border px-2 py-1 text-xs text-muted-foreground">{t('modelWorkspace.plan.noRoom')}</output>
       )}
+      <GisMapSplit width={width}>
       <PanelGroup orientation="horizontal" className="h-full min-w-0 flex-1" data-model-layout={showPlan ? layout : '3d'}>
         {inWorkspace && (
           <Panel id="model-plan-panel" collapsible collapsedSize="0px" panelRef={planRef} defaultSize={showPlan ? `${planPaneWidth(layout as 'plan' | 'split', width)}px` : '0px'} minSize={`${PLAN_MIN_PX}px`}>
@@ -108,6 +110,7 @@ export function ModelWorkspaceSplit({ children }: { children: ReactNode }) {
           {children}
         </Panel>
       </PanelGroup>
+      </GisMapSplit>
     </div>
   );
 }

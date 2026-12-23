@@ -5,7 +5,8 @@
 import { useTranslation } from '@/i18n';
 import { formatLocaleNumber } from '@/i18n/intlFormat';
 
-export function LocationGeoreferenceNotices({ locationKind, geometryDistanceKm, siteDistanceMetres }: {
+export function LocationGeoreferenceNotices({ locationKind, geometryDistanceKm, siteDistanceMetres, review }: {
+  review?: boolean;
   locationKind: 'origin' | 'geometry' | null;
   geometryDistanceKm: number | null;
   siteDistanceMetres: number | null;
@@ -14,7 +15,7 @@ export function LocationGeoreferenceNotices({ locationKind, geometryDistanceKm, 
   return <>
     {locationKind === 'geometry' && (
       <p className="px-3 pb-2 text-xs text-muted-foreground">
-        {t('properties.locationMap.geometryLocation')}
+        {t(review ? 'gis.geometryCenter' : 'properties.locationMap.geometryLocation')}
       </p>
     )}
     {geometryDistanceKm !== null && (

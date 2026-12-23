@@ -94,6 +94,7 @@ interface ResultViewProps {
   coverage?: ReactNode;
   summary?: ReactNode;
   filters?: ReactNode;
+  inlineActions?: boolean;
   rows?: ReactNode;
   evidence?: ReactNode;
   actions?: ReactNode;
@@ -106,9 +107,10 @@ interface ResultViewProps {
 const SLOT = 'px-3 py-2 border-b border-border';
 
 export function ResultView({
-  source, header, coverage, summary, filters, rows, evidence, actions, className, summaryProps, summaryClassName,
+  source, header, coverage, summary, filters, inlineActions, rows, evidence, actions, className, summaryProps, summaryClassName,
 }: ResultViewProps) {
   const { t } = useTranslation();
+  const controls = actions && <fieldset aria-label={t('resultView.actions')} className="min-w-0">{actions}</fieldset>;
   return (
     <section aria-label={t('resultView.region', { source })} className={cn('flex flex-col min-w-0', className)}>
       {(header || coverage) && (
@@ -118,9 +120,9 @@ export function ResultView({
         </div>
       )}
       {summary && <div className={cn(SLOT, 'py-2.5', summaryClassName)} {...summaryProps}>{summary}</div>}
-      {filters}
-      {/* A named group (fieldset), not a toolbar: a toolbar promises arrow-key roving focus. */}
-      {actions && <fieldset aria-label={t('resultView.actions')} className="min-w-0">{actions}</fieldset>}
+      {inlineActions
+        ? <div className="flex items-center"><div className="min-w-0 flex-1">{filters}</div>{controls}</div>
+        : <>{filters}{controls}</>}
       {rows}
       {evidence && <section aria-label={t('resultView.evidence')}>{evidence}</section>}
     </section>

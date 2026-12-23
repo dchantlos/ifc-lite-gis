@@ -22,6 +22,7 @@ import { cn } from '@/lib/utils';
 import { LIST_PRESETS } from '@/lib/lists';
 import type { ListDefinition } from '@/lib/lists';
 import { useTranslation } from '@/i18n/useTranslation';
+import { useGisReview } from '../gis/GisWorkspace';
 
 interface ListLibraryProps {
   definitions: ListDefinition[];
@@ -51,6 +52,7 @@ export function ListLibrary({
   onExport,
 }: ListLibraryProps) {
   const { t } = useTranslation();
+  const gis = useGisReview();
   const [order, setOrder] = useState<string[] | null>(null);
   const [writing, setWriting] = useState(false);
   const selected = order?.filter(id => definitions.some(def => def.id === id)) ?? [];
@@ -123,6 +125,18 @@ export function ListLibrary({
           <section aria-label={t('lists.library.templates')} className="min-w-0 flex-1 px-3 py-2">
             <h3 className={SECTION_LABEL}>{t('lists.library.templates')}</h3>
             <div className="grid grid-cols-1 gap-x-4 @lg:grid-cols-2 @5xl:grid-cols-3">
+              {gis && <ListItem definition={{
+                id: 'preset-gis-identifiers', name: t('gis.identifiers'), description: t('gis.identifiersScope'),
+                // No class filter: the provider returns selectable products, including infrastructure.
+                createdAt: 0, updatedAt: 0, entityTypes: [], groups: [],
+                columns: [
+                  { id: 'model', source: 'model', propertyName: 'Model' },
+                  { id: 'globalId', source: 'attribute', propertyName: 'GlobalId' },
+                  { id: 'class', source: 'attribute', propertyName: 'Class' },
+                  { id: 'name', source: 'attribute', propertyName: 'Name' },
+                  { id: 'container', source: 'spatial', propertyName: 'Container' },
+                ],
+              }} {...rowProps} isPreset />}
               {LIST_PRESETS.map(preset => <ListItem key={preset.id} definition={preset} {...rowProps} isPreset />)}
             </div>
           </section>

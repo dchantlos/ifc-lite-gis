@@ -40,7 +40,7 @@ async function sceneGlb(geometry: GeometryResult, range: InstancedModelRange | n
 
 export default function ArcgisLocationMap({
   dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale,
-  geometryResult, instancedModelRange = null, siteLocation,
+  geometryResult, instancedModelRange = null, siteLocation, fill,
 }: LocationMapProps & { siteLocation?: boolean }) {
   const { t, locale } = useTranslation();
   const { confirmDialog } = useDialogs();
@@ -134,8 +134,8 @@ export default function ArcgisLocationMap({
 
   const degrees = (value: number) => formatLocaleNumber(locale, value, { minimumFractionDigits: 5, maximumFractionDigits: 5 });
   return (
-    <div className="mx-3 mb-2 border border-border">
-      <div className="relative aspect-video w-full min-w-0 min-h-44 max-h-64 overflow-hidden bg-muted">
+    <div className={`mx-3 mb-2 border border-border ${fill ? 'flex flex-1 flex-col' : ''}`}>
+      <div className={`relative w-full min-w-0 min-h-44 overflow-hidden bg-muted ${fill ? 'flex-1' : 'aspect-video max-h-64'}`}>
         <div ref={mountScene} className="absolute inset-0 [&_.esri-attribution]:!bg-background/90 [&_.esri-attribution]:!text-muted-foreground [&_.esri-attribution__link]:!text-foreground" />
         {!view && !sceneError && <LocationMapWaiting label={t('common.loading')} />}
         {(sceneError || error) && <div role="alert" className="absolute inset-x-2 top-2 bg-background p-2 text-xs text-destructive">{sceneError ?? error}</div>}

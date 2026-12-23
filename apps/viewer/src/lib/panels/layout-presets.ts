@@ -24,7 +24,7 @@ import { isFeatureEnabled } from '@/lib/features';
 import { isPanelOffered } from './availability';
 import { isWorkspacePanelId, type WorkspacePanelId } from './registry';
 
-export type LayoutPresetId = 'coordinator' | 'idsStudio';
+export type LayoutPresetId = 'coordinator' | 'idsStudio' | 'gis';
 
 export interface LayoutPresetDef {
   id: LayoutPresetId;
@@ -39,7 +39,7 @@ export interface LayoutPresetDef {
   /** The docked pane's top panel and lower split half (`null` = no split). */
   primary: string;
   secondary: string | null;
-  assistantPlacement: AssistantPlacement;
+  assistantPlacement?: AssistantPlacement;
 }
 
 /** BIM coordinators first (charter #6812): clash triage beside its topics, checks and comparison one click away. */
@@ -70,7 +70,22 @@ export const IDS_STUDIO_PRESET: LayoutPresetDef = {
   assistantPlacement: 'split',
 };
 
-export const LAYOUT_PRESETS: readonly LayoutPresetDef[] = [COORDINATOR_PRESET, IDS_STUDIO_PRESET];
+export const GIS_PRESET: LayoutPresetDef = {
+  id: 'gis',
+  titleKey: 'layoutPresets.gis.title',
+  descriptionKey: 'layoutPresets.gis.description',
+  rail: ['lists', 'validation', 'bcf', 'loadReport', 'compare', 'review'],
+  primary: 'properties',
+  secondary: null,
+};
+
+export const LAYOUT_PRESETS: readonly LayoutPresetDef[] = [COORDINATOR_PRESET, IDS_STUDIO_PRESET, GIS_PRESET];
+
+export function isLayoutPresetOffered(preset: LayoutPresetDef): boolean {
+  // The always-available Information panel alone isn't a GIS workspace.
+  return preset.rail.some((id) => isWorkspacePanelId(id) && isPanelOffered(id))
+    || (preset.id === 'gis' && isFeatureEnabled('privacy.third-party'));
+}
 
 export function getLayoutPreset(id: string): LayoutPresetDef | undefined {
   return LAYOUT_PRESETS.find((preset) => preset.id === id);
@@ -138,7 +153,7 @@ export function planLayoutPreset(current: WorkspaceLayoutState, preset: LayoutPr
   const primary = wantPrimary && !current.detached.has(wantPrimary) ? wantPrimary : null;
   const secondary = primary && wantSecondary && wantSecondary !== primary && !current.detached.has(wantSecondary) ? wantSecondary : null;
   const assistantEnabled = isFeatureEnabled('ai.assistant');
-  const assistantPlacement = assistantEnabled ? preset.assistantPlacement : current.assistantPlacement;
+  const assistantPlacement = assistantEnabled && preset.assistantPlacement ? preset.assistantPlacement : current.assistantPlacement;
 
   const changes: LayoutPresetChange[] = [];
   const railMoved = pinnedMode

@@ -52,11 +52,11 @@ export function GeorefEmptyState({ georef, modelId, editable, schemaNotice, coor
           <GeorefPlacementDraft choice={choice} modelId={modelId} coordinateInfo={coordinateInfo} storeyElevations={storeyElevations} lengthUnitScale={lengthUnitScale}
             onPlaced={onPlaced} onCancel={() => setChoice(undefined)} />
         ) : editable ? (
-          <div className="px-3 py-1.5 flex items-center gap-2">
+          <div className="px-3 py-1.5 flex flex-wrap items-center gap-2">
             <Globe className="h-3 w-3 text-muted-foreground" />
             <span className="text-xs text-muted-foreground flex-1">{t('properties.georef.noGeoreferencing')}</span>
             <EpsgLookupDialog onSelect={setChoice} onCity={setChoice}>
-              <Button type="button" variant="outline" size="segment" className="min-h-6 gap-1 px-1.5 text-xs [&_svg]:size-2.5">
+              <Button type="button" variant="outline" size="segment" className="h-auto min-h-6 max-w-full gap-1 whitespace-normal px-1.5 text-xs [&_svg]:size-2.5">
                 <Globe />
                 {t('properties.georef.addGeoreferencing')}
               </Button>

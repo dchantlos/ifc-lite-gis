@@ -10,6 +10,16 @@ On [GitHub Pages](https://dchantlos.github.io/ifc-lite-gis/), allow pop-ups and 
 
 **Data validation → IFC quality** runs the fork's schema, georeferencing, and hierarchy checks alongside the upstream validation tools. For a local build use [the setup guide](docs/contributing/setup.md). Set `VITE_BASE=/ifc-lite-gis/` for GitHub Pages; local development defaults to `/`.
 
+### Review an IFC delivery for GIS
+
+On desktop, choose **GIS** beside **BIM** before or after opening a file. This changes the inspection layout, not the IFC, editing mode, or selection. **BIM** returns to the previous layout, including a customized Coordinator or IDS preset. The original tools remain available through the ribbon and Panels.
+
+1. **Check location.** Compare **IFC 3D** and **Map** with **Split**. On a narrow screen close **Contents** to make room, or use the map in **Location**. The larger map requires a projected reference and coordinate operation. ArcGIS is the default. MapLibre shows the model bounds, not a surveyed footprint. Use the compact MapLibre editor in **IFC 3D** for intentional placement changes.
+2. **Identify a feature.** Open **Attribute tables → IFC identifiers**. This Lists template includes selectable elements across loaded models, not just building classes. Check the source model, `GlobalId`, IFC class, `Name`, and spatial container. New GIS tables show all matches, including hidden elements. Use the eye button to limit the table to visible objects. Filters also apply to table exports. Select a row, then alternate between **Selection** and **Location** without losing the selection.
+3. **Check and report.** In a federation, the file picker controls the map, location details and **IFC quality** report, not the scope of every list. Selecting another element follows its source model. Use **Data validation** for delivery requirements and **BCF issues** to record a discrepancy with its viewpoint and identifier.
+
+A visual match is not survey verification. Check the horizontal reference and `VerticalDatum` against project control. The general IFC quality report includes building-specific rules; a missing `IfcBuilding` alone does not disqualify infrastructure. No workspace action automatically publishes or transforms a file.
+
 <table align="center">
 <tr>
 <td valign="top">

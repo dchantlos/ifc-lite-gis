@@ -26,7 +26,7 @@ import { useTranslation } from '@/i18n';
 import { ACTION_NAME_KEYS } from '@/lib/commands/action-names';
 import { formatLocaleDate, formatLocaleNumber } from '@/i18n/intlFormat';
 import { InspectorHeading, InspectorRow } from './inspector-ui';
-import { EXPRESS_DESCRIPTION_ATTRIBUTE, EXPRESS_GLOBAL_ID_ATTRIBUTE, EXPRESS_NAME_ATTRIBUTE } from './express-labels';
+import { EXPRESS_DESCRIPTION_ATTRIBUTE, EXPRESS_GLOBAL_ID_ATTRIBUTE, EXPRESS_NAME_ATTRIBUTE, EXPRESS_VERTICAL_DATUM_ATTRIBUTE } from './express-labels';
 import { LandXmlModelSourceNavigation } from './LandXmlModelSourceNavigation';
 import { FederationAssumptionsNotice } from './FederationAssumptionsNotice';
 import { TerrainImageryCard } from './TerrainImageryCard';
@@ -39,6 +39,7 @@ import { isModelStreaming } from '@/lib/streaming-refresh';
 import { TriangleCountRow } from './TriangleCountRow';
 import { GaussianCaptureMetadataPanel } from './GaussianCaptureMetadataPanel';
 import { modelKindLabelKey, modelSource, modelSourceTag } from '@/lib/model-source-format';
+import { useGisReview } from '../gis/GisWorkspace';
 
 /** Model metadata. A Gaussian capture is a different component type, so
  * switching between it and an IFC model remounts rather than reorders hooks. */
@@ -54,6 +55,7 @@ const STAT_PENDING = '—';
 /** IFC (and source-model) metadata: file info, schema version, entity counts, etc. */
 function IfcModelMetadataPanel({ model }: { model: FederatedModel }) {
   const { t, locale, revision } = useTranslation();
+  const gis = useGisReview();
   const location = useRef<HTMLDivElement>(null);
   const [mapHost, setMapHost] = useState<HTMLDivElement | null>(null);
   const dataStore = model.ifcDataStore;
@@ -200,6 +202,18 @@ function IfcModelMetadataPanel({ model }: { model: FederatedModel }) {
   const source = modelSource(model);
   const sourceTag = modelSourceTag(model);
   const ifc = source.kind !== 'source'; // a loading model shows the IFC rows as pending, as before
+  const locationPanel = (
+    <div ref={location} tabIndex={-1}>
+      {gis && ifc && gis.georef?.projectedCRS && gis.georef.source !== 'siteLocation' && (
+        <InspectorRow label={EXPRESS_VERTICAL_DATUM_ATTRIBUTE} className="[--inspector-key-min:5rem]"
+          value={gis.georef.projectedCRS.verticalDatum || t('gis.notSpecified')} copy={!!gis.georef.projectedCRS.verticalDatum} />
+      )}
+      <GeoreferencingPanel mapHost={mapHost} georef={georef} modelId={model.id} enableEditing={georefEditable}
+        schemaVersion={model.schemaVersion} coordinateInfo={model.geometryResult?.coordinateInfo}
+        geometryResult={model.geometryResult} lengthUnitScale={unitInfo?.scale}
+        storeyElevations={dataStore?.spatialHierarchy?.storeyElevations} />
+    </div>
+  );
 
   return (
     <div className="h-full flex flex-col bg-background">
@@ -215,7 +229,7 @@ function IfcModelMetadataPanel({ model }: { model: FederatedModel }) {
             <span aria-hidden="true">·</span>
             <span className="shrink-0 font-mono">{sourceTag}</span>
           </>}
-          {ifc && dataStore && (
+          {!gis && ifc && dataStore && (
             <Button type="button" size="segment" variant="outline" className="ml-auto min-h-6 gap-1 px-1.5 text-xs" onClick={() => {
               location.current?.scrollIntoView({ block: 'start' });
               location.current?.focus({ preventScroll: true });
@@ -235,6 +249,7 @@ function IfcModelMetadataPanel({ model }: { model: FederatedModel }) {
       <ScrollArea className="flex-1 min-h-0">
         <FederationAssumptionsNotice model={model} />
         {ifc && georef?.mapConversion && georef.projectedCRS && <div ref={setMapHost} />}
+        {gis && locationPanel}
         {/* File Information. The length unit is an ordinary row: amber is
             reserved for real warnings (#8802). */}
         <section className="border-b border-border pb-1">
@@ -334,12 +349,7 @@ function IfcModelMetadataPanel({ model }: { model: FederatedModel }) {
           ))}
         </section>}
 
-        <div ref={location} tabIndex={-1}>
-          <GeoreferencingPanel mapHost={mapHost} georef={georef} modelId={model.id} enableEditing={georefEditable}
-            schemaVersion={model.schemaVersion} coordinateInfo={model.geometryResult?.coordinateInfo}
-            geometryResult={model.geometryResult} lengthUnitScale={unitInfo?.scale}
-            storeyElevations={dataStore?.spatialHierarchy?.storeyElevations} />
-        </div>
+        {!gis && locationPanel}
       </ScrollArea>
     </div>
   );

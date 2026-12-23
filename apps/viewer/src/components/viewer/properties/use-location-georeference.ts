@@ -23,7 +23,8 @@ function isNeutralMapOperation(conversion: MapConversion, crs: ProjectedCRS, len
     || values.some(value => value !== undefined && (!Number.isFinite(value) || value <= 0))) return false;
   const scales = getEffectiveAxisScales(conversion, resolveMapUnitToMetreScale(crs.mapUnitScale, lengthUnitScale), lengthUnitScale);
   return conversion.eastings === 0 && conversion.northings === 0 && conversion.orthogonalHeight === 0
-    && (conversion.xAxisOrdinate ?? 0) === 0
+    // Some exporters write cos(pi/2) instead of 0. Only ignore machine roundoff, never a real rotation.
+    && Math.abs(conversion.xAxisOrdinate ?? 0) <= Number.EPSILON
     && scales.x === 1 && scales.y === 1 && scales.z === 1;
 }
 

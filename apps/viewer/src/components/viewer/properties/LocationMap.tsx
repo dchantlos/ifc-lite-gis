@@ -40,6 +40,8 @@ import { useLocationMapInstance } from './use-location-map-instance';
 export type { PickedPosition };
 
 export interface LocationMapProps {
+  /** Fill the GIS workspace pane instead of using the compact inspector height. */
+  fill?: boolean;
   dataStore?: IfcDataStore;
   mapConversion?: MapConversion;
   projectedCRS?: ProjectedCRS;
@@ -82,7 +84,7 @@ export interface LocationMapProps {
 }
 
 export function LocationMap({
-  mapConversion, projectedCRS, coordinateInfo, geometryResult, dataStore,
+  mapConversion, projectedCRS, coordinateInfo, geometryResult, dataStore, fill,
   lengthUnitScale = 1, editable, startPicking, initialArea, onPinChange, onApplyPosition, createKmzProcessor,
   instancedModelRange = null, modelName = '',
 }: LocationMapProps) {
@@ -102,7 +104,7 @@ export function LocationMap({
 
   const map = useLocationMapInstance({
     mapRef, pickedMarkerRef, mapConversion: pickingOrigin ? undefined : mapConversion, projectedCRS, coordinateInfo,
-    lengthUnitScale, latLon, locationKind, pickingOrigin, initialArea,
+    lengthUnitScale, latLon, locationKind, pickingOrigin, initialArea, frameModel: fill,
     handleMapClick: editing.handleMapClick, onMapCreated: editing.handleMapCreated,
   });
 
@@ -163,7 +165,7 @@ export function LocationMap({
   }
 
   return (
-    <div className="border-t border-border">
+    <div className={fill ? 'flex flex-1 flex-col border-t border-border' : 'border-t border-border'}>
       {/* Header with search */}
       <div className="flex items-center gap-2 px-3 py-1.5">
         <MapIcon className="h-3 w-3 text-muted-foreground shrink-0" />
@@ -205,7 +207,7 @@ export function LocationMap({
         />
       )}
 
-      <LocationGeoreferenceNotices locationKind={locationKind}
+      <LocationGeoreferenceNotices locationKind={locationKind} review={fill}
         geometryDistanceKm={geometryDistanceKm} siteDistanceMetres={siteDistanceMetres} />
 
       {/* Map container */}
@@ -237,12 +239,12 @@ export function LocationMap({
               </span>
             </div>
           ) : (
-            <div className="relative">
+            <div className={fill ? 'relative min-h-45 flex-1' : 'relative'}>
               {!map.mapReady && <LocationMapWaiting label={t('commandPalette.availability.loading')} />}
               <div
                 ref={map.containerRef}
                 hidden={!map.mapReady}
-                className={`${LOCATION_MAP_HEIGHT} w-full ${pickingOrigin ? '[&_.maplibregl-canvas]:cursor-crosshair' : ''} ${mapInkClass(map.darkBasemap)} [&_.maplibregl-ctrl-attrib]:!text-2xs [&_.maplibregl-ctrl-attrib]:!bg-popover/40 [&_.maplibregl-ctrl-attrib]:!py-0 [&_.maplibregl-ctrl-attrib]:!px-1 [&_.maplibregl-ctrl-attrib]:!shadow-none [&_.maplibregl-ctrl-attrib]:!text-muted-foreground [&_.maplibregl-ctrl-attrib_a]:!text-muted-foreground [&_.maplibregl-ctrl-attrib]:!leading-normal`}
+                className={`${fill ? 'absolute inset-0 h-full' : LOCATION_MAP_HEIGHT} w-full ${pickingOrigin ? '[&_.maplibregl-canvas]:cursor-crosshair' : ''} ${mapInkClass(map.darkBasemap)} [&_.maplibregl-ctrl-attrib]:!text-2xs [&_.maplibregl-ctrl-attrib]:!bg-popover/40 [&_.maplibregl-ctrl-attrib]:!py-0 [&_.maplibregl-ctrl-attrib]:!px-1 [&_.maplibregl-ctrl-attrib]:!shadow-none [&_.maplibregl-ctrl-attrib]:!text-muted-foreground [&_.maplibregl-ctrl-attrib_a]:!text-muted-foreground [&_.maplibregl-ctrl-attrib]:!leading-normal`}
                 style={mapInkStyle(map.darkBasemap)}
               />
               {/* Edit mode hint overlay */}

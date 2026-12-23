@@ -58,6 +58,7 @@ export interface UseLocationMapInstanceParams {
   latLon: LatLon | null;
   locationKind: 'origin' | 'geometry' | null;
   pickingOrigin: boolean;
+  frameModel?: boolean;
   initialArea?: import('@ifc-lite/data').EpsgAreaOfUse;
   handleMapClick: (e: { lngLat: { lat: number; lng: number } }) => void;
   onMapCreated: (library: typeof import('maplibre-gl')) => void;
@@ -73,6 +74,7 @@ export function useLocationMapInstance({
   latLon,
   locationKind,
   pickingOrigin,
+  frameModel,
   initialArea,
   handleMapClick,
   onMapCreated,
@@ -212,11 +214,15 @@ export function useLocationMapInstance({
       // tracking as an uncaught error.
       const container = containerRef.current;
       appliedDarkRef.current = darkBasemapRef.current;
+      const ring = frameModel && footprintRef.current;
+      const bounds = ring && ring.length ? new maplibregl.LngLatBounds(center, center) : null;
+      if (bounds && ring) for (const corner of ring) bounds.extend(corner);
       const built = constructMap(maplibregl, {
         container,
         style: basemapStyleUrl(appliedDarkRef.current),
         center,
         zoom,
+        ...(bounds && { bounds, fitBoundsOptions: { padding: 32, maxZoom: 18 } }),
         // Frame the CRS before the first interaction. A late fitBounds call
         // could move the camera after a user already picked a site.
         ...(pickingOrigin && initialArea && {
@@ -309,7 +315,7 @@ export function useLocationMapInstance({
       if (footprintRef.current) {
         map.once('load', () => {
           const current = footprintRef.current;
-          if (current) addFootprintToMap(map, current);
+          if (current) addFootprintToMap(map, current, frameModel);
         });
       }
     }).catch(err => {
@@ -326,7 +332,7 @@ export function useLocationMapInstance({
     return () => {
       cancelled = true;
     };
-  }, [mapReady, latLon, locationKind, pickingOrigin, initialArea, handleMapClick, onMapCreated, mapUnavailable, degradeMap, mapRef]);
+  }, [mapReady, latLon, locationKind, pickingOrigin, initialArea, frameModel, handleMapClick, onMapCreated, mapUnavailable, degradeMap, mapRef]);
 
   // Add/update the footprint when it or the style changes, and repaint it when the theme
   // changes the container ink without a style reload.
@@ -339,11 +345,11 @@ export function useLocationMapInstance({
     }
 
     if (map.isStyleLoaded()) {
-      addFootprintToMap(map, footprint);
+      addFootprintToMap(map, footprint, frameModel);
     } else {
-      map.once('style.load', () => addFootprintToMap(map, footprint));
+      map.once('style.load', () => addFootprintToMap(map, footprint, frameModel));
     }
-  }, [footprint, styleVersion, theme, mapRef]);
+  }, [footprint, styleVersion, theme, frameModel, mapRef]);
 
   // Cleanup on unmount
   useEffect(() => {

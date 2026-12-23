@@ -14,7 +14,7 @@ import { DEFAULT_SIDEBAR_ORDER } from '@/lib/panels/layout-migration';
 import { LAYOUT_BACKUP_KEY, readLayoutBackup, SIDEBAR_LAYOUT_KEY } from '@/lib/panels/layout-persistence';
 import { resetFeaturesForTest } from '@/lib/features';
 import { useViewerStore } from '@/store';
-import { applyLayoutPreset, previewLayoutPreset, restoreLayoutBeforePreset, useLayoutPreset } from '@/store/layoutPreset';
+import { applyLayoutPreset, captureWorkspaceLayout, previewLayoutPreset, restoreLayoutBeforePreset, useLayoutPreset } from '@/store/layoutPreset';
 import { resetLayout } from '@/store/layoutReset';
 import { usePanelControls } from '@/hooks/usePanelControls';
 import { getTour } from '@/lib/tours/registry';
@@ -24,6 +24,7 @@ import { readRailSurface } from '@/test/rail-surface.js';
 import { fixtureModel, fixtureModels } from '@/test/store-fixture.js';
 import { ActivityBar } from './ActivityBar.js';
 import { CustomizeSidebar } from './CustomizeSidebar.js';
+import { RibbonToolbar } from '../ribbon/RibbonToolbar.js';
 
 let restoreLayout: (() => void) | null = null;
 
@@ -193,6 +194,43 @@ describe('CustomizeSidebar & curated rail regressions (#13299, #13301)', () => {
     const restrictedCustomizer = render(<CustomizeSidebar onClose={() => {}} />);
     await settle();
     assert.equal(restrictedCustomizer.querySelector('[data-layout-preset-apply]'), null);
+  });
+
+  it('switches to GIS by keyboard and returns to the customized BIM preset without losing its original restore point', () => {
+    const store = useViewerStore.getState;
+    const original = captureWorkspaceLayout();
+    applyLayoutPreset('idsStudio');
+    store().setSidebarSplitRatio(0.37);
+    store().setPanelShownInSidebar('bcf', false);
+    store().setSidebarMode('collapsed');
+    store().setLeftPanelCollapsed(true);
+    store().showWorkspacePanel('charts');
+    const prior = captureWorkspaceLayout();
+    const toolbar = render(<RibbonToolbar />);
+    const bim = toolbar.querySelector<HTMLInputElement>('input[value="bim"]');
+    const gis = toolbar.querySelector<HTMLInputElement>('input[value="gis"]');
+    assert.ok(bim && gis && bim.checked);
+    press(bim, 'ArrowRight');
+    assert.ok(gis.checked);
+    assert.equal(store().sidebarActivePanel, 'properties');
+    assert.equal(store().sidebarSecondaryPanel, null);
+    assert.equal(store().chartPanelVisible, true);
+    assert.ok(store().sidebarPinnedIds?.includes('bcf'));
+    act(() => {
+      store().showWorkspacePanel('lists');
+      store().showWorkspacePanel('hierarchy');
+      applyLayoutPreset('gis');
+    });
+    press(gis, 'ArrowLeft');
+    assert.ok(bim.checked);
+    assert.deepEqual(captureWorkspaceLayout(), prior);
+    assert.equal(store().leftPanelCollapsed, true);
+    assert.equal(store().chartPanelVisible, true);
+    assert.equal(store().listPanelVisible, false);
+    assert.equal(useLayoutPreset.getState().record?.active, 'idsStudio');
+    act(() => { restoreLayoutBeforePreset(); });
+    assert.deepEqual(captureWorkspaceLayout(), original);
+    act(() => { store().toggleBottomPanel('charts'); });
   });
 
   it('closePanel closes flag-free side panels and defers mobile Hierarchy reopen until returning to desktop', () => {

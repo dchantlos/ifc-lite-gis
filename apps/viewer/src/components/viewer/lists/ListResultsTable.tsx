@@ -35,6 +35,7 @@ import { ListGroupHeaderRow } from './ListGroupHeaderRow';
 import { useListRowSelection } from './useListRowSelection';
 import { useListVisibilityActions } from './useListVisibilityActions';
 import { useVisibleListRows } from './useVisibleListRows';
+import { useGisReview } from '../gis/GisWorkspace';
 import { ListResultsHeaderRow } from './ListResultsHeaderRow';
 import { formatCellValue, compareCells, detectNumericColumns, autoColumnWidth,
   buildGroupedView, flatTotals, buildScheduleRows, rebuildGrouping,
@@ -60,11 +61,11 @@ export function ListResultsTable({ result, listName, grouping, onGroupingChange,
   const parentRef = useRef<HTMLDivElement>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [sort, setSort] = useState<{ col: ColumnRef; dir: 'asc' | 'desc' } | null>(null);
-  const [filterByVisibility, setFilterByVisibility] = useState(true);
+  const gis = useGisReview();
+  const [filterByVisibility, setFilterByVisibility] = useState(gis === null);
   const [colorByCol, setColorByCol] = useState<ColumnRef | null>(null);
   const [widthOverrides, setWidthOverrides] = useState<Record<string, number>>({});
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
-
   const activateAutoColorFromColumn = useViewerStore((s) => s.activateAutoColorFromColumn);
   const activeLensId = useViewerStore((s) => s.activeLensId);
 

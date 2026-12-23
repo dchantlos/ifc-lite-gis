@@ -188,6 +188,18 @@ it('#6698 a neutral UTM operation displays the physical map frame after staged m
   assert.equal(probe.read().latLon!.lat, 0);
 });
 
+it('frames absolute geometry for a machine-zero direction but preserves an authored rotation', async () => {
+  const conversion = Object.freeze({ ...NEUTRAL_UTM.conversion!, xAxisAbscissa: 1, xAxisOrdinate: Math.cos(Math.PI / 2) });
+  const inputs = { ...NEUTRAL_UTM, coordinateInfo: MAP_ABSOLUTE_UTM, conversion };
+  const probe = harness(inputs);
+  await waitFor(() => probe.read().mapState === 'ready', 'resolve the map centre');
+  assert.equal(probe.read().locationKind, 'geometry');
+  assert.ok(Math.abs(probe.read().latLon!.lat - 36.14471809978956) < 1e-7);
+  probe.update({ ...inputs, conversion: { ...conversion, xAxisOrdinate: 1e-8 } });
+  await waitFor(() => probe.read().locationKind === 'origin', 'keep even a small explicit rotation');
+  assert.equal(probe.read().latLon!.lat, 0);
+});
+
 it('#6698 explicit millimetre/metre bridging is physical identity, while scale and factors keep the declared origin', async () => {
   const inputs: Inputs = { ...NEUTRAL_UTM, coordinateInfo: MAP_ABSOLUTE_UTM, lengthUnitScale: 0.001,
     conversion: { ...NEUTRAL_UTM.conversion!, scale: 0.001 } };

@@ -8,6 +8,7 @@ export const EXPRESS_GLOBAL_ID_ATTRIBUTE = 'GlobalId';
 export const EXPRESS_IDENTIFICATION_ATTRIBUTE = 'Identification';
 export const EXPRESS_DESCRIPTION_ATTRIBUTE = 'Description';
 export const EXPRESS_LOCATION_ATTRIBUTE = 'Location';
+export const EXPRESS_VERTICAL_DATUM_ATTRIBUTE = 'VerticalDatum';
 export const EXPRESS_PURPOSE_ATTRIBUTE = 'Purpose';
 export const EXPRESS_INTENDED_USE_ATTRIBUTE = 'IntendedUse';
 export const EXPRESS_REVISION_ATTRIBUTE = 'Revision';

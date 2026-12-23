@@ -12,9 +12,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { Eye, LayoutTemplate, RotateCcw } from 'lucide-react';
 import { useTranslation, type TranslationKey, type UseTranslationResult } from '@/i18n';
 import { resolveLiveMessage, type LiveTranslationMessage } from '@/i18n/live-message';
-import { LAYOUT_PRESETS, type LayoutPresetChange, type LayoutPresetDef } from '@/lib/panels/layout-presets';
+import { isLayoutPresetOffered, LAYOUT_PRESETS, type LayoutPresetChange, type LayoutPresetDef } from '@/lib/panels/layout-presets';
 import { isWorkspacePanelId, panelTitleKey } from '@/lib/panels/registry';
-import { isPanelOffered } from '@/lib/panels/availability';
 import { useViewerStore } from '@/store';
 import { useAssistantPlacement } from '@/lib/assistant/placement';
 import { applyLayoutPreset, previewLayoutPreset, restoreLayoutBeforePreset, useLayoutPreset } from '@/store/layoutPreset';
@@ -109,10 +108,7 @@ export function LayoutPresetSection() {
   const [announcement, setAnnouncement] = useState<LiveTranslationMessage | null>(null);
   const ref = useRef<HTMLElement>(null);
   const hadRecord = useRef(hasRecord);
-  const availablePresets = LAYOUT_PRESETS.filter(
-    (preset) => preset.rail.some((id) => isWorkspacePanelId(id) && isPanelOffered(id))
-      || (isWorkspacePanelId(preset.primary) && isPanelOffered(preset.primary)),
-  );
+  const availablePresets = LAYOUT_PRESETS.filter(isLayoutPresetOffered);
   // Restore removes its own button; keep keyboard focus in the section instead of losing it.
   useEffect(() => {
     const restored = hadRecord.current && !hasRecord;

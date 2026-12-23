@@ -18,6 +18,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { useViewerStore } from '@/store';
 import { toGlobalIdFromModels } from '@/store/globalId';
+import { useGisReview } from '../gis/GisWorkspace';
 import { runValidation } from '@/services/validation/engine';
 import { exportValidationJson } from '@/services/validation/exporters/json';
 import { exportValidationPdf } from '@/services/validation/exporters/pdf';
@@ -62,7 +63,9 @@ function groupByCategory(results: RuleResult[], rulesById: Map<string, RuleCateg
 
 export function IfcQualityPanel({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation();
-  const modelId = useViewerStore(s => s.activeModelId ?? s.models.keys().next().value);
+  const gis = useGisReview();
+  const modelId = useViewerStore(s => gis?.modelId ?? s.activeModelId ?? s.models.keys().next().value);
+  const name = useViewerStore(s => modelId ? s.models.get(modelId)?.name : undefined);
   const ifcDataStore = useViewerStore(s => modelId ? s.models.get(modelId)?.ifcDataStore : s.ifcDataStore);
   const streaming = useViewerStore(s => !!modelId && s.models.get(modelId)?.isUnboundedStreaming);
   const [run, setRun] = useState(0);
@@ -172,6 +175,13 @@ export function IfcQualityPanel({ onClose }: { onClose: () => void }) {
           <IconButton label={t('common.close')} size="icon-xs" onClick={onClose}><X /></IconButton>
         </div>
       </div>
+
+      {gis && (
+        <div className="border-b px-3 py-2 text-xs text-muted-foreground">
+          {name && <div className="truncate font-medium text-foreground" title={name}>{name}</div>}
+          {t('gis.qualityScope')}
+        </div>
+      )}
 
       {/* Error */}
       {error && (

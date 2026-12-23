@@ -46,7 +46,7 @@ export const FOOTPRINT_FILL_LAYER = 'building-footprint-fill';
 export const FOOTPRINT_OUTLINE_LAYER = 'building-footprint-outline';
 
 /** Add or update the building footprint GeoJSON polygon on a MapLibre map */
-export function addFootprintToMap(map: FootprintMap, ring: [number, number][]) {
+export function addFootprintToMap(map: FootprintMap, ring: [number, number][], frameModel = false) {
   const ink = footprintInk(map);
   const geojson: Feature = {
     type: 'Feature',
@@ -83,8 +83,8 @@ export function addFootprintToMap(map: FootprintMap, ring: [number, number][]) {
     source: FOOTPRINT_SOURCE,
     paint: {
       'line-color': ink,
-      'line-width': ['interpolate', ['linear'], ['zoom'], 15, 0.5, 18, 2.5],
-      'line-opacity': ['interpolate', ['linear'], ['zoom'], 15, 0, 16, 0.7, 18, 1],
+      'line-width': ['interpolate', ['linear'], ['zoom'], 15, frameModel ? 1.5 : 0.5, 18, 2.5],
+      'line-opacity': ['interpolate', ['linear'], ['zoom'], 15, frameModel ? 0.7 : 0, 16, 0.7, 18, 1],
     },
   });
 

@@ -27,6 +27,7 @@ import {
   persistBottomStripDrawingHeight,
   persistBottomStripHeight,
 } from '@/lib/panels/bottom-strip-persistence';
+import { useGisReview } from './gis/GisWorkspace';
 
 function useContainerHeight(containerRef: RefObject<HTMLDivElement | null>, enabled: boolean): number {
   const [height, setHeight] = useState(0);
@@ -72,12 +73,16 @@ export function useBottomStripHeight(
   containerRef: RefObject<HTMLDivElement | null>,
 ): BottomStripHeight {
   const isDrawing = dockedPanel === 'drawing';
+  const gisTable = useGisReview() !== null && dockedPanel === 'lists';
+  // Like Drawing, a linked table needs room beside the viewport. Resizing it must not resize the BIM strip.
+  const [tableHeight, setTableHeight] = useState<number | null>(null);
   const [sharedHeight, setSharedHeight] = useState(() => loadBottomStripHeight());
   const [drawingHeight, setDrawingHeight] = useState<number | null>(() => loadBottomStripDrawingHeight());
   const containerHeight = useContainerHeight(containerRef, true);
 
-  const height = !isDrawing ? sharedHeight
-    : drawingHeight !== null ? capDrawingStripHeight(drawingHeight, containerHeight)
+  const ownHeight = gisTable ? tableHeight : drawingHeight;
+  const height = !isDrawing && !gisTable ? sharedHeight
+    : ownHeight !== null ? capDrawingStripHeight(ownHeight, containerHeight)
       : containerHeight > 0 ? drawingDefaultStripHeight(containerHeight) : sharedHeight;
   const roundedHeight = Math.round(height);
   const containerCap = isDrawing
@@ -91,18 +96,21 @@ export function useBottomStripHeight(
     : Math.max(minHeight, roundedHeight);
 
   const setHeight = useCallback((next: number) => {
-    if (isDrawing) setDrawingHeight(next);
+    if (gisTable) setTableHeight(next);
+    else if (isDrawing) setDrawingHeight(next);
     else setSharedHeight(next);
-  }, [isDrawing]);
+  }, [gisTable, isDrawing]);
 
   const commitHeight = useCallback((next: number) => {
+    if (gisTable) return;
     if (isDrawing) persistBottomStripDrawingHeight(next);
     else persistBottomStripHeight(next);
-  }, [isDrawing]);
+  }, [gisTable, isDrawing]);
 
   const resetHeights = useCallback(() => {
     setSharedHeight(BOTTOM_STRIP_DEFAULT_HEIGHT);
     setDrawingHeight(null);
+    setTableHeight(null);
     persistBottomStripHeight(BOTTOM_STRIP_DEFAULT_HEIGHT);
     persistBottomStripDrawingHeight(null);
   }, []);

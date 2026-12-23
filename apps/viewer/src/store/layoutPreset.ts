@@ -20,6 +20,8 @@ import { getViewerStoreApi } from './index.js';
 import type { SidebarLayoutSnapshot } from './slices/sidebarSlice.js';
 import { getLayoutPreset, planLayoutPreset, type LayoutPresetId, type LayoutPresetPlan, type WorkspaceLayoutState } from '@/lib/panels/layout-presets';
 import { isWorkspacePanelId, migratePanelId, type WorkspacePanelId } from '@/lib/panels/registry';
+import { activeBottomPanel, isBottomPanel, isBottomPanelDocked, type BottomPanelId } from '@/lib/panels/bottom-panels';
+import { isPanelOffered } from '@/lib/panels/availability';
 import { isFeatureEnabled } from '@/lib/features';
 import { isAssistantPlacement, setAssistantPlacement, useAssistantPlacement, watchSplitRestore, type AssistantPlacement } from '@/lib/assistant/placement';
 import { closePanelWindow } from '@/services/panel-windows';
@@ -40,31 +42,47 @@ interface PresetRecord {
   version: 1;
   active: LayoutPresetId;
   previous: WorkspaceLayoutSnapshot;
+  /** BIM returns to the live layout, even when it was a customized preset. */
+  bim?: { active: Exclude<LayoutPresetId, 'gis'>; layout: WorkspaceLayoutSnapshot };
+  docks?: { leftCollapsed: boolean; bottom: BottomPanelId | null };
 }
-
-
 
 function panelId(value: unknown): WorkspacePanelId | null {
   return typeof value === 'string' ? migratePanelId(value) ?? null : null;
 }
 
-function decodeRecord(value: unknown): PresetRecord | null {
+function decodeSnapshot(value: unknown): WorkspaceLayoutSnapshot | null {
   if (!value || typeof value !== 'object') return null;
-  const record = value as Record<string, unknown>;
-  const previous = record.previous as Record<string, unknown> | undefined;
-  if (record.version !== 1 || typeof record.active !== 'string' || !getLayoutPreset(record.active) || !previous) return null;
+  const previous = value as Record<string, unknown>;
   const primary = panelId(previous.primary);
   const secondary = previous.secondary === null ? null : panelId(previous.secondary);
   if (!primary || (previous.secondary !== null && !secondary) || !previous.sidebar || typeof previous.sidebar !== 'object'
     || typeof previous.splitRatio !== 'number' || !isAssistantPlacement(previous.assistantPlacement)) return null;
   return {
-    version: 1,
-    active: record.active as LayoutPresetId,
     // The sidebar blob goes through `applySidebarLayout`, which normalises any stale or foreign shape.
-    previous: { sidebar: previous.sidebar as SidebarLayoutSnapshot, primary, secondary, splitRatio: previous.splitRatio,
-      assistantPlacement: previous.assistantPlacement,
-      assistantDisplacedSecondary: panelId(previous.assistantDisplacedSecondary) },
+    sidebar: previous.sidebar as SidebarLayoutSnapshot, primary, secondary, splitRatio: previous.splitRatio,
+    assistantPlacement: previous.assistantPlacement,
+    assistantDisplacedSecondary: panelId(previous.assistantDisplacedSecondary),
   };
+}
+
+function decodeRecord(value: unknown): PresetRecord | null {
+  if (!value || typeof value !== 'object') return null;
+  const record = value as Record<string, unknown>;
+  const active = typeof record.active === 'string' && getLayoutPreset(record.active)?.id;
+  const previous = decodeSnapshot(record.previous);
+  if (record.version !== 1 || !active || !previous) return null;
+  const result: PresetRecord = { version: 1, active, previous };
+  if (active !== 'gis') return result;
+  const bim = record.bim as Record<string, unknown> | undefined;
+  const layout = decodeSnapshot(bim?.layout);
+  const preset = typeof bim?.active === 'string' && getLayoutPreset(bim.active)?.id;
+  if (layout && preset && preset !== 'gis') result.bim = { active: preset, layout };
+  const docks = record.docks as Record<string, unknown> | undefined;
+  if (typeof docks?.leftCollapsed === 'boolean' && (docks.bottom === null || (typeof docks.bottom === 'string' && isBottomPanel(docks.bottom)))) {
+    result.docks = { leftCollapsed: docks.leftCollapsed, bottom: docks.bottom };
+  }
+  return result;
 }
 
 function loadRecord(): PresetRecord | null {
@@ -134,8 +152,18 @@ export function previewLayoutPreset(id: LayoutPresetId, store: ViewerStoreApi = 
 
 export function applyLayoutPreset(id: LayoutPresetId, store: ViewerStoreApi = getViewerStoreApi()): LayoutPresetPlan {
   const plan = previewLayoutPreset(id, store);
-  const previous = useLayoutPreset.getState().record?.previous ?? captureWorkspaceLayout(store);
+  const current = useLayoutPreset.getState().record;
+  const record: PresetRecord = { version: 1, active: id, previous: current?.previous ?? captureWorkspaceLayout(store) };
   const state = store.getState();
+  if (id === 'gis') {
+    record.bim = current && current.active !== 'gis'
+      ? { active: current.active, layout: captureWorkspaceLayout(store) } : current?.bim;
+    const bottom = activeBottomPanel(state);
+    record.docks = current?.docks ?? {
+      leftCollapsed: state.leftPanelCollapsed,
+      bottom: bottom && isBottomPanelDocked(state, bottom) ? bottom : null,
+    };
+  }
   state.applySidebarLayout(
     { ...state.serializeSidebarLayout(), mode: 'expanded', order: plan.order, hiddenIds: plan.hiddenIds, pinnedIds: plan.pinnedIds },
     { backup: false },
@@ -149,8 +177,8 @@ export function applyLayoutPreset(id: LayoutPresetId, store: ViewerStoreApi = ge
       store.getState().setSidebarSecondaryPanel(null);
     }
   }
-  if (isFeatureEnabled('ai.assistant')) setAssistantPlacement(plan.assistantPlacement);
-  setRecord({ version: 1, active: id, previous });
+  if (id !== 'gis' && isFeatureEnabled('ai.assistant')) setAssistantPlacement(plan.assistantPlacement);
+  setRecord(record);
   return plan;
 }
 
@@ -158,12 +186,31 @@ export function applyLayoutPreset(id: LayoutPresetId, store: ViewerStoreApi = ge
 export function restoreLayoutBeforePreset(store: ViewerStoreApi = getViewerStoreApi()): boolean {
   const record = useLayoutPreset.getState().record;
   if (!record) return false;
-  const { previous } = record;
+  restoreLayout(store, record.previous, record.docks);
+  setRecord(null);
+  return true;
+}
+
+export function restoreBimWorkspace(store: ViewerStoreApi = getViewerStoreApi()): void {
+  const record = useLayoutPreset.getState().record;
+  if (record?.active !== 'gis') return;
+  restoreLayout(store, record.bim?.layout ?? record.previous, record.docks);
+  setRecord(record.bim ? { version: 1, active: record.bim.active, previous: record.previous } : null);
+}
+
+function restoreLayout(store: ViewerStoreApi, previous: WorkspaceLayoutSnapshot, docks?: PresetRecord['docks']): void {
   const state = store.getState();
   const detached = detachedIds(state);
   const secondary = previous.secondary && isWorkspacePanelId(previous.secondary) && !detached.has(previous.secondary) ? previous.secondary : null;
   // Persist the sidebar layout first so write rejection throws atomically before changing splits/panels.
   state.applySidebarLayout(previous.sidebar, { backup: false });
+  if (docks) {
+    state.setLeftPanelCollapsed(docks.leftCollapsed);
+    const current = activeBottomPanel(state);
+    const target = docks.bottom && !detached.has(docks.bottom) && isPanelOffered(docks.bottom) ? docks.bottom : null;
+    if (target && target !== current) state.showWorkspacePanel(target, 'programmatic');
+    else if (!target && current && isBottomPanelDocked(state, current)) state.toggleBottomPanel(current, 'programmatic');
+  }
   if (!detached.has(previous.primary)) state.showWorkspacePanel(previous.primary, 'programmatic');
   if (secondary === 'assistant') watchSplitRestore(store);
   store.getState().setSidebarSecondaryPanel(secondary);
@@ -175,6 +222,4 @@ export function restoreLayoutBeforePreset(store: ViewerStoreApi = getViewerStore
     setAssistantPlacement(previous.assistantPlacement);
     useAssistantPlacement.setState({ displacedSecondary: previous.assistantDisplacedSecondary ?? null });
   }
-  setRecord(null);
-  return true;
 }

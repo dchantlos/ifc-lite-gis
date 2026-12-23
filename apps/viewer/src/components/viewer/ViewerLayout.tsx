@@ -45,6 +45,7 @@ import { toast } from '@/components/ui/toast';
 import { useDuplicateShortcut } from './useDuplicateShortcut';
 import { HoverTooltip } from './HoverTooltip';
 import { BottomStrip } from './BottomStrip';
+import { GisWorkspace } from './gis/GisWorkspace';
 import { loadBottomStripOrientation, persistBottomStripOrientation } from '@/lib/panels/bottom-strip-persistence';
 import { useModelHierarchyWidth } from './model/useModelHierarchyWidth';
 import { LEFT_PANEL_DEFAULT_SIZE } from '@/store/layoutReset';
@@ -278,7 +279,7 @@ export function ViewerLayout() {
         <WorkspaceMigrationNotice />
         </header>
 
-        {/* Main content, both form factors: the one <main> landmark and <h1>. */}
+        <GisWorkspace>
         <main className="flex-1 min-h-0 flex flex-col">
         <h1 className="sr-only">{PRODUCT_NAME}</h1>
         <HoverTooltip />
@@ -391,9 +392,8 @@ export function ViewerLayout() {
         {/* Status Bar — hidden on mobile to maximize viewport space */}
         {!isMobile && <StatusBar />}
 
-        {/* Panels popped out into OS / PiP windows (#1208) — portalled into the
-            child documents; live-synced via the shared store. */}
         <PanelWindowHostLazy />
+        </GisWorkspace>
       </div>
     </PersistentToolHosts></TooltipProvider>
   );

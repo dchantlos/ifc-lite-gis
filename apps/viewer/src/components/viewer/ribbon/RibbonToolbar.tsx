@@ -30,6 +30,7 @@ import { availableRibbonTabs } from './ribbon-tabs';
 import { isFeatureEnabled } from '@/lib/features';
 import { TOUR_ANCHORS, tourAnchor } from '@/lib/tours/anchors';
 import { BrandWordmark } from '../BrandMark';
+import { GisWorkspaceSwitch } from '../gis/GisWorkspace';
 import { SearchInline } from '../SearchInline';
 import { ExportChangesButtonHost } from '../ExportChangesButtonHost';
 import { DeferredExtensionToolbarSlot } from '@/components/extensions/DeferredExtensionSlots';
@@ -94,9 +95,11 @@ export function RibbonToolbar({ onShowShortcuts }: RibbonToolbarProps = {} as Ri
       {/* ── Tab strip ── */}
       <div className="shell-ribbon-strip flex h-8 items-center gap-0.5 px-2">
         <BrandWordmark className="mr-2 shrink-0 border-r border-divider pr-3" />
+        <GisWorkspaceSwitch />
         <TabsList
+          scrollable
           aria-label={t('ribbon.tabsAriaLabel')}
-          className="flex h-full items-end justify-start gap-0.5 rounded-none bg-transparent p-0"
+          className="flex h-full min-w-0 items-end justify-start gap-0.5 rounded-none bg-transparent p-0"
           {...tourAnchor(TOUR_ANCHORS.ribbonTabs)}
         >
           {tabs.map((tab) => {
@@ -110,7 +113,7 @@ export function RibbonToolbar({ onShowShortcuts }: RibbonToolbarProps = {} as Ri
                   if (isActive) setRibbonCollapsed(!ribbonCollapsed);
                 }}
                 className={cn(
-                  'flex h-8 select-none items-center px-2.5',
+                  'flex h-8 shrink-0 select-none items-center px-2.5 max-lg:px-1.5',
                   isActive
                     ? 'text-foreground'
                     : 'text-muted-foreground hover:text-foreground',
@@ -123,7 +126,7 @@ export function RibbonToolbar({ onShowShortcuts }: RibbonToolbarProps = {} as Ri
         </TabsList>
 
         {/* Loading progress — lives in the strip so it survives collapse.
-            Left of the spacer, next to the tabs: anything to the RIGHT of
+            Next to the tabs: anything to the RIGHT of
             it would slide sideways every time a load starts or ends, and
             the search field is over there. */}
         {loading && activeProgress && (
@@ -145,8 +148,6 @@ export function RibbonToolbar({ onShowShortcuts }: RibbonToolbarProps = {} as Ri
           </div>
         )}
 
-        <div className="flex-1" />
-
         {/* Inline search uses the shared SearchInline component, so `/` and
             ⌘F focus this field. The n/N result cycle, recent-search popover,
             and "N filter rules active" badge (with its one-click
@@ -158,7 +159,7 @@ export function RibbonToolbar({ onShowShortcuts }: RibbonToolbarProps = {} as Ri
             reading position and slides sideways whenever the tab set
             changes. Docked to the right it lands where a search field is
             looked for, beside the rest of the always-on chrome. */}
-        <div className="mr-2 min-w-0">
+        <div className="ml-auto mr-2 min-w-32 max-w-64 flex-1 xl:max-w-72">
           <SearchInline compact />
         </div>
 

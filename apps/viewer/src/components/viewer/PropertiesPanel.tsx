@@ -37,6 +37,7 @@ import { useEntitySpatialAndCoords } from './properties/useEntitySpatialAndCoord
 import { PropertiesEmptyOrModelView, PropertiesOverviewSections } from './properties/PropertiesOverviewSections';
 import { useSelectedEntityData } from './properties/useSelectedEntityData';
 import { PropertiesTabsContent } from './properties/PropertiesTabsContent';
+import { useGisReview } from './gis/GisWorkspace';
 
 export function PropertiesPanel() {
   const { t, locale } = useTranslation();
@@ -253,7 +254,11 @@ export function PropertiesPanel() {
   const renderedProjectUnits = projectUnits;
   // Model metadata display (when clicking top-level model in hierarchy)
   const landXmlInspector = useLandXmlSourceInspector(models);
+  const gis = useGisReview();
   useInspectTiming(!landXmlInspector && !selectedModelId && selectedMaterialId === null && selectedEntities.length <= 1 && selectedEntityId !== null && modelQuery && (entityNode || overlayEntity) ? selectedEntityId : null); // #6961 ifc_inspect: the single-entity view only
+  if (gis?.showLocation) {
+    return <PropertiesEmptyOrModelView models={models} selectedModelId={gis.modelId} ifcDataStore={ifcDataStore} geometryResult={geometryResult} />;
+  }
   if (landXmlInspector) return landXmlInspector;
 
   if (selectedModelId && models.has(selectedModelId)) {

@@ -107,7 +107,7 @@ export const WORKSPACE_SURFACE_COMMANDS = [
   {
     // Presets are previewed and applied in the Customize popover, never applied from the palette directly (#6926).
     id: 'sidebar:layout-presets', labelKey: 'layoutPresets.paletteLabel',
-    keywords: 'layout preset coordinator review workspace arrange clash bcf assistant restore',
+    keywords: 'layout preset coordinator review workspace arrange clash bcf assistant restore bim gis map georeferencing',
     category: 'Panels', icon: LayoutTemplate, surfaces: paletteOnly,
     enabled: () => !useViewerStore.getState().isMobile,
     run: () => {
