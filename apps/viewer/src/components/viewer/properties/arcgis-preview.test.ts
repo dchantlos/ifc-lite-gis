@@ -8,11 +8,37 @@ import WebScene from '@arcgis/core/WebScene.js';
 import Graphic from '@arcgis/core/Graphic.js';
 import Collection from '@arcgis/core/core/Collection.js';
 import Point from '@arcgis/core/geometry/Point.js';
+import Polygon from '@arcgis/core/geometry/Polygon.js';
+import ArcgisMap from '@arcgis/core/Map.js';
 import Mesh from '@arcgis/core/geometry/Mesh.js';
 import SceneLayer from '@arcgis/core/layers/SceneLayer.js';
 import VectorTileLayer from '@arcgis/core/layers/VectorTileLayer.js';
 import FillSymbol3DLayer from '@arcgis/core/symbols/FillSymbol3DLayer.js';
 import { previewBasemap, previewMeshSymbol, updatePreviewTheme } from './arcgis-preview.js';
+
+it('keeps 3D buildings out of MapView and restyles the existing 2D envelope without moving it', () => {
+  const map = new ArcgisMap({ basemap: previewBasemap('light', '2d') });
+  const polygon = new Polygon({ rings: [[[103, 1], [103, 2], [104, 2], [104, 1], [103, 1]]] });
+  const bounds = new Graphic({ geometry: polygon });
+  const view = { map, graphics: new Collection([bounds]), type: '2d' } as const;
+  const appearance = () => {
+    const base = map.basemap!;
+    assert.ok(!base.baseLayers.some(layer => layer instanceof SceneLayer));
+    assert.equal(bounds.geometry, polygon);
+    assert.equal(bounds.symbol?.type, 'simple-fill');
+    return bounds.symbol.outline?.color?.toHex();
+  };
+  try {
+    updatePreviewTheme(view, 'dark');
+    const dark = appearance();
+    updatePreviewTheme(view, 'light', 'streets-vector');
+    assert.notEqual(appearance(), dark);
+    updatePreviewTheme(view, 'light', 'satellite');
+    assert.equal(appearance(), dark);
+  } finally {
+    map.destroy();
+  }
+});
 
 it('changes the label-free map and IFC highlight together without replacing the geometry or its pin', () => {
   const dark = previewBasemap('dark');

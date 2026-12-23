@@ -10,17 +10,15 @@ import Graphic from '@arcgis/core/Graphic';
 import type Extent from '@arcgis/core/geometry/Extent';
 import Mesh from '@arcgis/core/geometry/Mesh';
 import Point from '@arcgis/core/geometry/Point';
-import Polygon from '@arcgis/core/geometry/Polygon';
 import { geographicToWebMercator } from '@arcgis/core/geometry/support/webMercatorUtils';
 import type { ArcgisPlacement } from '@/lib/geo/arcgis-placement';
 import type { ResolvedTheme } from '@/lib/theme-preference';
-import { previewBasemap, previewMeshSymbol } from './arcgis-preview';
-import { OVERLAY_PALETTES, tokenToRgba } from '@/lib/viewport-ui/overlay-theme';
+import { envelopeGraphic, previewMap, previewMeshSymbol, type PreviewBasemap } from './arcgis-preview';
 import type { ScenePayload } from './arcgis-scene-transfer';
 
-export function createArcgisView(container: HTMLDivElement, previewTheme?: ResolvedTheme) {
+export function createArcgisView(container: HTMLDivElement, previewTheme?: ResolvedTheme, style?: PreviewBasemap) {
   const map = previewTheme
-    ? new WebScene({ basemap: previewBasemap(previewTheme), ground: 'world-elevation' })
+    ? previewMap(previewTheme, '3d', style)
     : new WebScene({ portalItem: { id: '200b728276b34f6db53d787b98f20d14' } });
   return new SceneView({
     container, map,
@@ -44,18 +42,12 @@ function sceneAnchor(view: SceneView, { lat, lon, elevation }: ArcgisPlacement) 
 }
 
 export async function showModelEnvelope(view: SceneView, ring: [number, number][], signal: AbortSignal) {
-  const palette = OVERLAY_PALETTES[view.map?.basemap?.id === 'ifc-preview-dark' ? 'dark' : 'light'];
-  const ink = palette['highlight-primary'];
-  const [r, g, b] = tokenToRgba(ink);
-  const graphic = new Graphic({
-    geometry: new Polygon({ spatialReference: { wkid: 4326 }, rings: [ring.slice().reverse()] }),
-    symbol: { type: 'simple-fill', color: [r * 255, g * 255, b * 255, 0.25], outline: { color: ink, width: 2 } },
-  });
+  const graphic = envelopeGraphic(ring, view.map?.basemap);
   view.graphics.add(graphic);
   await view.goTo({ target: graphic, tilt: 0 }, { animate: false, signal });
 }
 
-export function showLocationPin(view: SceneView, placement: ArcgisPlacement) {
+export async function showLocationPin(view: SceneView, placement: ArcgisPlacement, signal: AbortSignal) {
   const pin = new Graphic({
     geometry: sceneAnchor(view, placement),
     symbol: { type: 'point-3d', symbolLayers: [{
@@ -64,7 +56,7 @@ export function showLocationPin(view: SceneView, placement: ArcgisPlacement) {
     }] },
   });
   view.graphics.add(pin);
-  void view.goTo({ center: [placement.lon, placement.lat], zoom: 18, tilt: 48 }, { animate: false })
+  await view.goTo({ center: [placement.lon, placement.lat], zoom: 18, tilt: 48 }, { animate: false, signal })
     .catch(error => { if (error?.name !== 'AbortError') console.warn('[ArcGIS] Could not frame the pin', error); });
   return pin;
 }

@@ -56,7 +56,7 @@ function instancedOccurrence(expressId: number): MeshData {
     normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
     indices: new Uint32Array([0, 1, 2]),
     color: [1, 1, 1, 1],
-  } as unknown as MeshData;
+  };
 }
 
 /** Install a fake global renderer whose scene reports `instanced` occurrences —
@@ -101,9 +101,12 @@ const MAP_ABSOLUTE_COORDINATE_INFO = {
   lengthUnitScale: 1,
 } as CoordinateInfo;
 
-const GEOMETRY_RESULT = {
-  meshes: [{ expressId: 1, geometryClass: 0 }] as unknown as MeshData[],
-} as GeometryResult;
+const GEOMETRY_RESULT: GeometryResult = {
+  meshes: [{ ...instancedOccurrence(1), geometryClass: 0 }],
+  coordinateInfo: MAP_ABSOLUTE_COORDINATE_INFO,
+  totalVertices: 3,
+  totalTriangles: 1,
+};
 
 interface RecordedCall {
   meshes: MeshData[];

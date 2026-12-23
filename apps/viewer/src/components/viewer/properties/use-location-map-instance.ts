@@ -11,6 +11,7 @@ import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 
 import type { MapConversion, ProjectedCRS } from '@ifc-lite/parser';
 import type { CoordinateInfo } from '@ifc-lite/geometry';
 import { useChanged } from '@/hooks/useChanged';
+import { useLatestRef } from '@/hooks/useLatestRef';
 import { posthog } from '@/lib/analytics';
 import {
   describeMapInitFailure,
@@ -59,6 +60,7 @@ export interface UseLocationMapInstanceParams {
   locationKind: 'origin' | 'geometry' | null;
   pickingOrigin: boolean;
   frameModel?: boolean;
+  previewRing?: [number, number][];
   initialArea?: import('@ifc-lite/data').EpsgAreaOfUse;
   handleMapClick: (e: { lngLat: { lat: number; lng: number } }) => void;
   onMapCreated: (library: typeof import('maplibre-gl')) => void;
@@ -75,6 +77,7 @@ export function useLocationMapInstance({
   locationKind,
   pickingOrigin,
   frameModel,
+  previewRing,
   initialArea,
   handleMapClick,
   onMapCreated,
@@ -143,33 +146,35 @@ export function useLocationMapInstance({
   // Building footprint state (bounding box polygon in WGS84)
   const [footprint, setFootprint] = useState<[number, number][] | null>(null);
   const [styleVersion, setStyleVersion] = useState(0);
-  // Tiles follow the app theme (#8802 R4); "Toggle style" flips them. The ref feeds the async map
-  // construction and is synced in an effect (not during render) that runs before the construction and style effects.
+  // Tiles follow the app theme (#8802 R4); "Toggle style" flips them.
   const theme = useViewerStore((s) => s.theme);
   const [styleFlipped, setStyleFlipped] = useState(false);
   const darkBasemap = (theme === 'dark') !== styleFlipped;
-  const darkBasemapRef = useRef(darkBasemap);
-  useEffect(() => { darkBasemapRef.current = darkBasemap; }, [darkBasemap]);
+  const darkBasemapRef = useLatestRef(darkBasemap);
   /** The tile style the live map was last given; null before it exists. */
   const appliedDarkRef = useRef<boolean | null>(null);
   const footprintRef = useRef<[number, number][] | null>(null);
 
   // Compute building footprint from bounding box
-  if (useChanged([mapConversion, projectedCRS, coordinateInfo, lengthUnitScale])) setFootprint(null);
+  if (useChanged([mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, previewRing])) setFootprint(null);
   useEffect(() => {
     footprintRef.current = null;
-    if (!mapConversion || !projectedCRS || !coordinateInfo) return;
+    if (!mapConversion || !projectedCRS || (!previewRing && !coordinateInfo)) return;
 
     let cancelled = false;
 
-    computeFootprintGeoJSON(mapConversion, projectedCRS, coordinateInfo, lengthUnitScale).then(fp => {
+    const ring = coordinateInfo && !previewRing ? computeFootprintGeoJSON(mapConversion, projectedCRS, coordinateInfo, lengthUnitScale)
+      : Promise.resolve(previewRing ?? null);
+    ring.then(fp => {
       if (cancelled) return;
       setFootprint(fp);
       footprintRef.current = fp;
+    }).catch(error => {
+      if (!cancelled) console.warn('[location-map] Could not project the model bounds', error);
     });
 
     return () => { cancelled = true; };
-  }, [mapConversion, projectedCRS, coordinateInfo, lengthUnitScale]);
+  }, [mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, previewRing]);
 
   const mapReady = useLocationMapReady((!!latLon || pickingOrigin) && !mapUnavailable);
   useEffect(() => {
@@ -332,7 +337,7 @@ export function useLocationMapInstance({
     return () => {
       cancelled = true;
     };
-  }, [mapReady, latLon, locationKind, pickingOrigin, initialArea, frameModel, handleMapClick, onMapCreated, mapUnavailable, degradeMap, mapRef]);
+  }, [mapReady, latLon, locationKind, pickingOrigin, initialArea, frameModel, handleMapClick, onMapCreated, mapUnavailable, degradeMap, mapRef, darkBasemapRef]);
 
   // Add/update the footprint when it or the style changes, and repaint it when the theme
   // changes the container ink without a style reload.

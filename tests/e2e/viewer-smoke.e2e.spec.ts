@@ -381,7 +381,7 @@ async function holdViewerChunk(page: Page, source: string) {
 }
 
 async function loadArchitectureSample(page: Page) {
-  await page.goto('/?model=/samples/building-architecture.ifc');
+  await page.goto('/?model=samples/building-architecture.ifc');
   await page.waitForFunction(() => {
     const state = globalThis.__ifc_lite_viewer_store__?.getState();
     return state?.models.size === 1 && !state.loading && !state.geometryStreamingActive
@@ -389,21 +389,29 @@ async function loadArchitectureSample(page: Page) {
   }, undefined, { timeout: 120_000 });
 }
 
-test('GIS uses ArcGIS first and lets the 2D editor open while the SDK is loading', async ({ page }) => {
+test('GIS offers both ArcGIS views and keeps the optional editor usable while their chunks load', async ({ page }) => {
   const chunk = await holdViewerChunk(page, 'src/components/viewer/properties/ArcgisLocationMap.tsx');
+  const plan = await holdViewerChunk(page, 'src/components/viewer/properties/ArcgisPlanMap.tsx');
   try {
     const requested = page.waitForRequest(chunk.pattern);
     await loadArchitectureSample(page);
     await requested;
     const arcgis = page.getByRole('button', { name: 'ArcGIS 3D' });
+    const arcgisPlan = page.getByRole('button', { name: 'ArcGIS 2D' });
     const mapLibre = page.getByRole('button', { name: 'MapLibre 2D' });
     await expect(arcgis).toHaveAttribute('aria-pressed', 'true');
-    await mapLibre.click();
+    const requestedPlan = page.waitForRequest(plan.pattern);
+    await arcgisPlan.click();
+    await requestedPlan;
     await expect(arcgis).toHaveAttribute('aria-pressed', 'false');
+    await expect(arcgisPlan).toHaveAttribute('aria-pressed', 'true');
+    await mapLibre.click();
+    await expect(arcgisPlan).toHaveAttribute('aria-pressed', 'false');
     await expect(mapLibre).toHaveAttribute('aria-pressed', 'true');
     await expect(page.getByRole('button', { name: 'Search for a place' })).toBeVisible();
   } finally {
     chunk.release();
+    plan.release();
   }
 });
 

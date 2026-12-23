@@ -9,7 +9,7 @@ import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { useTranslation } from '@/i18n';
 import { isFeatureEnabled } from '@/lib/features';
-import { probeMapWebglSupport } from '@/lib/geo/map-webgl-support';
+import { getMapWebglVerdict, probeMapWebglSupport } from '@/lib/geo/map-webgl-support';
 import type { LatLon } from '@/lib/geo/reproject';
 import type { GeocodeResult } from './location-map-geocode';
 import { insideArea, projectSite, type GlobeProject, type GlobeSite } from './globe-site';
@@ -161,22 +161,18 @@ function GlobeContents(props: Props) {
   );
 }
 
-export function PlacementGlobe(props: Props) {
+export function PlacementGlobe({ open, onOpenChange, ...props }: Props & { open: boolean; onOpenChange: (open: boolean) => void }) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
   const [unsupported, setUnsupported] = useState(false);
-  const openGlobe = useCallback(() => {
-    if (probeMapWebglSupport().supported) setOpen(true);
+  function openGlobe() {
+    if (probeMapWebglSupport().supported) onOpenChange(true);
     else setUnsupported(true);
-  }, []);
-  const autoOpen = useCallback((button: HTMLButtonElement | null) => {
-    if (button) openGlobe();
-  }, [openGlobe]);
-  if (!isFeatureEnabled('privacy.third-party') || unsupported) return null;
+  }
+  if (!isFeatureEnabled('privacy.third-party') || unsupported || getMapWebglVerdict()?.supported === false) return null;
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={onOpenChange}>
       <div className="px-3">
-        <Button size="sm" className="w-full" ref={autoOpen} onClick={openGlobe}><Earth />{t('properties.globe.title')}</Button>
+        <Button size="sm" variant="outline" className="w-full" onClick={openGlobe}><Earth />{t('properties.globe.title')}</Button>
       </div>
       {open && <GlobeContents {...props} />}
     </Dialog>

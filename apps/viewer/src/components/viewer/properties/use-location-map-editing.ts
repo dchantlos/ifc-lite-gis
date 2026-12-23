@@ -11,6 +11,7 @@ import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 
 import type { ProjectedCRS } from '@ifc-lite/parser';
 import { useChanged } from '@/hooks/useChanged';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
+import { useLatestRef } from '@/hooks/useLatestRef';
 import { queryTerrainElevation, reprojectFromLatLon, type LatLon } from '@/lib/geo/reproject';
 import { geocodeSearch, type GeocodeResult } from './location-map-geocode';
 import { pickedPinElement } from './location-map-ink';
@@ -23,13 +24,28 @@ export interface PickedPosition {
   terrainHeight: number | null;
 }
 
-export interface UseLocationMapEditingParams {
+export interface OriginEstimate {
+  metres: number | null;
+  source: 'Esri World Elevation' | 'Open-Meteo';
+}
+
+interface TerrainProvider {
+  source: OriginEstimate['source'];
+  sample: (point: LatLon, signal: AbortSignal) => Promise<number | null>;
+}
+
+interface PinOptions {
   editable: boolean | undefined;
   pickingOrigin: boolean;
   projectedCRS: ProjectedCRS | undefined;
   lengthUnitScale: number;
   onPinChange?: (picked: boolean) => void;
+  initialOrigin?: LatLon | null;
+  onOriginElevation?: (estimate?: OriginEstimate) => void;
   onApplyPosition: ((position: PickedPosition) => void) | undefined;
+}
+
+export interface UseLocationMapEditingParams extends PinOptions {
   mapRef: MutableRefObject<InstanceType<typeof import('maplibre-gl').Map> | null>;
   pickedMarkerRef: MutableRefObject<InstanceType<typeof import('maplibre-gl').Marker> | null>;
 }
@@ -40,54 +56,108 @@ function mapPosition({ lat, lng }: { lat: number; lng: number }): LatLon {
   return { lat, lon };
 }
 
-export function useLocationMapEditing({
-  editable,
-  pickingOrigin,
-  projectedCRS,
-  lengthUnitScale,
-  onApplyPosition,
-  onPinChange,
-  mapRef,
-  pickedMarkerRef,
-}: UseLocationMapEditingParams) {
-  const editableRef = useRef(editable);
-
-  // Picked position state (user-placed pin)
+/** Both 2D editors pick the declared origin, never the centre of the geometry. */
+export function useLocationPin({
+  editable, pickingOrigin, projectedCRS, lengthUnitScale, onApplyPosition, onPinChange,
+  clearMarker, terrain: { source, sample }, initialOrigin, onOriginElevation,
+}: PinOptions & {
+  clearMarker: () => void;
+  terrain: TerrainProvider;
+}) {
   const [pickedLatLon, setPickedLatLon] = useState<LatLon | null>(null);
-  const pendingPin = useRef<{ position: LatLon; zoomTo: boolean } | null>(null);
   const [pickedElevation, setPickedElevation] = useState<number | null>(null);
   const [elevationLoading, setElevationLoading] = useState(false);
   const [projectedCoords, setProjectedCoords] = useState<{ easting: number; northing: number } | null>(null);
   const [projectionLoading, setProjectionLoading] = useState(false);
 
-  // Search state
+  if (useChanged([editable, pickingOrigin])) setPickedLatLon(null);
+  if (useChanged([pickedLatLon, projectedCRS, lengthUnitScale])) {
+    setProjectedCoords(null);
+    setPickedElevation(null);
+    setProjectionLoading(!!pickedLatLon && !!projectedCRS);
+    setElevationLoading(!!pickedLatLon && !!projectedCRS);
+  }
+
+  useEffect(() => {
+    onPinChange?.(!!pickedLatLon);
+    if (!pickedLatLon) {
+      clearMarker();
+      onOriginElevation?.();
+    }
+    const position = pickedLatLon ?? (onOriginElevation ? initialOrigin : null);
+    if (!position || !projectedCRS) return;
+
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    if (pickedLatLon) void reprojectFromLatLon(pickedLatLon, projectedCRS, lengthUnitScale).then(coords => {
+      if (!signal.aborted) {
+        setProjectedCoords(coords);
+        setProjectionLoading(false);
+      }
+    }).catch(err => {
+      if (signal.aborted) return;
+      console.warn('[location-map] could not project the picked position:', err);
+      setProjectionLoading(false);
+    });
+
+    const publish = (metres: number | null) => {
+      if (signal.aborted) return;
+      if (pickedLatLon) {
+        setPickedElevation(metres);
+        setElevationLoading(false);
+      } else {
+        onOriginElevation?.({ metres, source });
+      }
+    };
+    void sample(position, signal).then(publish).catch(error => {
+      if (signal.aborted) return;
+      console.warn('[location-map] could not sample terrain:', error);
+      publish(null);
+    });
+
+    return () => controller.abort();
+  }, [pickedLatLon, projectedCRS, lengthUnitScale, onPinChange, clearMarker, sample, source, initialOrigin, onOriginElevation]);
+
+  const handleClearPick = useCallback(() => setPickedLatLon(null), []);
+  const handleApply = useCallback(() => {
+    if (!editable || !projectedCoords || !onApplyPosition || elevationLoading) return;
+    onApplyPosition({
+      easting: Math.round(projectedCoords.easting * 1000) / 1000,
+      northing: Math.round(projectedCoords.northing * 1000) / 1000,
+      terrainHeight: pickedElevation,
+    });
+    handleClearPick();
+  }, [editable, projectedCoords, pickedElevation, onApplyPosition, elevationLoading, handleClearPick]);
+  return {
+    pickedLatLon, setPickedLatLon, pickedElevation, elevationLoading, projectedCoords,
+    projectionLoading, handleApply, handleClearPick,
+  };
+}
+
+export function useLocationMapEditing({ mapRef, pickedMarkerRef, ...options }: UseLocationMapEditingParams) {
+  const { editable, pickingOrigin } = options;
+  const editableRef = useLatestRef(editable);
+  const pendingPin = useRef<{ position: LatLon; zoomTo: boolean } | null>(null);
+  const clearMarker = useCallback(() => {
+    pendingPin.current = null;
+    pickedMarkerRef.current?.remove();
+    pickedMarkerRef.current = null;
+  }, [pickedMarkerRef]);
+  const pin = useLocationPin({ ...options, clearMarker, terrain: { source: 'Open-Meteo', sample: queryTerrainElevation } });
+  const { setPickedLatLon } = pin;
+
   const [searchOpen, setSearchOpen] = useState(pickingOrigin);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<GeocodeResult[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
   const debouncedQuery = useDebouncedValue(searchQuery, 400);
-  const pickingChanged = useChanged([pickingOrigin]);
-  const editableChanged = useChanged([editable]);
-
-  if (pickingChanged || (editableChanged && !editable)) {
+  if (useChanged([pickingOrigin, editable])) {
     setSearchOpen(pickingOrigin);
     setSearchQuery('');
     setSearchResults([]);
     setSearchLoading(false);
-    setPickedLatLon(null);
-    setProjectedCoords(null);
-    setPickedElevation(null);
-    setElevationLoading(false);
-    setProjectionLoading(false);
   }
-
-  // Keep editableRef in sync; remove the MapLibre picked marker when leaving edit mode
-  useEffect(() => {
-    editableRef.current = editable;
-    pendingPin.current = null;
-    pickedMarkerRef.current?.remove();
-    pickedMarkerRef.current = null;
-  }, [editable, pickingOrigin, pickedMarkerRef]);
 
   if (useChanged([debouncedQuery])) {
     if (debouncedQuery.trim()) {
@@ -98,7 +168,6 @@ export function useLocationMapEditing({
     }
   }
 
-  // Geocode search
   useEffect(() => {
     if (!debouncedQuery.trim()) return;
     let cancelled = false;
@@ -110,43 +179,6 @@ export function useLocationMapEditing({
     });
     return () => { cancelled = true; };
   }, [debouncedQuery]);
-
-  if (useChanged([pickedLatLon, projectedCRS, lengthUnitScale])) {
-    setProjectedCoords(null);
-    setPickedElevation(null);
-    setProjectionLoading(!!pickedLatLon && !!projectedCRS);
-    setElevationLoading(!!pickedLatLon && !!projectedCRS);
-  }
-
-  useEffect(() => {
-    onPinChange?.(!!pickedLatLon);
-    if (!pickedLatLon || !projectedCRS) return;
-
-    let cancelled = false;
-
-    // Reverse-project to get IfcMapConversion eastings/northings
-    // The pin edits the declared origin, so do not subtract the mesh centre (#6677).
-    reprojectFromLatLon(pickedLatLon, projectedCRS, lengthUnitScale).then(coords => {
-      if (!cancelled) {
-        setProjectedCoords(coords);
-        setProjectionLoading(false);
-      }
-    }).catch(err => {
-      if (cancelled) return;
-      console.warn('[location-map] could not project the picked position:', err);
-      setProjectionLoading(false);
-    });
-
-    // Query terrain elevation
-    queryTerrainElevation(pickedLatLon).then(elev => {
-      if (!cancelled) {
-        setPickedElevation(elev);
-        setElevationLoading(false);
-      }
-    });
-
-    return () => { cancelled = true; };
-  }, [pickedLatLon, projectedCRS, lengthUnitScale, onPinChange]);
 
   // Place or move the picked marker on the map
   const updatePickedMarker = useCallback((pos: LatLon, maplibregl: typeof import('maplibre-gl')) => {
@@ -164,7 +196,7 @@ export function useLocationMapEditing({
       });
       pickedMarkerRef.current = marker;
     }
-  }, [mapRef, pickedMarkerRef]);
+  }, [mapRef, pickedMarkerRef, setPickedLatLon]);
 
   const handleMapCreated = useCallback((library: typeof import('maplibre-gl')) => {
     const pin = pendingPin.current;
@@ -182,13 +214,13 @@ export function useLocationMapEditing({
     loadMaplibre().then(library => {
       if (pendingPin.current === pin) handleMapCreated(library);
     }).catch(err => console.warn('[location-map] could not update the picked marker:', err));
-  }, [handleMapCreated, mapRef]);
+  }, [handleMapCreated, mapRef, setPickedLatLon]);
 
   // Handle map click to place pin (reads editable from ref to avoid stale closure)
   const handleMapClick = useCallback((e: { lngLat: { lat: number; lng: number } }) => {
     if (!editableRef.current) return;
     placePin(mapPosition(e.lngLat), false);
-  }, [placePin]);
+  }, [editableRef, placePin]);
 
   // Handle search result selection
   const handleSearchSelect = useCallback((result: GeocodeResult) => {
@@ -197,26 +229,6 @@ export function useLocationMapEditing({
     setSearchQuery('');
     setSearchResults([]);
   }, [placePin]);
-
-  const handleClearPick = useCallback(() => {
-    pendingPin.current = null;
-    pickedMarkerRef.current?.remove();
-    pickedMarkerRef.current = null;
-    setPickedLatLon(null);
-    setProjectedCoords(null);
-    setPickedElevation(null);
-  }, [pickedMarkerRef]);
-
-  // Handle apply position (waits for elevation to finish loading)
-  const handleApply = useCallback(() => {
-    if (!projectedCoords || !onApplyPosition || elevationLoading) return;
-    onApplyPosition({
-      easting: Math.round(projectedCoords.easting * 1000) / 1000,
-      northing: Math.round(projectedCoords.northing * 1000) / 1000,
-      terrainHeight: pickedElevation,
-    });
-    handleClearPick();
-  }, [projectedCoords, pickedElevation, onApplyPosition, elevationLoading, handleClearPick]);
 
   const toggleSearch = useCallback(() => {
     setSearchOpen(open => !open);
@@ -231,11 +243,7 @@ export function useLocationMapEditing({
   }, []);
 
   return {
-    pickedLatLon,
-    pickedElevation,
-    elevationLoading,
-    projectedCoords,
-    projectionLoading,
+    ...pin,
     searchOpen,
     searchQuery,
     searchResults,
@@ -247,7 +255,5 @@ export function useLocationMapEditing({
     handleMapClick,
     handleMapCreated,
     handleSearchSelect,
-    handleApply,
-    handleClearPick,
   };
 }

@@ -3,8 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 /**
- * LocationMap — a compact MapLibre GL JS minimap of the declared
- * georeference origin, with the independently transformed geometry footprint.
+ * Shared 2D location panel and the optional MapLibre GL JS renderer.
  *
  * Features:
  *   - Place/drag pin on map to edit the georeference origin
@@ -14,7 +13,7 @@
  *   - Links to Google Maps, OpenStreetMap, and Google Earth (KMZ export)
  */
 
-import { useCallback, useMemo, useRef } from 'react';
+import { useCallback, useMemo, useRef, type ReactNode } from 'react';
 import { Map as MapIcon, MapPinOff, Search } from 'lucide-react';
 import type { CoordinateInfo, GeometryResult } from '@ifc-lite/geometry';
 import type { IfcDataStore, MapConversion, ProjectedCRS } from '@ifc-lite/parser';
@@ -25,7 +24,9 @@ import { trackExportCompleted } from '@/lib/analytics';
 import { downloadBlob, modelExportFilename } from '@/lib/export/download';
 import { buildKmzForResolvedGeoref, kmzDocumentName } from '@/lib/geo/kmz-export';
 import type { KmzProcessor } from '@/lib/geo/kmz-exporter';
+import { locationBounds } from '@/lib/geo/location-bounds';
 import { readSiteLocationReference } from '@/lib/geo/site-location-disagreement';
+import { useViewerStore } from '@/store';
 import type { InstancedModelRange } from '@/utils/instancedExport';
 import { LocationGeoreferenceNotices } from './location-georeference-notices';
 import { mapInkClass, mapInkStyle } from './location-map-ink';
@@ -34,7 +35,7 @@ import { LocationMapSearchBar } from './location-map-search';
 import { LocationMapPickedBar } from './LocationMapPickedBar';
 import { LOCATION_MAP_HEIGHT, LocationMapWaiting } from './LocationMapWaiting.js';
 import { useLocationGeoreference } from './use-location-georeference';
-import { useLocationMapEditing, type PickedPosition } from './use-location-map-editing';
+import { useLocationMapEditing, type useLocationPin, type PickedPosition, type OriginEstimate } from './use-location-map-editing';
 import { useLocationMapInstance } from './use-location-map-instance';
 
 export type { PickedPosition };
@@ -44,6 +45,7 @@ export interface LocationMapProps {
   previewRing?: [number, number][];
   /** Fill the GIS workspace pane instead of using the compact inspector height. */
   fill?: boolean;
+  siteLocation?: boolean;
   dataStore?: IfcDataStore;
   mapConversion?: MapConversion;
   projectedCRS?: ProjectedCRS;
@@ -71,6 +73,7 @@ export interface LocationMapProps {
   startPicking?: boolean;
   initialArea?: import('@ifc-lite/data').EpsgAreaOfUse;
   onPinChange?: (picked: boolean) => void;
+  onOriginElevation?: (estimate?: OriginEstimate) => void;
   /** Called when the user applies a new origin and optional terrain height */
   onApplyPosition?: (position: PickedPosition) => void;
   /**
@@ -85,30 +88,64 @@ export interface LocationMapProps {
   createKmzProcessor?: () => KmzProcessor;
 }
 
-export function LocationMap({
-  mapConversion, projectedCRS, coordinateInfo, geometryResult, dataStore, fill, previewRing,
-  lengthUnitScale = 1, editable, startPicking, initialArea, onPinChange, onApplyPosition, createKmzProcessor,
-  instancedModelRange = null, modelName = '',
+export function useMapLocation({
+  dataStore, mapConversion, projectedCRS, coordinateInfo, geometryResult, instancedModelRange, lengthUnitScale = 1, editable, startPicking,
 }: LocationMapProps) {
-  const { t, locale } = useTranslation();
+  const pickingOrigin = !!(editable && startPicking && projectedCRS && mapConversion);
+  const modelId = instancedModelRange?.modelId;
+  const original = useViewerStore(s => modelId ? s.models.get(modelId)?.preAlignment : undefined);
+  const bounds = useMemo(() => locationBounds(modelId ?? '__legacy__', geometryResult, coordinateInfo, original),
+    [modelId, geometryResult, coordinateInfo, original]);
+  const siteReference = useMemo(() => readSiteLocationReference(dataStore), [dataStore]);
+  const location = useLocationGeoreference(
+    pickingOrigin ? undefined : mapConversion, projectedCRS, bounds.info, lengthUnitScale, siteReference,
+  );
+  return { ...location, pickingOrigin, siteReference, bounds };
+}
+
+export function LocationMap(props: LocationMapProps) {
+  const { mapConversion, projectedCRS, lengthUnitScale = 1, editable,
+    initialArea, onPinChange, onApplyPosition, fill, previewRing } = props;
   const mapRef = useRef<InstanceType<typeof import('maplibre-gl').Map> | null>(null);
   const pickedMarkerRef = useRef<InstanceType<typeof import('maplibre-gl').Marker> | null>(null);
-  const pickingOrigin = !!(editable && startPicking && projectedCRS && mapConversion);
-
-  const siteReference = useMemo(() => readSiteLocationReference(dataStore), [dataStore]);
-  const { latLon, mapState, errorKey, geometryDistanceKm, locationKind, siteDistanceMetres } = useLocationGeoreference(
-    pickingOrigin ? undefined : mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, siteReference,
-  );
-
+  const location = useMapLocation(props);
+  const { latLon, locationKind, pickingOrigin } = location;
   const editing = useLocationMapEditing({
     editable, pickingOrigin, projectedCRS, lengthUnitScale, onApplyPosition, onPinChange, mapRef, pickedMarkerRef,
+    initialOrigin: props.onOriginElevation ? latLon : undefined, onOriginElevation: props.onOriginElevation,
   });
 
   const map = useLocationMapInstance({
-    mapRef, pickedMarkerRef, mapConversion: pickingOrigin ? undefined : mapConversion, projectedCRS, coordinateInfo,
-    lengthUnitScale, latLon, locationKind, pickingOrigin, initialArea, frameModel: fill || !!previewRing,
+    mapRef, pickedMarkerRef, mapConversion: pickingOrigin ? undefined : mapConversion, projectedCRS, coordinateInfo: location.bounds.info,
+    lengthUnitScale, latLon, locationKind, pickingOrigin, initialArea, previewRing, frameModel: fill || !!previewRing,
     handleMapClick: editing.handleMapClick, onMapCreated: editing.handleMapCreated,
   });
+  return (
+    <LocationMapPanel {...props} location={location} editing={editing} search={editing} map={map}>
+      <div
+        ref={map.containerRef}
+        hidden={!map.mapReady}
+        className={`${fill ? 'absolute inset-0 h-full' : LOCATION_MAP_HEIGHT} w-full ${pickingOrigin ? '[&_.maplibregl-canvas]:cursor-crosshair' : ''} ${mapInkClass(map.darkBasemap)} [&_.maplibregl-ctrl-attrib]:!text-2xs [&_.maplibregl-ctrl-attrib]:!bg-popover/40 [&_.maplibregl-ctrl-attrib]:!py-0 [&_.maplibregl-ctrl-attrib]:!px-1 [&_.maplibregl-ctrl-attrib]:!shadow-none [&_.maplibregl-ctrl-attrib]:!text-muted-foreground [&_.maplibregl-ctrl-attrib_a]:!text-muted-foreground [&_.maplibregl-ctrl-attrib]:!leading-normal`}
+        style={mapInkStyle(map.darkBasemap)}
+      />
+    </LocationMapPanel>
+  );
+}
+
+type PanelProps = LocationMapProps & {
+  location: ReturnType<typeof useMapLocation>;
+  editing: ReturnType<typeof useLocationPin>;
+  map: Pick<ReturnType<typeof useLocationMapInstance>, 'mapReady' | 'mapUnavailable'> & { handleStyleToggle?: () => void };
+  children: ReactNode;
+} & ({ arcgis: true; search?: never } | { arcgis?: false; search: ReturnType<typeof useLocationMapEditing> });
+
+export function LocationMapPanel({
+  mapConversion, projectedCRS, coordinateInfo, geometryResult, fill, previewRing, siteLocation,
+  lengthUnitScale = 1, editable, onApplyPosition, createKmzProcessor, instancedModelRange = null, modelName = '',
+  location, editing, search, map, children, arcgis,
+}: PanelProps) {
+  const { t, locale } = useTranslation();
+  const { latLon, mapState, errorKey, geometryDistanceKm, locationKind, siteDistanceMetres, pickingOrigin } = location;
 
   const googleMapsUrl = useMemo(() => {
     if (!latLon) return null;
@@ -169,20 +206,20 @@ export function LocationMap({
   return (
     <div className={fill ? 'flex flex-1 flex-col border-t border-border' : 'border-t border-border'}>
       {/* Header with search */}
-      <div className="flex items-center gap-2 px-3 py-1.5">
+      <div className="flex flex-wrap items-center gap-2 px-3 py-1.5">
         <MapIcon className="h-3 w-3 text-muted-foreground shrink-0" />
         <span className="text-xs font-semibold text-foreground flex-1">
           {t('properties.locationMap.heading')}
         </span>
-        {latLon && !editing.searchOpen && (
-          <span className="text-xs font-mono text-muted-foreground" title={t(locationKind === 'geometry' ? 'properties.locationMap.geometryLatLon' : 'properties.locationMap.latLon')}>
+        {latLon && !search?.searchOpen && (
+          <span className="text-xs font-mono text-muted-foreground" title={t(siteLocation ? 'spatial.site' : locationKind === 'geometry' ? 'properties.locationMap.geometryLatLon' : 'properties.locationMap.latLon')}>
             {formatLocaleNumber(locale, latLon.lat, { minimumFractionDigits: 5, maximumFractionDigits: 5 })}, {formatLocaleNumber(locale, latLon.lon, { minimumFractionDigits: 5, maximumFractionDigits: 5 })}
           </span>
         )}
-        {editable && (
+        {editable && search && (
           <IconButton
             label={t('properties.locationMap.searchTooltip')} size="icon-xs"
-            onClick={editing.toggleSearch}
+            onClick={search.toggleSearch}
             className="text-muted-foreground hover:text-foreground"
           >
             <Search className="h-3 w-3" />
@@ -191,26 +228,27 @@ export function LocationMap({
       </div>
       {pickingOrigin && !editing.pickedLatLon && !map.mapUnavailable && (
         <p className="px-3 pb-1.5 text-xs text-muted-foreground">
-          {t('properties.locationMap.pickNewOrigin')}
+          {t(arcgis ? 'properties.locationMap.clickToPlacePin' : 'properties.locationMap.pickNewOrigin')}
         </p>
       )}
       {/* Search bar + results dropdown (#5817: the dropdown is now a Radix
           Popover) — extracted to `location-map-search.tsx`. */}
-      {editable && editing.searchOpen && (
+      {editable && search?.searchOpen && (
         <LocationMapSearchBar
-          query={editing.searchQuery}
-          onQueryChange={editing.setSearchQuery}
-          results={editing.searchResults}
-          onResultsChange={editing.setSearchResults}
-          loading={editing.searchLoading}
+          query={search.searchQuery}
+          onQueryChange={search.setSearchQuery}
+          results={search.searchResults}
+          onResultsChange={search.setSearchResults}
+          loading={search.searchLoading}
           placeholder={t('properties.locationMap.searchPlaceholder')}
-          onSelect={editing.handleSearchSelect}
-          onClose={editing.closeSearch}
+          onSelect={search.handleSearchSelect}
+          onClose={search.closeSearch}
         />
       )}
 
       <LocationGeoreferenceNotices locationKind={locationKind} review={fill || !!previewRing}
         geometryDistanceKm={geometryDistanceKm} siteDistanceMetres={siteDistanceMetres} />
+      {location.bounds.provisional && <p className="px-3 pb-2 text-xs text-warn">{t('spatial.partial')}</p>}
 
       {/* Map container */}
       {!pickingOrigin && mapState === 'loading' && !map.mapReady && (
@@ -243,14 +281,9 @@ export function LocationMap({
           ) : (
             <div className={fill ? 'relative min-h-45 flex-1' : 'relative'}>
               {!map.mapReady && <LocationMapWaiting label={t('commandPalette.availability.loading')} />}
-              <div
-                ref={map.containerRef}
-                hidden={!map.mapReady}
-                className={`${fill ? 'absolute inset-0 h-full' : LOCATION_MAP_HEIGHT} w-full ${pickingOrigin ? '[&_.maplibregl-canvas]:cursor-crosshair' : ''} ${mapInkClass(map.darkBasemap)} [&_.maplibregl-ctrl-attrib]:!text-2xs [&_.maplibregl-ctrl-attrib]:!bg-popover/40 [&_.maplibregl-ctrl-attrib]:!py-0 [&_.maplibregl-ctrl-attrib]:!px-1 [&_.maplibregl-ctrl-attrib]:!shadow-none [&_.maplibregl-ctrl-attrib]:!text-muted-foreground [&_.maplibregl-ctrl-attrib_a]:!text-muted-foreground [&_.maplibregl-ctrl-attrib]:!leading-normal`}
-                style={mapInkStyle(map.darkBasemap)}
-              />
+              {children}
               {/* Edit mode hint overlay */}
-              {editable && !pickingOrigin && !editing.pickedLatLon && map.mapReady && (
+              {!arcgis && editable && !pickingOrigin && !editing.pickedLatLon && map.mapReady && (
                 <div className="absolute top-2 left-2 bg-popover/90 backdrop-blur-sm px-2 py-1 text-xs text-muted-foreground pointer-events-none shadow-sm border border-border/50">
                   {t('properties.locationMap.clickToPlacePin')}
                 </div>
@@ -266,6 +299,7 @@ export function LocationMap({
               projectionLoading={editing.projectionLoading}
               pickedElevation={editing.pickedElevation}
               elevationLoading={editing.elevationLoading}
+              arcgis={arcgis}
               onApply={onApplyPosition ? editing.handleApply : undefined}
               onClear={editing.handleClearPick}
             />

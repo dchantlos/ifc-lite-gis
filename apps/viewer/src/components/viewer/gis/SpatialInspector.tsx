@@ -4,7 +4,6 @@
 
 import { useState } from 'react';
 import { Download, FolderOpen, Globe, LoaderCircle } from 'lucide-react';
-import { compactMeshBounds } from '@ifc-lite/geometry/compact';
 import { detectFormat } from '@ifc-lite/parser';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -12,20 +11,16 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useTranslation } from '@/i18n';
 import { inspectLocalIfcAdmission } from '@/hooks/ingest/localIfcAdmission';
 import { FORMAT_HEAD_BYTES } from '@/hooks/ingest/sourceBuffers';
-import { sourceBoundsFromShifted } from '@/hooks/ingest/federatedLandXmlStreamingBounds';
 import type { AsyncRunContext, AsyncRunState } from '@/hooks/useAsyncRun';
 import { isFeatureEnabled } from '@/lib/features';
 import { downloadBlob, modelExportFilename } from '@/lib/export/download';
-import { MAP_PREVIEW_VERTEX_LIMIT } from '@/lib/geo/map-georef-guard';
-import { meshIsResident } from '@/lib/geometry-backing/geometry-readback';
-import { releasedGeometryMetadata } from '@/lib/geometry-backing/released-geometry-metadata';
+import { locationBounds } from '@/lib/geo/location-bounds';
 import { inspectSpatialReference, type SpatialInspection } from '@/lib/geo/spatial-inspection';
 import { spatialReport } from '@/lib/geo/spatial-report';
 import type { ControlResult, ReferenceFiles } from '@/lib/geo/survey-control';
 import { EVENT_LOAD_FILE } from '@/lib/tours/events';
 import { useViewerStore } from '@/store';
 import { geometryForOwningModel } from '@/store/owningModelMeshes';
-import { updateBoundsFromPositions } from '@/utils/localParsingUtils';
 import type { QuickLookMessage } from '@/workers/gisQuickLook.worker';
 import { PlacementDetails, SpatialOverview } from './SpatialOverview';
 import { ReferenceEvidence, SurveyControl } from './SurveyControl';
@@ -44,38 +39,12 @@ async function inspectLoaded(modelId: string | null): Promise<InspectionResult> 
   const geometry = modelId ? geometryForOwningModel(s, modelId) : s.geometryResult;
   // Federation may have re-baked meshes into another model's CRS. Inspect this file's own frame.
   const original = model?.preAlignment;
-  let info = original?.coordinateInfo ?? geometry?.coordinateInfo;
-  let provisional = !!model?.geometryRestorePending || !!model?.isUnboundedStreaming || !!info?.boundsRecoveryFallbackCount;
-  if (geometry && info) {
-    const bounds = structuredClone(info.shiftedBounds);
-    // Keep the camera box (including instanced products), widening it with available vertices. Never force GPU readback.
-    if (geometry.totalVertices > MAP_PREVIEW_VERTEX_LIMIT) {
-      provisional = true;
-    } else {
-      for (const [i, mesh] of geometry.meshes.entries()) {
-        if (original) {
-          if (!original.positions[i]?.length) { provisional = true; continue; }
-          updateBoundsFromPositions(bounds, original.positions[i], undefined, original.origins[i]);
-        } else if (mesh.compact) {
-          const box = compactMeshBounds(mesh);
-          if (box) updateBoundsFromPositions(bounds, Array.from(box));
-          else provisional = true;
-        } else if (!meshIsResident(mesh)) {
-          const box = releasedGeometryMetadata()?.bounds(key, mesh.expressId);
-          if (box) updateBoundsFromPositions(bounds, [...box.min, ...box.max]);
-          else provisional = true;
-        } else {
-          updateBoundsFromPositions(bounds, mesh.positions, undefined, mesh.origin);
-        }
-      }
-    }
-    info = { ...info, shiftedBounds: bounds, originalBounds: sourceBoundsFromShifted(bounds, info.originShift) };
-  }
+  const { info, provisional } = locationBounds(key, geometry, geometry?.coordinateInfo, original);
   const inspection = await inspectSpatialReference(store, info, {
     name: model?.name ?? 'IFC',
     revision: s.sourceTags.get(key)?.revisionId,
     contentId: model?.sourceContentHash ?? (model?.processedModel && `sha256:${model.processedModel.sha256}`),
-    aligned: !!original, provisional,
+    aligned: !!original, provisional: provisional || !!model?.geometryRestorePending || !!model?.isUnboundedStreaming,
     edited: !!edits || !!view?.hasPendingChanges(),
   }, edits, view);
   return { file: null, inspection };

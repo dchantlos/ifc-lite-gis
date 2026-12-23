@@ -60,14 +60,42 @@ const originalFetch = globalThis.fetch;
 const originalState = useViewerStore.getState();
 afterEach(() => { cleanup(); resetMapWebglSupportForTests(); globalThis.fetch = originalFetch; useViewerStore.setState(originalState, true); });
 
-it('disables both GIS map providers when the host disallows third-party requests', () => {
+it('disables saved locations, Quick Look and placement maps when the host disallows third-party requests', () => {
   resetFeaturesForTest({ default: 'all', disable: ['privacy.third-party'] });
   try {
-    const ui = render(<GatedLocationMap mapConversion={conversion} projectedCRS={crs} />);
+    const ui = render(<>
+      <GatedLocationMap mapConversion={conversion} projectedCRS={crs} />
+      <GatedLocationMap mapConversion={conversion} projectedCRS={crs} previewRing={[[1, 2], [1, 3], [2, 3], [1, 2]]} />
+      <GatedLocationMap mapConversion={conversion} projectedCRS={crs} startPicking editable />
+    </>);
     assert.equal(ui.childElementCount, 0);
+    assert.equal(getMapWebglVerdict(), null);
   } finally {
     resetFeaturesForTest();
   }
+});
+
+it('starts both city and CRS drafts in ArcGIS 2D without offering an unplaced 3D scene or probing offscreen', async () => {
+  useViewerStore.setState({ loading: false });
+  const ui = render(<>
+    <GatedLocationMap mapConversion={conversion} projectedCRS={crs} editable startPicking />
+    <GatedLocationMap mapConversion={conversion} projectedCRS={crs} editable onPinChange={() => {}} />
+  </>);
+  await waitFor(() => ui.querySelectorAll('fieldset').length === 2, 'both placement maps become available');
+  for (const group of ui.querySelectorAll('fieldset')) {
+    assert.deepEqual([...group.querySelectorAll('button')].map(b => [b.textContent, b.getAttribute('aria-pressed')]),
+      [['ArcGIS 2D', 'true'], ['MapLibre 2D', 'false']]);
+  }
+  assert.equal(getMapWebglVerdict(), null);
+});
+
+it('offers both 2D providers alongside the ArcGIS 3D Quick Look without requiring an IFC mesh', async () => {
+  useViewerStore.setState({ loading: false });
+  const ui = render(<GatedLocationMap mapConversion={conversion} projectedCRS={crs}
+    previewRing={[[1, 2], [1, 3], [2, 3], [1, 2]]} />);
+  await waitFor(() => !!ui.querySelector('fieldset'), 'the envelope preview becomes available');
+  assert.deepEqual([...ui.querySelectorAll('fieldset button')].map(b => b.textContent), ['ArcGIS 3D', 'ArcGIS 2D', 'MapLibre 2D']);
+  assert.equal(ui.querySelector('button[aria-pressed=true]')?.textContent, 'ArcGIS 3D');
 });
 
 it('shows one map before file information while keeping CRS controls below the statistics', async () => {

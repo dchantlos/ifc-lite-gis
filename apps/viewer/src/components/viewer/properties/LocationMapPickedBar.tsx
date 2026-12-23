@@ -19,6 +19,7 @@ export interface LocationMapPickedBarProps {
   projectionLoading: boolean;
   pickedElevation: number | null;
   elevationLoading: boolean;
+  arcgis?: boolean;
   onApply: (() => void) | undefined;
   onClear: () => void;
 }
@@ -29,6 +30,7 @@ export function LocationMapPickedBar({
   projectionLoading,
   pickedElevation,
   elevationLoading,
+  arcgis,
   onApply,
   onClear,
 }: LocationMapPickedBarProps) {
@@ -85,6 +87,11 @@ export function LocationMapPickedBar({
         </div>
       </div>
 
+      {arcgis && !elevationLoading && (
+        <output className="mb-2 block text-2xs text-muted-foreground">
+          {t(pickedElevation === null ? 'properties.locationMap.terrainFailed' : 'properties.locationMap.esriTerrain')}
+        </output>
+      )}
       {!projectedCoords && (
         <output className="block text-xs text-muted-foreground">
           {t(projectionLoading ? 'properties.locationMap.resolvingCoordinates' : 'properties.locationMap.pickProjectionFailed')}

@@ -2,7 +2,7 @@
 
 Project-specific guardrails. This file is the source of truth; `CLAUDE.md` and `.cursorrules` point here.
 
-**GIS fork:** Keep ArcGIS 3D as the default location map on upstream updates. MapLibre remains the 2D placement editor.
+**GIS fork:** Keep ArcGIS 3D as the default location map and ArcGIS 2D as the default placement editor. Preserve optional MapLibre 2D and the third-party services gate.
 
 ## What this is
 Browser-first IFC toolkit: a WebGPU web viewer plus a headless CLI/MCP/server. No first-party desktop app. Domain logic (decode, geometry, styling, export) lives in Rust crates under `rust/*` and is the source of truth for the server, CLI, SDK, and wasm; TypeScript packages under `packages/*` and apps under `apps/*` consume it (TS mostly does GPU upload and UI). Architecture docs: `docs/architecture/overview.md`.

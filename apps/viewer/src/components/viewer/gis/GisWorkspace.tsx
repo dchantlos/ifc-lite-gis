@@ -125,7 +125,7 @@ export function GisMapSplit({ children, width }: { children: ReactNode; width: n
           style={{ width: mapOnly ? '100%' : planPaneWidth('split', width) }}>
           <ChunkErrorBoundary label="GIS">
             <Suspense fallback={null}>
-              <GisLocationMap key={review.modelId} review={review} />
+              <GisLocationMap review={review} />
             </Suspense>
           </ChunkErrorBoundary>
         </div>

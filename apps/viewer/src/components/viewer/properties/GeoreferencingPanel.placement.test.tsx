@@ -13,7 +13,7 @@ import { readFile } from 'node:fs/promises';
 import { cleanup, click, render, settle, type, waitFor } from '@/test/render.js';
 import { fixtureModel, fixtureModels } from '@/test/store-fixture.js';
 import { useViewerStore } from '@/store';
-import { markMapWebglUnsupported, resetMapWebglSupportForTests } from '@/lib/geo/map-webgl-support';
+import { getMapWebglVerdict, markMapWebglUnsupported, resetMapWebglSupportForTests } from '@/lib/geo/map-webgl-support';
 import { GeoreferencingPanel } from './GeoreferencingPanel';
 
 const originalFetch = globalThis.fetch;
@@ -47,6 +47,23 @@ async function open(coordinateInfo?: CoordinateInfo, storeyElevations?: Map<numb
   await choose('Add Georeferencing');
   return ui;
 }
+
+it('keeps a city preview in ArcGIS 2D until the separate globe is explicitly requested', async () => {
+  const ui = await open();
+  resetMapWebglSupportForTests();
+  const requests: string[] = [];
+  globalThis.fetch = async input => { requests.push(String(input)); return new Response(null, { status: 503 }); };
+  await choose('Paris');
+  await waitFor(() => !!button('ArcGIS 2D'), 'city placement in the map');
+  assert.equal(button('ArcGIS 2D')?.getAttribute('aria-pressed'), 'true');
+  assert.ok(button('Place on 3D globe'));
+  assert.equal(ui.querySelector('canvas'), null);
+  assert.equal(getMapWebglVerdict(), null, 'offscreen placement does not launch a second renderer');
+  assert.equal(requests.some(url => /open-meteo|cesium|nominatim/.test(url)), false);
+  assert.equal(button('Place at Paris')?.disabled, true, 'pending height is not an implicit zero');
+  await choose('Cancel');
+  assert.equal(useViewerStore.getState().georefMutations.size, 0);
+});
 
 it('#14151 previews Paris in View, then saves a complete projected position in one undo step', async () => {
   const ui = await open();

@@ -17,6 +17,25 @@
 import type SceneView from '@arcgis/core/views/SceneView';
 import Layer from '@arcgis/core/layers/Layer';
 import PortalItem from '@arcgis/core/portal/PortalItem';
+import { isFeatureEnabled } from '@/lib/features';
+
+export function loadArcgisLayer(source: string) {
+  if (!isFeatureEnabled('privacy.third-party')) throw new Error('Third-party services are disabled.');
+  return /^https?:\/\//i.test(source)
+    ? Layer.fromArcGISServerUrl({ url: source })
+    : Layer.fromPortalItem({ portalItem: new PortalItem({ id: source }) });
+}
+
+/** Only keep public layer references, never credentials or token-bearing URLs. */
+export function publicLayerSource(value: string): string | null {
+  const source = value.trim();
+  if (/^[a-f0-9]{32}$/i.test(source)) return source.toLowerCase();
+  if (!URL.canParse(source)) return null;
+  const url = new URL(source);
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null;
+  if (!/\/(?:Feature|Map|Image|VectorTile|Scene)Server(?:\/(?:layers\/)?\d+)?\/?$/i.test(url.pathname)) return null;
+  return url.href.replace(/\/$/, '');
+}
 
 export function createAddLayerPanel(view: SceneView): HTMLElement {
   const root = document.createElement('div');
@@ -83,15 +102,7 @@ export function createAddLayerPanel(view: SceneView): HTMLElement {
     button.disabled = true;
     setStatus('Loading…');
     try {
-      let layer: Layer;
-      if (/^https?:\/\//i.test(value)) {
-        layer = await Layer.fromArcGISServerUrl({ url: value });
-      } else {
-        // Portal item id (32 hex chars) — load via PortalItem.
-        layer = await Layer.fromPortalItem({
-          portalItem: new PortalItem({ id: value }),
-        });
-      }
+      const layer = await loadArcgisLayer(value);
       if (!view.map) throw new Error('The scene is no longer available.');
       view.map.add(layer);
       setStatus(`Added: ${layer.title || layer.id}`);

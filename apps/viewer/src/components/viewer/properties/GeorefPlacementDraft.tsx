@@ -2,15 +2,16 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { useCallback, useState } from 'react';
+import { useCallback, useState, useSyncExternalStore } from 'react';
 import { getEpsgAreaOfUse, lookupEpsgByCode } from '@ifc-lite/data';
 import type { CoordinateInfo } from '@ifc-lite/geometry';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
-import { useTranslation } from '@/i18n';
+import { formatLocaleNumber, useTranslation } from '@/i18n';
 import { mergeMapConversion, mergeProjectedCRS } from '@/lib/geo/effective-georef';
-import { queryTerrainElevation, reprojectFromLatLon } from '@/lib/geo/reproject';
+import { isFeatureEnabled, subscribeFeatureSelection } from '@/lib/features';
+import { reprojectFromLatLon } from '@/lib/geo/reproject';
 import { computeOrthogonalHeightForBaseAltitude } from '@/lib/geo/cesium-placement';
 import { useViewerStore } from '@/store';
 import { newMutationBatchId } from '@/store/slices/mutation-batch-tags';
@@ -20,6 +21,7 @@ import { beginGeorefEdit, epsgFields } from './georef-authoring';
 import { startVisualPlacement } from './VisualPlacement';
 import { PlacementGlobe } from './PlacementGlobe';
 import { LocationMap, type PickedPosition } from './location-map-gate';
+import type { OriginEstimate } from './use-location-map-editing';
 
 type Choice = EpsgResult | PlacementCity;
 type Props = {
@@ -56,9 +58,10 @@ async function preparePlacement(choice: Choice, unit: number) {
 // A CRS alone has no location. Keep preview values out of exports, context
 // requests and undo history until the user confirms an actual position.
 export function GeorefPlacementDraft({ choice, modelId, coordinateInfo, storeyElevations, lengthUnitScale = 1, onCancel, onPlaced }: Props) {
-  const { t } = useTranslation();
+  const { t, locale } = useTranslation();
   const [picked, setPicked] = useState(false);
-  const [estimate, setEstimate] = useState<number | null>();
+  const [globeOpen, setGlobeOpen] = useState(false);
+  const [estimate, setEstimate] = useState<OriginEstimate>();
   const [useEstimate, setUseEstimate] = useState(true);
   const [preview, setPreview] = useState<Awaited<ReturnType<typeof preparePlacement>>>();
   const prepare = useCallback((element: HTMLDivElement | null) => {
@@ -70,11 +73,6 @@ export function GeorefPlacementDraft({ choice, modelId, coordinateInfo, storeyEl
       setPreview(value);
       if (!value) return;
       frame = requestAnimationFrame(() => element.scrollIntoView?.({ block: 'end' }));
-      if (value.city) {
-        void queryTerrainElevation(value.city).then(metres => {
-          if (live) setEstimate(metres === null ? null : metres / (value.crs.mapUnitScale ?? 1));
-        });
-      }
     }, error => {
       console.warn('[georeference] Could not prepare placement', error);
       if (live) setPreview(null);
@@ -87,7 +85,8 @@ export function GeorefPlacementDraft({ choice, modelId, coordinateInfo, storeyEl
 
   // City pins place local Z=0 at ground level. Basements may extend below it.
   // A surveyed origin always overrides the terrain estimate.
-  const cityHeight = useEstimate && estimate != null ? estimate : 0;
+  const services = useSyncExternalStore(subscribeFeatureSelection, () => isFeatureEnabled('privacy.third-party'));
+  const cityHeight = services && useEstimate && estimate?.metres != null ? estimate.metres / (preview?.crs.mapUnitScale ?? 1) : 0;
   function apply({ easting, northing, terrainHeight }: PickedPosition, height?: number, refine = false) {
     if (!preview || !Number.isFinite(easting) || !Number.isFinite(northing)) return;
     const { crs, conversion, fields } = preview;
@@ -119,29 +118,25 @@ export function GeorefPlacementDraft({ choice, modelId, coordinateInfo, storeyEl
       ) : (
         <>
           <p className="px-3 font-mono text-muted-foreground">{preview.crs.name} · {preview.crs.mapUnit} {preview.crs.verticalDatum}</p>
-          <PlacementGlobe modelId={modelId} coordinateInfo={coordinateInfo} storeyElevations={storeyElevations} lengthUnitScale={lengthUnitScale}
-            crs={preview.crs} conversion={preview.conversion} city={preview.city} area={preview.area}
-            onApply={({ draft, terrain }) => apply({
-              easting: draft.eastings, northing: draft.northings, terrainHeight: terrain,
-            }, draft.orthogonalHeight, true)} />
+          {!globeOpen && <LocationMap editable startPicking={!preview.city} initialArea={preview.city ? undefined : preview.area}
+            projectedCRS={preview.crs} mapConversion={preview.conversion} onOriginElevation={preview.city ? setEstimate : undefined}
+            coordinateInfo={coordinateInfo} lengthUnitScale={lengthUnitScale} onApplyPosition={apply} onPinChange={setPicked} />}
           {preview.city && !picked && (
             <div className="space-y-1 px-3">
-              <p>{t('properties.locationMap.elevation')} · {cityHeight} {preview.crs.mapUnit}</p>
-              {estimate != null ? (
+              <p>{t('properties.locationMap.elevation')} · {formatLocaleNumber(locale, cityHeight, { maximumFractionDigits: 2 })} {preview.crs.mapUnit}</p>
+              {services && estimate?.metres != null ? (
                 <Checkbox checked={useEstimate} onCheckedChange={setUseEstimate}
-                  label={<span className="text-xs text-muted-foreground">{t('properties.georef.estimateOrigin')}</span>}
+                  label={<span className="text-xs text-muted-foreground">{t('properties.georef.estimateOrigin', { source: estimate.source })}</span>}
                 />
               ) : (
-                <output className="text-muted-foreground">{t(estimate === undefined
+                <output className="text-muted-foreground">{t(services && estimate === undefined
                   ? 'properties.georef.loadingHeight' : 'properties.georef.noHeight')}</output>
               )}
             </div>
           )}
-          <LocationMap editable startPicking={!preview.city} initialArea={preview.city ? undefined : preview.area} projectedCRS={preview.crs} mapConversion={preview.conversion}
-            coordinateInfo={coordinateInfo} lengthUnitScale={lengthUnitScale} onApplyPosition={apply} onPinChange={setPicked} />
           {preview.city && !picked && (
             <div className="px-3">
-              <Button type="button" size="sm" className="w-full" onClick={() => apply({
+              <Button type="button" size="sm" className="w-full" disabled={services && useEstimate && !estimate} onClick={() => apply({
                 easting: preview.conversion.eastings, northing: preview.conversion.northings, terrainHeight: null,
               }, cityHeight)}>{t('properties.georef.placeAt', { city: preview.city.name })}</Button>
             </div>
@@ -166,6 +161,12 @@ export function GeorefPlacementDraft({ choice, modelId, coordinateInfo, storeyEl
               <Button type="submit" size="sm">{t('common.apply')}</Button>
             </form>
           </details>
+          <PlacementGlobe open={globeOpen} onOpenChange={setGlobeOpen} modelId={modelId}
+            coordinateInfo={coordinateInfo} storeyElevations={storeyElevations} lengthUnitScale={lengthUnitScale}
+            crs={preview.crs} conversion={preview.conversion} city={preview.city} area={preview.area}
+            onApply={({ draft, terrain }) => apply({
+              easting: draft.eastings, northing: draft.northings, terrainHeight: terrain,
+            }, draft.orthogonalHeight, true)} />
         </>
       )}
     </div>
