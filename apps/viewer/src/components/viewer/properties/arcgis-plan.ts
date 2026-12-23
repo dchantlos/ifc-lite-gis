@@ -8,7 +8,6 @@ import Point from '@arcgis/core/geometry/Point.js';
 import { lngLatToXY } from '@arcgis/core/geometry/support/webMercatorUtils.js';
 import type MapView from '@arcgis/core/views/MapView.js';
 import type { EpsgAreaOfUse } from '@ifc-lite/data';
-import { isFeatureEnabled } from '@/lib/features';
 import type { LatLon } from '@/lib/geo/reproject';
 import { OVERLAY_PALETTES } from '@/lib/viewport-ui/overlay-theme';
 import { envelopeGraphic } from './arcgis-preview';
@@ -58,18 +57,6 @@ export function planExtents(ring: [number, number][], ...anchors: (LatLon | null
   context.ymin -= padding;
   context.ymax += padding;
   return { model: bounds.expand(1.35), context };
-}
-
-export async function sampleGround(view: MapView, position: LatLon, signal: AbortSignal) {
-  const ground = view.map?.ground;
-  if (!ground || !isFeatureEnabled('privacy.third-party')) return null;
-  // ArcGIS otherwise reports missing cells as zero, indistinguishable from sea level.
-  const noDataValue = -99999;
-  const { geometry } = await ground.queryElevation(point(position), {
-    noDataValue, signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
-  });
-  const z = geometry.z;
-  return z != null && Number.isFinite(z) && z !== noDataValue ? z : null;
 }
 
 function marker(geometry: Point, kind: 'site' | 'origin' | 'picked') {

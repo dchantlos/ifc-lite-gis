@@ -166,7 +166,7 @@ export function AnalysisToolbar({ view, size = 'default' }: AnalysisToolbarProps
             title={label}
           >
             <Icon className={iconSize} />
-            {size === 'default' && <span>{label}</span>}
+            {size === 'default' && <span className="sr-only @2xl:not-sr-only">{label}</span>}
           </Button>
         );
       })}
@@ -179,7 +179,7 @@ export function AnalysisToolbar({ view, size = 'default' }: AnalysisToolbarProps
         title={t('measure.clearAll')}
       >
         <X className={iconSize} />
-        {size === 'default' && <span>{t('common.clear')}</span>}
+        {size === 'default' && <span className="sr-only @2xl:not-sr-only">{t('common.clear')}</span>}
       </Button>
     </div>
   );

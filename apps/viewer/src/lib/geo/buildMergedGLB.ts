@@ -19,7 +19,8 @@ import { rebaseOriginByRtcDelta } from '@ifc-lite/geometry/rtc-rebase';
 export function buildMergedGLB(
   meshes: ReadonlyArray<MeshData>,
   pivot: Vec3,
-): ArrayBuffer {
+  upScale = 1,
+) {
   let totalVerts = 0;
   let totalIdxs = 0;
   for (const m of meshes) {
@@ -43,7 +44,7 @@ export function buildMergedGLB(
     for (let i = 0; i < m.positions.length; i += 3) {
       const offset = vertOff * 3 + i;
       positions[offset] = m.positions[i] + dx;
-      positions[offset + 1] = m.positions[i + 1] + dy;
+      positions[offset + 1] = (m.positions[i + 1] + dy) * upScale;
       positions[offset + 2] = m.positions[i + 2] + dz;
     }
     const r = Math.round((m.color?.[0] ?? 0.7) * 255);
@@ -123,5 +124,6 @@ export function buildMergedGLB(
   new Uint8Array(glb, off, colByteLen).set(colors); off += colByteLen;
   new Uint8Array(glb, off, idxByteLen).set(new Uint8Array(indices.buffer)); off += idxByteLen;
 
-  return glb;
+  // Keep the height range before ArcGIS projects the local mesh onto the curved globe.
+  return { glb, minY, maxY };
 }

@@ -17,7 +17,7 @@ import { reprojectPointToLatLon } from '@/lib/geo/reproject.js';
 import { LocationMap } from './LocationMap.js';
 import { LocationMap as GatedLocationMap } from './location-map-gate.js';
 import { resetFeaturesForTest } from '@/lib/features';
-import { resolveArcgisPlacement } from '@/lib/geo/arcgis-placement';
+import * as arcgis from '@/lib/geo/arcgis-placement';
 import { resolveProductOriginMeters } from '@/lib/geo/product-origin.js';
 import { displayStoreyElevationMeters } from '@/lib/geo/storey-elevation.js';
 
@@ -133,15 +133,45 @@ it('ArcGIS uses the selected IfcSite for a placeholder operation but honors a re
   const dataStore = await siteStore({ latitude: '(40,45,0)', longitude: '(-73,-59,0)' });
   const projectedCRS = { id: 51, name: 'EPSG:32632', mapUnitScale: 1 };
   const empty = { ...conversion, eastings: 0, northings: 0 };
-  const site = await resolveArcgisPlacement({ dataStore, projectedCRS, mapConversion: empty });
+  const site = await arcgis.resolveArcgisPlacement({ dataStore, projectedCRS, mapConversion: empty });
   assert.equal(site?.lat, 40.75);
   assert.equal(site?.lon, -(73 + 59 / 60));
-  const edited = await resolveArcgisPlacement({
+  const edited = await arcgis.resolveArcgisPlacement({
     dataStore, projectedCRS, mapConversion: { ...empty, eastings: 500000, xAxisAbscissa: 0, xAxisOrdinate: 1 },
   });
   assert.ok(edited && Math.abs(edited.lon - 9) < 1e-6);
   assert.equal(edited.headingDeg, 90);
-  assert.equal(await resolveArcgisPlacement({ siteLocation: true, mapConversion: empty }), null);
+  assert.equal(await arcgis.resolveArcgisPlacement({ siteLocation: true, mapConversion: empty }), null);
+});
+
+it('compares the full storey placement, not its relative Elevation or the upper-storey rendering origin', async () => {
+  const dataStore = await siteStore({ position: '0.,0.,1600.', withStorey: true });
+  const frame = {
+    hasLargeCoordinates: true, siteOrigin: { x: 0, y: 0, z: 1600 },
+    wasmRtcOffset: { x: 0, y: 0, z: 1630 }, originShift: { x: 0, y: 2, z: 0 },
+    originalBounds: { min: { x: 0, y: -35, z: 0 }, max: { x: 20, y: 5, z: 30 } },
+    shiftedBounds: { min: { x: 0, y: -37, z: 0 }, max: { x: 20, y: 3, z: 30 } },
+  };
+  const input = { dataStore, coordinateInfo: frame, mapConversion: { ...conversion, eastings: 0, northings: 0 }, projectedCRS: crs };
+  const placement = await arcgis.resolveArcgisPlacement(input);
+  assert.ok(placement);
+  const source = arcgis.sceneElevationSource(placement, input);
+  assert.equal(source.referenceHeight, 1600);
+  assert.deepEqual(source.storeys, [{ name: 'Storey', height: 1600 }]);
+  assert.equal(arcgis.elevationShift(source, 0, 1599.75, 'storey', 0, 0), -0.25);
+  assert.equal(arcgis.elevationShift(source, 0, 1599.75, 'storey', 0, -2), -2.25);
+  assert.equal(arcgis.elevationShift(source, 0, 1599.75, 'ifc', 0, 0), 0);
+  assert.equal(source.storeys[0].height, 1600);
+});
+
+it('keeps terrain, original placement, and IFC distinct on civil models including sea level and missing terrain', () => {
+  const source = { reference: 'origin' as const, referenceHeight: 12, storeys: [], edited: false };
+  assert.equal(arcgis.elevationShift(source, 5, 0, 'terrain', -1, 1), -11);
+  assert.equal(arcgis.elevationShift(source, 5, 0, 'storey', -1, 0), null);
+  assert.equal(arcgis.elevationShift(source, 5, null, 'terrain', -1, 0), null);
+  assert.equal(arcgis.elevationShift(source, 5, null, 'original', -1, 0), 5);
+  assert.equal(arcgis.elevationShift(source, 5, null, 'ifc', -1, -3), -3);
+  assert.equal(arcgis.elevationShift(source, 5, 0, 'ifc', -1, NaN), null);
 });
 
 it('#7666 DB_REF oracle stays quiet; a genuine 100m disagreement appears and clears on model/CRS edits', async () => {

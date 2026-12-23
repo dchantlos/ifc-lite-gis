@@ -2,21 +2,26 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ExternalLink, MapPin } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUpDown, ExternalLink, MapPin } from 'lucide-react';
 import type SceneView from '@arcgis/core/views/SceneView';
 import type Viewpoint from '@arcgis/core/Viewpoint';
 import type { GeometryResult } from '@ifc-lite/geometry';
 import { Button } from '@/components/ui/button';
+import { IconButton } from '@/components/ui/icon-button';
 import { useDialogs } from '@/components/ui/confirm-dialog';
 import { toast } from '@/components/ui/toast';
 import { useChanged } from '@/hooks/useChanged';
 import { useLatestRef } from '@/hooks/useLatestRef';
 import { formatLocaleNumber, useTranslation } from '@/i18n';
+import { resolve } from '@/i18n/registry';
 import { buildMergedGLB } from '@/lib/geo/buildMergedGLB';
+import { hasLocationBounds, locationBounds } from '@/lib/geo/location-bounds';
 import { MAP_PREVIEW_VERTEX_LIMIT } from '@/lib/geo/map-georef-guard';
-import { resolveArcgisPlacement, type ArcgisPlacement } from '@/lib/geo/arcgis-placement';
+import { resolveArcgisPlacement, sceneElevationSource, type ArcgisPlacement } from '@/lib/geo/arcgis-placement';
+import { displayedTranslation } from '@/lib/model-placement/state';
 import { useViewerStore } from '@/store';
+import type { PreAlignmentSnapshot } from '@/store/federation-types';
 import { withInstancedMeshes, withReleasedExportGeometry, type InstancedModelRange } from '@/utils/instancedExport';
 import { createArcgisView, showLocationPin, showModelEnvelope, showSceneMesh } from './arcgis-scene';
 import { sceneLaunch, sendScene } from './arcgis-scene-transfer';
@@ -27,7 +32,8 @@ import { LocationMapWaiting } from './LocationMapWaiting';
 const SCENE_LIMIT = 15_000_000;
 
 // Keep the large-model pin usable without allocating a second copy of the whole scene.
-async function sceneGlb(geometry: GeometryResult, range: InstancedModelRange | null, placement: ArcgisPlacement, limit: number) {
+async function sceneGlb(geometry: GeometryResult, range: InstancedModelRange | null, placement: ArcgisPlacement,
+  limit: number, original?: PreAlignmentSnapshot) {
   if (geometry.totalVertices > limit) return null;
   return withReleasedExportGeometry(context => {
     const { meshes } = withInstancedMeshes(geometry, range, context);
@@ -36,16 +42,39 @@ async function sceneGlb(geometry: GeometryResult, range: InstancedModelRange | n
       vertices += mesh.positions.length / 3;
       if (vertices > limit) return null;
     }
-    return new Blob([buildMergedGLB(meshes, placement.pivot)], { type: 'model/gltf-binary' });
+    // A federated mesh may have been baked into a different model's coordinate frame.
+    const source = original ? meshes.map((mesh, i) => {
+      const positions = original.positions[i];
+      if (!positions || positions.length !== mesh.positions.length) throw new Error(resolve('spatial.noBounds'));
+      return { ...mesh, positions, origin: original.origins[i] };
+    }) : meshes;
+    // withInstancedMeshes includes workspace translations. Carry Z as a preview, never as an IFC height.
+    const rise = original ? 0 : displayedTranslation(useViewerStore.getState().modelPlacement, range?.modelId ?? '__legacy__')[2];
+    const pivot = { ...placement.pivot, y: placement.pivot.y + rise };
+    const { glb, minY, maxY } = buildMergedGLB(source, pivot, placement.upScale);
+    return {
+      glb: new Blob([glb], { type: 'model/gltf-binary' }),
+      workspaceShift: rise * placement.upScale,
+      lower: placement.elevation + minY, upper: placement.elevation + maxY,
+    };
   }, range?.modelId ? [range.modelId] : undefined, geometry);
 }
 
 export default function ArcgisLocationMap({
-  dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale,
+  dataStore, mapConversion, projectedCRS, coordinateInfo: frame, lengthUnitScale, modelName,
   geometryResult, instancedModelRange = null, siteLocation, fill, previewRing,
   options, setOptions,
 }: LocationMapProps & ArcgisControls) {
   const { t, locale } = useTranslation();
+  const modelId = instancedModelRange?.modelId ?? '__legacy__';
+  const original = useViewerStore(state => {
+    const model = state.models.get(modelId);
+    return model?.alignmentReference ? model.preAlignment : undefined;
+  });
+  const coordinateInfo = useMemo(() => {
+    const info = original?.coordinateInfo ?? frame;
+    return info && !hasLocationBounds(info) ? locationBounds(modelId, geometryResult, info, original).info : info;
+  }, [modelId, geometryResult, frame, original]);
   const { confirmDialog } = useDialogs();
   const [placement, setPlacement] = useState<ArcgisPlacement | null>(null);
   const [view, setView] = useState<SceneView | null>(null);
@@ -72,7 +101,7 @@ export default function ArcgisLocationMap({
     };
   }, [style]);
 
-  if (useChanged([dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, siteLocation, geometryResult, instancedModelRange, previewRing, t])) {
+  if (useChanged([dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, siteLocation, geometryResult, instancedModelRange, original, previewRing, t])) {
     setPlacement(null);
     setHome(null);
     setError(undefined);
@@ -85,14 +114,17 @@ export default function ArcgisLocationMap({
     view.graphics.removeAll();
     async function load() {
       if (previewRing && view) return showModelEnvelope(view, previewRing, signal);
+      if (geometryResult && coordinateInfo && !hasLocationBounds(coordinateInfo)) throw new Error(t('spatial.noBounds'));
       const position = await resolveArcgisPlacement({ dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, siteLocation });
       if (signal.aborted || !view) return;
       if (!position) throw new Error(t('properties.locationMap.projectionUnresolved'));
       setPlacement(position);
       const pin = await showLocationPin(view, position, signal);
       if (signal.aborted || !geometryResult) return;
-      const glb = await sceneGlb(geometryResult, instancedModelRange, position, MAP_PREVIEW_VERTEX_LIMIT);
-      if (glb && !signal.aborted) await showSceneMesh(view, { placement: position, glb }, signal, pin);
+      const model = await sceneGlb(geometryResult, instancedModelRange, position, MAP_PREVIEW_VERTEX_LIMIT, original);
+      if (model && !signal.aborted) await showSceneMesh(view, {
+        placement: position, glb: model.glb, workspaceShift: model.workspaceShift,
+      }, signal, pin);
     }
     void load().then(() => {
       if (!signal.aborted) setHome(view.viewpoint.clone());
@@ -102,9 +134,9 @@ export default function ArcgisLocationMap({
       setError(reason instanceof Error ? reason.message : String(reason));
     });
     return () => controller.abort();
-  }, [view, dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, siteLocation, geometryResult, instancedModelRange, previewRing, t]);
+  }, [view, dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, siteLocation, geometryResult, instancedModelRange, original, previewRing, t]);
 
-  async function openScene() {
+  async function openScene(inspectElevation: boolean) {
     if (!geometryResult || !placement) return;
     if (geometryResult.totalVertices > SCENE_LIMIT) {
       toast.error(t('properties.locationMap.sceneTooLarge'));
@@ -124,9 +156,15 @@ export default function ArcgisLocationMap({
     popupRequest.current = request;
     try {
       await sendScene(id, request.signal, async () => {
-        const glb = await sceneGlb(geometryResult, instancedModelRange, placement, SCENE_LIMIT);
-        if (!glb) throw new Error(t('properties.locationMap.sceneTooLarge'));
-        return { placement, glb };
+        const state = useViewerStore.getState();
+        const elevation = sceneElevationSource(placement, {
+          dataStore, coordinateInfo, projectedCRS, modelName,
+          view: state.mutationViews.get(modelId), edited: state.georefMutations.has(modelId),
+        });
+        const model = await sceneGlb(geometryResult, instancedModelRange, placement, SCENE_LIMIT, original);
+        if (!model) throw new Error(t('properties.locationMap.sceneTooLarge'));
+        const { glb, lower, upper, workspaceShift } = model;
+        return { placement, glb, workspaceShift, elevation: { ...elevation, lower, upper }, inspectElevation };
       });
     } catch (reason) {
       if (request.signal.aborted) return;
@@ -155,9 +193,14 @@ export default function ArcgisLocationMap({
         </div>
       )}
       {placement && geometryResult && (
-        <Button type="button" variant="ghost" size="sm" className="h-auto min-h-8 w-full gap-1.5 whitespace-normal border-t border-border bg-muted px-2 py-1.5 hover:bg-active-surface-hover [&_svg]:size-3.5" onClick={openScene}>
-          {t('properties.locationMap.openScene')}<ExternalLink />
-        </Button>
+        <div className="flex items-stretch border-t border-border bg-muted">
+          <Button type="button" variant="ghost" size="sm" className="h-auto min-h-8 min-w-0 flex-1 gap-1.5 whitespace-normal px-2 py-1.5 hover:bg-active-surface-hover [&_svg]:size-3.5" onClick={() => void openScene(false)}>
+            {t('properties.locationMap.openScene')}<ExternalLink />
+          </Button>
+          <IconButton label={t('elevation.open')} size="sm" className="h-auto gap-1 border-l border-border px-2" onClick={() => void openScene(true)}>
+            <ArrowUpDown /><span className="hidden @xs:inline">{t('properties.locationMap.elevation')}</span>
+          </IconButton>
+        </div>
       )}
     </div>
   );

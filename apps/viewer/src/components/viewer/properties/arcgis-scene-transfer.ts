@@ -2,12 +2,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import type { ArcgisPlacement } from '@/lib/geo/arcgis-placement';
+import type { ArcgisPlacement, SceneElevationSource } from '@/lib/geo/arcgis-placement';
 import { SCENE_VIEWER_PATH, viewerPath } from '@/route-path';
 
 export interface ScenePayload {
   placement: ArcgisPlacement;
   glb: Blob;
+  workspaceShift?: number;
+  elevation?: SceneElevationSource & { lower: number; upper: number };
+  inspectElevation?: boolean;
 }
 
 const READY = 'ifc-lite:scene-viewer-ready';
