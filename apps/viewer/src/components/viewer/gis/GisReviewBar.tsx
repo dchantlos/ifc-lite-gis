@@ -2,17 +2,26 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { ClipboardCheck, Layers, MapPin, MessagesSquare, MousePointer2, Table2 } from 'lucide-react';
+import { Suspense, useRef } from 'react';
+import { ClipboardCheck, Globe, Layers, MapPin, MessagesSquare, MousePointer2, Table2 } from 'lucide-react';
+import { ChunkErrorBoundary } from '@/components/ChunkErrorBoundary';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { SegmentedControl } from '@/components/ui/segmented-control';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { usePanelControls } from '@/hooks/usePanelControls';
+import { useAsyncRun } from '@/hooks/useAsyncRun';
 import { useTranslation } from '@/i18n';
 import { isFeatureEnabled } from '@/lib/features';
+import { lazyChunk } from '@/lib/lazy-chunk';
+import { modelSource } from '@/lib/model-source-format';
 import { isPanelOffered } from '@/lib/panels/availability';
 import { panelTitleKey } from '@/lib/panels/registry';
 import { useViewerStore } from '@/store';
 import type { GisReview, GisView } from './GisWorkspace';
+import type { InspectionResult, InspectionSnapshot } from './SpatialInspector';
+
+const SpatialInspector = lazyChunk(() => import('./SpatialInspector'));
 
 interface Props {
   review: GisReview;
@@ -35,6 +44,13 @@ export default function GisReviewBar({ review, hasSelection, canMap, canSplit, o
   const { t } = useTranslation();
   const { modelId, georef, view, showLocation } = review;
   const models = useViewerStore(s => s.models);
+  const current = modelId ? models.get(modelId) : undefined;
+  const picker = useRef<HTMLInputElement>(null);
+  const inspection = useAsyncRun<InspectionResult, InspectionSnapshot>({ key: modelId, label: 'GIS inspection' });
+  const startInspection = (file: File | null) => inspection.start(async run => {
+    const { readInspection } = await import('./SpatialInspector');
+    return readInspection(modelId, file, run);
+  });
   const legacy = useViewerStore(s => !!s.ifcDataStore && s.models.size === 0);
   const loading = useViewerStore(s => s.loading);
   const expanded = useViewerStore(s => s.sidebarMode === 'expanded');
@@ -45,14 +61,27 @@ export default function GisReviewBar({ review, hasSelection, canMap, canSplit, o
     onLocation(location);
     openInHome('properties', 'ribbon');
   };
-  const name = modelId ? models.get(modelId)?.name : t('properties.modelMetadata.ifcModel');
+  const name = current?.name ?? t('properties.modelMetadata.ifcModel');
   const reference = georef?.source === 'siteLocation' ? t('properties.georef.check.code.SITE_LOCATION_ONLY')
     : georef?.projectedCRS?.name || (loading ? t('common.loading') : t('properties.georef.noProjectedCrs'));
   return (
     <section aria-label={t('layoutPresets.gis.title')} className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-divider bg-panel px-3 py-1">
       <MapPin className="size-4 shrink-0 text-overlay-accent" aria-hidden />
       {!modelId && !legacy ? (
-        <p className="text-xs text-muted-foreground">{loading ? t('common.loading') : t('gis.start')}</p>
+        <>
+          <p className="text-xs text-muted-foreground">{loading ? t('common.loading') : t('gis.start')}</p>
+          {!loading && isFeatureEnabled('files.local') && <>
+            <Input ref={picker} hidden type="file" accept=".ifc" aria-label={t('spatial.selectFile')}
+              onChange={e => {
+                const file = e.currentTarget.files?.[0];
+                e.currentTarget.value = '';
+                if (file) void startInspection(file);
+              }} />
+            <Button type="button" variant="outline" size="sm" className={action} onClick={() => picker.current?.click()}>
+              <Globe />{t('spatial.quickLook')}
+            </Button>
+          </>}
+        </>
       ) : <>
         {modelId && models.size > 1 ? (
           <Select value={modelId} onValueChange={id => { onPick(id); inspect(true); }}>
@@ -64,7 +93,13 @@ export default function GisReviewBar({ review, hasSelection, canMap, canSplit, o
             </SelectContent>
           </Select>
         ) : <span title={name} className="min-w-20 max-w-64 flex-1 truncate text-xs font-medium">{name}</span>}
-        <span title={reference} className="max-w-44 shrink-0 truncate font-mono text-xs text-muted-foreground">{reference}</span>
+        {(legacy || (current && modelSource(current).kind === 'ifc')) && (
+          <Button type="button" size="sm" variant="outline" className={action} title={reference}
+            disabled={loading || (!legacy && !current?.ifcDataStore)} onClick={() => void startInspection(null)}>
+            <Globe />{t('spatial.title')}
+            <span className="max-w-36 truncate font-mono text-muted-foreground">{reference}</span>
+          </Button>
+        )}
         {isFeatureEnabled('privacy.third-party') && (
           <div className="shrink-0 border-l border-divider pl-2" title={!canMap ? t('gis.needsMap') : !canSplit ? t('gis.splitHint') : undefined}>
             <SegmentedControl<GisView> size="sm" label={t('gis.view')} value={view} onValueChange={onView} options={[
@@ -101,6 +136,11 @@ export default function GisReviewBar({ review, hasSelection, canMap, canSplit, o
           </div>
         </div>
       </>}
+      {inspection.state.kind !== 'idle' && <ChunkErrorBoundary label="GIS" layout="inline">
+        <Suspense fallback={<output className="text-xs">{t('common.loading')}</output>}>
+          <SpatialInspector key={modelId} state={inspection.state} onClose={inspection.reset} />
+        </Suspense>
+      </ChunkErrorBoundary>}
     </section>
   );
 }

@@ -15,3 +15,11 @@ export type MapGeoreference = EffectiveGeoreference & {
 export function hasUsableMapGeoref(eff: EffectiveGeoreference | null | undefined): eff is MapGeoreference {
   return hasStandardGeoreferencing(eff ?? null);
 }
+
+/** Maximum resident vertices to walk on the main thread for a location preview. */
+export const MAP_PREVIEW_VERTEX_LIMIT = 5_000_000;
+
+/** A zero-offset operation may be a placeholder alongside a real IfcSite. */
+export function usesSiteWhenAvailable(conversion: MapConversion | undefined) {
+  return !conversion || (conversion.eastings === 0 && conversion.northings === 0 && conversion.orthogonalHeight === 0);
+}

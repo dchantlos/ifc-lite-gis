@@ -55,7 +55,7 @@ const VERTICAL_DATUM_ALIASES: Record<string, string> = {
   'LANDESHOEHENNETZ 1995': 'EPSG:5729', 'LANDESHÖHENNETZ 1995': 'EPSG:5729',
 };
 
-function declaredVerticalEpsg(name: string | undefined): string | undefined {
+export function declaredVerticalEpsg(name: string | undefined): string | undefined {
   const match = /^EPSG\s*:\s*(\d+)$/i.exec(name?.trim() ?? '');
   if (match) return `EPSG:${match[1]}`;
   return VERTICAL_DATUM_ALIASES[name?.trim().toUpperCase() ?? ''];

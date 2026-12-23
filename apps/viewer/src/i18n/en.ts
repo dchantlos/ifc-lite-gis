@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 import { solarReviewEn } from './catalogues/solar-review.en';
+import { spatialInspectorEn } from './catalogues/spatial-inspector.en';
 import type { LazyTranslationKey } from './lazy-catalogues';
 import type { reviewWorkspaceEn } from './catalogues/review-workspace.en';
 import type { TranslationValue } from './types';
@@ -77,6 +78,7 @@ import { unboundedStreamingEn } from './catalogues/unbounded-streaming.en';
 /** English is assembled from feature catalogues so no locale becomes a monolith. */
 export const en = {
   ...solarReviewEn,
+  ...spatialInspectorEn,
   ...productEditorEn,
   ...pack01En,
   ...pack02En,

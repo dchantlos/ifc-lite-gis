@@ -12,16 +12,16 @@ import { toast } from '@/components/ui/toast';
 import { useChanged } from '@/hooks/useChanged';
 import { formatLocaleNumber, useTranslation } from '@/i18n';
 import { buildMergedGLB } from '@/lib/geo/buildMergedGLB';
+import { MAP_PREVIEW_VERTEX_LIMIT } from '@/lib/geo/map-georef-guard';
 import { resolveArcgisPlacement, type ArcgisPlacement } from '@/lib/geo/arcgis-placement';
 import { useViewerStore } from '@/store';
 import { withInstancedMeshes, withReleasedExportGeometry, type InstancedModelRange } from '@/utils/instancedExport';
-import { createArcgisView, showLocationPin, showSceneMesh } from './arcgis-scene';
+import { createArcgisView, showLocationPin, showModelEnvelope, showSceneMesh } from './arcgis-scene';
 import { sceneLaunch, sendScene } from './arcgis-scene-transfer';
 import { updatePreviewTheme } from './arcgis-preview';
 import type { LocationMapProps } from './LocationMap';
 import { LocationMapWaiting } from './LocationMapWaiting';
 
-const PREVIEW_LIMIT = 5_000_000;
 const SCENE_LIMIT = 15_000_000;
 
 // Keep the large-model pin usable without allocating a second copy of the whole scene.
@@ -40,7 +40,7 @@ async function sceneGlb(geometry: GeometryResult, range: InstancedModelRange | n
 
 export default function ArcgisLocationMap({
   dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale,
-  geometryResult, instancedModelRange = null, siteLocation, fill,
+  geometryResult, instancedModelRange = null, siteLocation, fill, previewRing,
 }: LocationMapProps & { siteLocation?: boolean }) {
   const { t, locale } = useTranslation();
   const { confirmDialog } = useDialogs();
@@ -71,7 +71,7 @@ export default function ArcgisLocationMap({
     };
   }, []);
 
-  if (useChanged([dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, siteLocation, geometryResult, instancedModelRange, t])) {
+  if (useChanged([dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, siteLocation, geometryResult, instancedModelRange, previewRing, t])) {
     setPlacement(null);
     setError(undefined);
   }
@@ -82,13 +82,14 @@ export default function ArcgisLocationMap({
     const { signal } = controller;
     view.graphics.removeAll();
     async function load() {
+      if (previewRing && view) return showModelEnvelope(view, previewRing, signal);
       const position = await resolveArcgisPlacement({ dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, siteLocation });
       if (signal.aborted || !view) return;
       if (!position) throw new Error(t('properties.locationMap.projectionUnresolved'));
       setPlacement(position);
       const pin = showLocationPin(view, position);
       if (!geometryResult) return;
-      const glb = await sceneGlb(geometryResult, instancedModelRange, position, PREVIEW_LIMIT);
+      const glb = await sceneGlb(geometryResult, instancedModelRange, position, MAP_PREVIEW_VERTEX_LIMIT);
       if (glb && !signal.aborted) await showSceneMesh(view, { placement: position, glb }, signal, pin);
     }
     void load().catch((reason: unknown) => {
@@ -97,7 +98,7 @@ export default function ArcgisLocationMap({
       setError(reason instanceof Error ? reason.message : String(reason));
     });
     return () => controller.abort();
-  }, [view, dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, siteLocation, geometryResult, instancedModelRange, t]);
+  }, [view, dataStore, mapConversion, projectedCRS, coordinateInfo, lengthUnitScale, siteLocation, geometryResult, instancedModelRange, previewRing, t]);
 
   async function openScene() {
     if (!geometryResult || !placement) return;
@@ -105,7 +106,7 @@ export default function ArcgisLocationMap({
       toast.error(t('properties.locationMap.sceneTooLarge'));
       return;
     }
-    if (geometryResult.totalVertices > PREVIEW_LIMIT && !await confirmDialog({
+    if (geometryResult.totalVertices > MAP_PREVIEW_VERTEX_LIMIT && !await confirmDialog({
       description: t('properties.locationMap.largeScene'), confirmLabel: t('properties.locationMap.openScene'),
     })) return;
 

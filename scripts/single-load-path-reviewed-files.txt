@@ -18,3 +18,4 @@
 2 apps/viewer/src/components/mcp/playground-dispatcher.ts  # MCP playground route: headless BimContext, never enters the viewer store
 2 apps/viewer/src/components/mcp/playground-geometry-source.ts  # MCP playground route: re-parses edited bytes for its own mesher, never enters the viewer store
 2 apps/viewer/src/workers/idsValidation.worker.ts  # IDS validation worker parses its own copy of a loaded model's source; publishes no model
+2 apps/viewer/src/workers/gisQuickLook.worker.ts  # read-only preflight of a local STEP file; returns inspection facts and bounds only, never publishes a model

@@ -8,6 +8,7 @@ import { isGeographicProj4 } from '@ifc-lite/geo/proj4';
 import { ifcToViewerAxes, totalYupOffset } from './coordinate-frame';
 import { suggestAbsoluteAltitudeForKmz } from './kmz-altitude-hint';
 import { viewerFrameCenter } from './map-absolute';
+import { usesSiteWhenAvailable } from './map-georef-guard';
 import { resolveKmzAltitude, resolveKmzHeading } from './kmz-export';
 import { placementWorldToViewerPoint } from './placement-rotation';
 import { resolveProductOriginMeters } from './product-origin';
@@ -32,10 +33,9 @@ interface PlacementInput {
 export async function resolveArcgisPlacement({
   mapConversion, projectedCRS, coordinateInfo, lengthUnitScale = 1, dataStore, siteLocation,
 }: PlacementInput): Promise<ArcgisPlacement | null> {
-  const zeroOrigin = mapConversion?.eastings === 0 && mapConversion.northings === 0 && mapConversion.orthogonalHeight === 0;
   // Some exporters write an empty IfcMapConversion alongside a real IfcSite.
   // Do not change the authored fields or another model's federation anchor.
-  const site = siteLocation ? mapConversion : dataStore && (zeroOrigin || !mapConversion)
+  const site = siteLocation ? mapConversion : dataStore && usesSiteWhenAvailable(mapConversion)
     ? extractGeoreferenceCandidatesOnDemand(dataStore)?.siteLocation?.mapConversion : undefined;
   // The render origin can be on an upper storey. Restore the IFC datum, not
   // the mesh minimum (which can include basements and foundations).

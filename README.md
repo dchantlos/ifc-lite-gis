@@ -20,6 +20,17 @@ On desktop, choose **GIS** beside **BIM** before or after opening a file. This c
 
 A visual match is not survey verification. Check the horizontal reference and `VerticalDatum` against project control. The general IFC quality report includes building-specific rules; a missing `IfcBuilding` alone does not disqualify infrastructure. No workspace action automatically publishes or transforms a file.
 
+### Inspect spatial reference before handover
+
+In an empty **GIS** workspace, choose **Quick Look** and select an uncompressed `.ifc`. A local worker reads the file, shows reference information first and measures provisional bounds from simplified geometry without drawing the IFC. This still requires memory for the source and processing. Choose **Map** to request a basemap and inspect the envelope, or **Open full model** to load the same file normally. An envelope is not a footprint, parcel test or surveyed elevation.
+
+For an open IFC, choose **Spatial reference** beside the CRS in the GIS bar. In a federation the inspector follows the reviewed file and uses its coordinates before alignment.
+
+- **Quick Look** compares the declared and offline-resolved CRS, project and map units, vertical datum and model extent. Different foot definitions can produce a measurable *potential* displacement, not proof of an error.
+- **Placement** traces the IFC origin, site and centre through the effective rotation, scale and offsets. It identifies the original source content and provider revision when available. The content identifier is not a revision number or a hash of unsaved edits.
+- **Survey control** compares known IFC world coordinates (Z-up metres, after local placements) with independent surveyed eastings and northings in the resolved CRS units and optional height in metres. Residuals are model minus survey. No vertical datum conversion is applied.
+- **Reference files** reads optional PRJ declarations and [WLD3 point pairs](https://doc.esri.com/en/arcgis-pro/latest/help/data/cad/world-files-for-cad-data.html) locally, up to 64 KiB each. Neither is applied to the IFC. Save the **JSON report** before closing to retain the inspection, residuals and reference-file evidence.
+
 <table align="center">
 <tr>
 <td valign="top">

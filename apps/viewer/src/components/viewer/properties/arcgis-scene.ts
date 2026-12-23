@@ -10,10 +10,12 @@ import Graphic from '@arcgis/core/Graphic';
 import type Extent from '@arcgis/core/geometry/Extent';
 import Mesh from '@arcgis/core/geometry/Mesh';
 import Point from '@arcgis/core/geometry/Point';
+import Polygon from '@arcgis/core/geometry/Polygon';
 import { geographicToWebMercator } from '@arcgis/core/geometry/support/webMercatorUtils';
 import type { ArcgisPlacement } from '@/lib/geo/arcgis-placement';
 import type { ResolvedTheme } from '@/lib/theme-preference';
 import { previewBasemap, previewMeshSymbol } from './arcgis-preview';
+import { OVERLAY_PALETTES, tokenToRgba } from '@/lib/viewport-ui/overlay-theme';
 import type { ScenePayload } from './arcgis-scene-transfer';
 
 export function createArcgisView(container: HTMLDivElement, previewTheme?: ResolvedTheme) {
@@ -39,6 +41,18 @@ function sceneAnchor(view: SceneView, { lat, lon, elevation }: ArcgisPlacement) 
   if (!(anchor instanceof Point)) throw new Error('Cannot project the IFC location to Web Mercator.');
   anchor.z = elevation;
   return anchor;
+}
+
+export async function showModelEnvelope(view: SceneView, ring: [number, number][], signal: AbortSignal) {
+  const palette = OVERLAY_PALETTES[view.map?.basemap?.id === 'ifc-preview-dark' ? 'dark' : 'light'];
+  const ink = palette['highlight-primary'];
+  const [r, g, b] = tokenToRgba(ink);
+  const graphic = new Graphic({
+    geometry: new Polygon({ spatialReference: { wkid: 4326 }, rings: [ring.slice().reverse()] }),
+    symbol: { type: 'simple-fill', color: [r * 255, g * 255, b * 255, 0.25], outline: { color: ink, width: 2 } },
+  });
+  view.graphics.add(graphic);
+  await view.goTo({ target: graphic, tilt: 0 }, { animate: false, signal });
 }
 
 export function showLocationPin(view: SceneView, placement: ArcgisPlacement) {

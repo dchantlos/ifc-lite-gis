@@ -40,6 +40,8 @@ import { useLocationMapInstance } from './use-location-map-instance';
 export type { PickedPosition };
 
 export interface LocationMapProps {
+  /** Quick Look's projected envelope, in longitude/latitude order. No model GLB is needed. */
+  previewRing?: [number, number][];
   /** Fill the GIS workspace pane instead of using the compact inspector height. */
   fill?: boolean;
   dataStore?: IfcDataStore;
@@ -84,7 +86,7 @@ export interface LocationMapProps {
 }
 
 export function LocationMap({
-  mapConversion, projectedCRS, coordinateInfo, geometryResult, dataStore, fill,
+  mapConversion, projectedCRS, coordinateInfo, geometryResult, dataStore, fill, previewRing,
   lengthUnitScale = 1, editable, startPicking, initialArea, onPinChange, onApplyPosition, createKmzProcessor,
   instancedModelRange = null, modelName = '',
 }: LocationMapProps) {
@@ -104,7 +106,7 @@ export function LocationMap({
 
   const map = useLocationMapInstance({
     mapRef, pickedMarkerRef, mapConversion: pickingOrigin ? undefined : mapConversion, projectedCRS, coordinateInfo,
-    lengthUnitScale, latLon, locationKind, pickingOrigin, initialArea, frameModel: fill,
+    lengthUnitScale, latLon, locationKind, pickingOrigin, initialArea, frameModel: fill || !!previewRing,
     handleMapClick: editing.handleMapClick, onMapCreated: editing.handleMapCreated,
   });
 
@@ -207,7 +209,7 @@ export function LocationMap({
         />
       )}
 
-      <LocationGeoreferenceNotices locationKind={locationKind} review={fill}
+      <LocationGeoreferenceNotices locationKind={locationKind} review={fill || !!previewRing}
         geometryDistanceKm={geometryDistanceKm} siteDistanceMetres={siteDistanceMetres} />
 
       {/* Map container */}
