@@ -9,6 +9,7 @@ import { IfcParser, type IfcDataStore, type MapConversion, type ProjectedCRS } f
 import { fixtureModel, fixtureModels } from '@/test/store-fixture.js';
 import { useViewerStore } from '@/store';
 import { GeoreferencingPanel } from './GeoreferencingPanel.js';
+import { ModelMetadataPanel } from './ModelMetadataPanel.js';
 import { cleanup, render, waitFor } from '@/test/render.js';
 import { getMapWebglVerdict, markMapWebglUnsupported, resetMapWebglSupportForTests } from '@/lib/geo/map-webgl-support.js';
 import { readSiteLocationReference, siteLocationDisagreement } from '@/lib/geo/site-location-disagreement.js';
@@ -67,6 +68,23 @@ it('disables both GIS map providers when the host disallows third-party requests
   } finally {
     resetFeaturesForTest();
   }
+});
+
+it('shows one map before file information while keeping CRS controls below the statistics', async () => {
+  const store = await siteStore();
+  store.georeferencing = { hasGeoreference: true, source: 'mapConversion', mapConversion: conversion, projectedCRS: crs };
+  const model = { ...fixtureModel('mapped'), ifcDataStore: store, loadedAt: 1, fileSize: 100 };
+  useViewerStore.setState({ ...fixtureModels(model), loading: false });
+  const ui = render(<ModelMetadataPanel model={model} />);
+  await waitFor(() => ui.textContent?.includes('ArcGIS 3D') === true, 'the model summary offers the preview');
+  const maps = ui.querySelectorAll('fieldset[aria-label="Location"]');
+  const file = ui.querySelector('[title="File Size"]');
+  const count = ui.querySelector('[title="Total Entities"]');
+  const crsButton = [...ui.querySelectorAll('button')].find(button => button.textContent?.includes('Projected CRS'));
+  assert.equal(maps.length, 1);
+  assert.ok(file && count && crsButton);
+  assert.ok(maps[0].compareDocumentPosition(file) & Node.DOCUMENT_POSITION_FOLLOWING);
+  assert.ok(count.compareDocumentPosition(crsButton) & Node.DOCUMENT_POSITION_FOLLOWING);
 });
 
 it('keeps an offscreen ArcGIS preview idle but starts it on keyboard focus', async t => {

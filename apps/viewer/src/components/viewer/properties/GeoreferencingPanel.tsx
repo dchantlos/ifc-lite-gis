@@ -14,6 +14,7 @@
 import { PlainButton } from '@/components/ui/plain-button';
 import { newMutationBatchId } from '@/store/slices/mutation-batch-tags';
 import { useState, useCallback, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { Globe, Search } from 'lucide-react';
 import { TEXT_LINK_CLASS } from '@/components/ui/text-link';
 import { computeAngleToGridNorth, type GeoreferenceInfo, type MapConversion, type ProjectedCRS } from '@ifc-lite/parser';
@@ -59,6 +60,8 @@ import {
 
 export interface GeoreferencingPanelProps {
   georef: GeoreferenceInfo | null;
+  /** The model summary shows the map first, with the editing controls below the metadata. */
+  mapHost?: HTMLElement | null;
   modelId?: string;
   enableEditing?: boolean;
   schemaVersion?: string;
@@ -73,7 +76,7 @@ export interface GeoreferencingPanelProps {
   storeyElevations?: Map<number, number>;
 }
 
-export function GeoreferencingPanel({ georef, modelId, enableEditing, schemaVersion, coordinateInfo, geometryResult, lengthUnitScale, storeyElevations }: GeoreferencingPanelProps) {
+export function GeoreferencingPanel({ georef, mapHost, modelId, enableEditing, schemaVersion, coordinateInfo, geometryResult, lengthUnitScale, storeyElevations }: GeoreferencingPanelProps) {
   const { t, locale } = useTranslation();
   const georefMutations = useViewerStore(s => s.georefMutations);
   const setGeorefField = useViewerStore(s => s.setGeorefField);
@@ -272,6 +275,19 @@ export function GeoreferencingPanel({ georef, modelId, enableEditing, schemaVers
     return <GeorefEmptyState key={modelId} storeyElevations={storeyElevations} coordinateInfo={coordinateInfo} lengthUnitScale={lengthUnitScale} onPlaced={requestAlignmentReload} georef={georef} modelId={modelId} editable={editable === true} schemaNotice={!canUseStandardGeoreferencing} />;
   }
 
+  const map = (
+    <LocationMap
+      siteLocation={georef?.source === 'siteLocation' && !mutations?.projectedCRS && !mutations?.mapConversion}
+      dataStore={modelId ? models.get(modelId)?.ifcDataStore ?? undefined : undefined}
+      mapConversion={mergedConversion}
+      projectedCRS={mergedCRS}
+      coordinateInfo={coordinateInfo}
+      // Never export another model's instances when the federation range is unresolved.
+      geometryResult={canExportKmz ? geometryResult : null}
+      instancedModelRange={instancedModelRange}
+      modelName={modelId ? models.get(modelId)?.name : undefined} lengthUnitScale={lengthUnitScale} editable={editable}
+      onApplyPosition={editable ? handleApplyPosition : undefined} />
+  );
   return (
     <div>
       {showReloadPrompt && (
@@ -307,18 +323,7 @@ export function GeoreferencingPanel({ georef, modelId, enableEditing, schemaVers
         )}
       </div>
       {editable && modelId && mergedConversion && <VisualPlacement modelId={modelId} />}
-      <LocationMap
-        siteLocation={georef?.source === 'siteLocation' && !mutations?.projectedCRS && !mutations?.mapConversion}
-        dataStore={modelId ? models.get(modelId)?.ifcDataStore ?? undefined : undefined}
-        mapConversion={mergedConversion}
-        projectedCRS={mergedCRS}
-        coordinateInfo={coordinateInfo}
-        // Withhold geometry (rather than fall through to an unfiltered, leaky export) when this
-        // panel's model id hasn't resolved and more than one model is loaded — see `canExportKmz`.
-        geometryResult={canExportKmz ? geometryResult : null}
-        instancedModelRange={instancedModelRange}
-        modelName={modelId ? models.get(modelId)?.name : undefined} lengthUnitScale={lengthUnitScale} editable={editable}
-        onApplyPosition={editable ? handleApplyPosition : undefined} />
+      {mapHost ? createPortal(map, mapHost) : map}
       {modelId && <SiteContextSection modelId={modelId} editable={editable === true} />}
       {modelId && <GeorefDiagnosis modelId={modelId} editable={editable} mapUnitScale={mergedCRS?.mapUnitScale} shownInPanel={{ doubleGeoref: !!doubleGeoref, scaleMismatch: !!scaleMismatch }} />}
 

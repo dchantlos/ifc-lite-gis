@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import type { MeshData } from '@ifc-lite/geometry';
+import type { MeshData, Vec3 } from '@ifc-lite/geometry';
 import { rebaseOriginByRtcDelta } from '@ifc-lite/geometry/rtc-rebase';
 
 /**
@@ -13,12 +13,12 @@ import { rebaseOriginByRtcDelta } from '@ifc-lite/geometry/rtc-rebase';
  * placement). For a 42K-mesh model: GLTFExporter takes seconds, this takes
  * ~100ms.
  *
- * The viewer and glTF are both Y-up in metres. Subtract the horizontal
- * pivot already included in the projected anchor; keep grade at Y=0.
+ * The viewer and glTF are both Y-up in metres. Express each vertex
+ * relative to the same 3D point that ArcGIS places on the map.
  */
 export function buildMergedGLB(
   meshes: ReadonlyArray<MeshData>,
-  pivot: { x: number; z: number },
+  pivot: Vec3,
 ): ArrayBuffer {
   let totalVerts = 0;
   let totalIdxs = 0;
@@ -32,7 +32,6 @@ export function buildMergedGLB(
   const positions = new Float32Array(totalVerts * 3);
   const colors = new Uint8Array(totalVerts * 4);
   const indices = new Uint32Array(totalIdxs);
-  const horizontalPivot = { x: pivot.x, y: 0, z: pivot.z };
 
   let vertOff = 0;
   let idxOff = 0;
@@ -40,7 +39,7 @@ export function buildMergedGLB(
     if (!m.positions?.length || !m.indices?.length) continue;
     const nv = m.positions.length / 3;
     // The IFC renderer applies this translation per draw. A merged GLB has only one node.
-    const [dx, dy, dz] = rebaseOriginByRtcDelta(m.origin, horizontalPivot);
+    const [dx, dy, dz] = rebaseOriginByRtcDelta(m.origin, pivot);
     for (let i = 0; i < m.positions.length; i += 3) {
       const offset = vertOff * 3 + i;
       positions[offset] = m.positions[i] + dx;

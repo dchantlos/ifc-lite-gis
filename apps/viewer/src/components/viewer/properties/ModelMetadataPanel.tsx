@@ -8,7 +8,7 @@
  */
 
 import { isFeatureEnabled } from '@/lib/features';
-import { useMemo, useRef } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { FileBox, BookMarked, MapPin } from 'lucide-react';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -55,6 +55,7 @@ const STAT_PENDING = '—';
 function IfcModelMetadataPanel({ model }: { model: FederatedModel }) {
   const { t, locale, revision } = useTranslation();
   const location = useRef<HTMLDivElement>(null);
+  const [mapHost, setMapHost] = useState<HTMLDivElement | null>(null);
   const dataStore = model.ifcDataStore;
   const selectedLandXmlSource = useViewerStore((state) => state.selectedLandXmlSource);
   const setSelectedLandXmlSource = useViewerStore((state) => state.setSelectedLandXmlSource);
@@ -233,6 +234,7 @@ function IfcModelMetadataPanel({ model }: { model: FederatedModel }) {
           panel's clip box. */}
       <ScrollArea className="flex-1 min-h-0">
         <FederationAssumptionsNotice model={model} />
+        {ifc && georef?.mapConversion && georef.projectedCRS && <div ref={setMapHost} />}
         {/* File Information. The length unit is an ordinary row: amber is
             reserved for real warnings (#8802). */}
         <section className="border-b border-border pb-1">
@@ -252,11 +254,7 @@ function IfcModelMetadataPanel({ model }: { model: FederatedModel }) {
           )}
         </section>
 
-        {/* IfcProject Data — placed near the top so the model's name,
-            description, and project-level psets are the first thing users
-            see after file info. Previously the section was at the bottom
-            of the panel (below the map), which buried critical project
-            identity below scrollable georeferencing content. */}
+        {/* IfcProject data */}
         {projectData && (
           <section className="border-b border-border">
             <InspectorHeading>{t('properties.modelMetadata.projectInformationHeading')}</InspectorHeading>
@@ -336,10 +334,12 @@ function IfcModelMetadataPanel({ model }: { model: FederatedModel }) {
           ))}
         </section>}
 
-        {/* Georeferencing — kept at the bottom because it embeds a
-            tall location map; placing it earlier would push the
-            statistics + project metadata below the fold. */}
-        <div ref={location} tabIndex={-1}><GeoreferencingPanel georef={georef} modelId={model.id} enableEditing={georefEditable} schemaVersion={model.schemaVersion} coordinateInfo={model.geometryResult?.coordinateInfo} geometryResult={model.geometryResult} lengthUnitScale={unitInfo?.scale} storeyElevations={dataStore?.spatialHierarchy?.storeyElevations} /></div>
+        <div ref={location} tabIndex={-1}>
+          <GeoreferencingPanel mapHost={mapHost} georef={georef} modelId={model.id} enableEditing={georefEditable}
+            schemaVersion={model.schemaVersion} coordinateInfo={model.geometryResult?.coordinateInfo}
+            geometryResult={model.geometryResult} lengthUnitScale={unitInfo?.scale}
+            storeyElevations={dataStore?.spatialHierarchy?.storeyElevations} />
+        </div>
       </ScrollArea>
     </div>
   );

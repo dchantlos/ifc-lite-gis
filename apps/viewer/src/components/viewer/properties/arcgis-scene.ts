@@ -4,6 +4,7 @@
 
 import '@arcgis/core/assets/esri/themes/light/main.css';
 import WebScene from '@arcgis/core/WebScene';
+import { whenOnce } from '@arcgis/core/core/reactiveUtils';
 import SceneView from '@arcgis/core/views/SceneView';
 import Graphic from '@arcgis/core/Graphic';
 import type Extent from '@arcgis/core/geometry/Extent';
@@ -83,8 +84,7 @@ export async function showSceneMesh(view: SceneView, { placement, glb }: ScenePa
     await mesh.load();
     if (signal.aborted) return;
     if (Math.abs(placement.headingDeg) > 1e-6) mesh.rotate(0, 0, placement.headingDeg, { origin: anchor });
-    // Clamp the origin, not the lowest vertex: foundations remain below grade.
-    if (view.map?.ground) {
+    if (placement.clampToTerrain && view.map?.ground) {
       try {
         const { geometry } = await view.map.ground.queryElevation(anchor);
         if (geometry instanceof Point && geometry.z != null && Number.isFinite(geometry.z)) {
@@ -103,7 +103,16 @@ export async function showSceneMesh(view: SceneView, { placement, glb }: ScenePa
     if (pin) view.graphics.remove(pin);
     view.graphics.add(graphic);
     const tilt = pin ? 48 : 55;
-    await view.goTo({ target: graphic, tilt }, { animate: false, signal });
+    const fit = () => view.goTo({ target: graphic, tilt }, { animate: false, signal });
+    await fit();
+    if (signal.aborted || view.interacting) return;
+    // The first move requests local terrain. Coarse tiles can push the camera
+    // up by hundreds of metres and view.scale still measures to sea level.
+    if (!placement.clampToTerrain && view.groundView.updating) {
+      await whenOnce(() => !view.groundView.updating || view.interacting, { signal });
+      if (signal.aborted || view.interacting) return;
+      await fit();
+    }
     if (signal.aborted || !mesh.extent || view.interacting) return;
     const scale = closerScale(view, mesh.extent);
     if (scale) await view.goTo({ target: mesh.extent.center, tilt, scale }, { animate: false, signal });

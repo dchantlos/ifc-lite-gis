@@ -2,7 +2,9 @@
 
 This GIS fork opens georeferenced models with **ArcGIS 3D** in the Location panel. Choose **Open IFC in Scene Viewer** for the full scene, or **MapLibre 2D** to edit the origin and export KMZ. ArcGIS requests basemap, terrain, and scene resources from Esri; the IFC mesh stays in the browser. The host's `privacy.third-party` switch controls external maps.
 
-Scroll to **Location** to load the mini scene. It highlights the IFC in blue against a label-free Esri Gray Canvas that follows your light or dark theme. Open the full Scene Viewer for the original model colors, topographic map and place labels. Both views start with camera-relative lighting; use **Daylight** in Scene Viewer to adjust the sun and shadows.
+The mini scene appears above **File Information** when a georeferenced IFC opens. It highlights the IFC in blue against a label-free Esri Gray Canvas that follows your light or dark theme. **Location & context** jumps to the coordinate settings below the model details. Open the full Scene Viewer for the original model colors, topographic map and place labels. Both views start with camera-relative lighting; use **Daylight** in Scene Viewer to adjust the sun and shadows.
+
+Both ArcGIS views account for the viewer's rendering offsets. They preserve absolute elevations already encoded in the geometry when the map conversion has no height offset, rather than treating the rendering origin as ground level. Local models remain relative to terrain, with basements below the project datum.
 
 On [GitHub Pages](https://dchantlos.github.io/ifc-lite-gis/), allow pop-ups and keep the viewer tab open until the scene loads. The two tabs share the mesh once, locally. Reopen the scene from the Location panel to load the model again; a bookmark of the scene alone opens the map without the IFC.
 

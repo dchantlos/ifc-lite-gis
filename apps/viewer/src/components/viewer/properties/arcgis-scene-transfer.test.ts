@@ -7,7 +7,7 @@ import { it } from 'node:test';
 import { normalizeRoutePath, SCENE_VIEWER_PATH } from '@/route-path';
 import { receiveScene, sceneLaunch, sendScene } from './arcgis-scene-transfer.js';
 
-const placement = { lat: 1, lon: 103, elevation: 10, headingDeg: 0, pivot: { x: 0, z: 0 } };
+const placement = { lat: 1, lon: 103, elevation: 10, clampToTerrain: false, headingDeg: 0, pivot: { x: 0, y: -32, z: 0 } };
 
 it('delivers each mesh to its own Pages popup without a window.opener', { timeout: 3000 }, async t => {
   const base = '/ifc-lite-gis/';
