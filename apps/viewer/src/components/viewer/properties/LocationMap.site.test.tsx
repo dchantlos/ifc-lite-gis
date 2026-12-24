@@ -5,7 +5,11 @@ import '@/test/setup-dom.js';
 import { afterEach, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { act, useState } from 'react';
+import type Analysis from '@arcgis/core/analysis/Analysis.js';
+import Collection from '@arcgis/core/core/Collection.js';
+import { createAbortError } from '@arcgis/core/core/promiseUtils.js';
 import { IfcParser, type IfcDataStore, type MapConversion, type ProjectedCRS } from '@ifc-lite/parser';
+import { deferred } from '@/test/race.js';
 import { fixtureModel, fixtureModels } from '@/test/store-fixture.js';
 import { useViewerStore } from '@/store';
 import { GeoreferencingPanel } from './GeoreferencingPanel.js';
@@ -14,6 +18,7 @@ import { cleanup, render, waitFor } from '@/test/render.js';
 import { getMapWebglVerdict, markMapWebglUnsupported, resetMapWebglSupportForTests } from '@/lib/geo/map-webgl-support.js';
 import { readSiteLocationReference, siteLocationDisagreement } from '@/lib/geo/site-location-disagreement.js';
 import { reprojectPointToLatLon } from '@/lib/geo/reproject.js';
+import { AnalysisToolbar } from './AnalysisToolbar.js';
 import { LocationMap } from './LocationMap.js';
 import { LocationMap as GatedLocationMap } from './location-map-gate.js';
 import { resetFeaturesForTest } from '@/lib/features';
@@ -127,6 +132,28 @@ it('keeps an offscreen ArcGIS preview idle but starts it on keyboard focus', asy
   assert.equal(button.textContent, 'ArcGIS 3D');
   act(() => button.focus());
   assert.equal(getMapWebglVerdict()?.supported, false, 'keyboard users reach the same WebGL capability gate');
+});
+
+it('clears a pending scene measurement without reporting an ArcGIS cancellation as a placement failure', async t => {
+  const logged = t.mock.method(console, 'error', () => undefined);
+  let pending = deferred<never>();
+  const view = { analyses: new Collection<Analysis>(), whenAnalysisView: () => pending.promise };
+  const ui = render(<AnalysisToolbar view={view} />);
+  const distance = ui.querySelector<HTMLButtonElement>('button[title="Distance"]');
+  const clear = [...ui.querySelectorAll('button')].find(button => button.textContent === 'Clear');
+  assert.ok(distance && clear);
+  act(() => distance.click());
+  assert.equal(distance.getAttribute('aria-pressed'), 'true');
+  act(() => clear.click());
+  await act(async () => pending.reject(createAbortError()));
+  assert.equal(distance.getAttribute('aria-pressed'), 'false');
+  assert.equal(logged.mock.callCount(), 0);
+
+  pending = deferred<never>();
+  const failure = new Error('Could not start measurement');
+  act(() => distance.click());
+  await act(async () => pending.reject(failure));
+  assert.deepEqual(logged.mock.calls.map(call => call.arguments[1]), [failure]);
 });
 
 it('ArcGIS uses the selected IfcSite for a placeholder operation but honors a real edited origin', async () => {

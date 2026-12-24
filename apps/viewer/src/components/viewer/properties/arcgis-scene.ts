@@ -4,6 +4,7 @@
 
 import '@arcgis/core/assets/esri/themes/light/main.css';
 import WebScene from '@arcgis/core/WebScene';
+import { isAbortError } from '@arcgis/core/core/promiseUtils';
 import { whenOnce } from '@arcgis/core/core/reactiveUtils';
 import SceneView from '@arcgis/core/views/SceneView';
 import Graphic from '@arcgis/core/Graphic';
@@ -59,7 +60,7 @@ export async function showLocationPin(view: SceneView, placement: ArcgisPlacemen
   });
   view.graphics.add(pin);
   await view.goTo({ center: [placement.lon, placement.lat], zoom: 18, tilt: 48 }, { animate: false, signal })
-    .catch(error => { if (error?.name !== 'AbortError') console.warn('[ArcGIS] Could not frame the pin', error); });
+    .catch(error => { if (!isAbortError(error)) console.warn('[ArcGIS] Could not frame the pin', error); });
   return pin;
 }
 
@@ -148,7 +149,7 @@ export async function showSceneMesh(view: SceneView, { placement, glb, elevation
       await frameModel(view, graphic, mesh, pin ? 48 : 55, signal, !placement.clampToTerrain);
     } catch (error) {
       // User navigation can interrupt goTo after the model is already visible.
-      if (!(error instanceof Error && error.name === 'AbortError')) throw error;
+      if (!isAbortError(error)) throw error;
     }
     if (signal.aborted || !elevation || !bounds) return;
     const { lower, upper } = elevation;

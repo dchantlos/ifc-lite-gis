@@ -193,7 +193,7 @@
       "minimatch": "^11.0.3",
       "glob@7": "^14.0.3",
       "unzipper@0.10": "^0.12.5",
-      "@zip.js/zip.js": "2.8.26",
+      "@cesium/engine>@zip.js/zip.js": "2.8.26",
       "browserslist": "^4.28.9",
       "baseline-browser-mapping": "^2.11.22"
     },

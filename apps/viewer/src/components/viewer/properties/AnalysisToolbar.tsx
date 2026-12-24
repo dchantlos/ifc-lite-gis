@@ -32,7 +32,7 @@ import DimensionAnalysis from '@arcgis/core/analysis/DimensionAnalysis';
 import DirectLineMeasurementAnalysis from '@arcgis/core/analysis/DirectLineMeasurementAnalysis';
 import LineOfSightAnalysis from '@arcgis/core/analysis/LineOfSightAnalysis';
 import ViewshedAnalysis from '@arcgis/core/analysis/ViewshedAnalysis';
-import * as promiseUtils from '@arcgis/core/core/promiseUtils';
+import { isAbortError } from '@arcgis/core/core/promiseUtils';
 
 type AnalysisKind = 'area' | 'dimension' | 'distance' | 'lineOfSight' | 'viewshed';
 
@@ -61,7 +61,7 @@ function createAnalysis(kind: AnalysisKind) {
 }
 
 export interface AnalysisToolbarProps {
-  view: SceneView | null;
+  view: Pick<SceneView, 'analyses' | 'whenAnalysisView'> | null;
   /** Visual size variant. `compact` for inline panels, `default` for fullscreen. */
   size?: 'compact' | 'default';
 }
@@ -127,7 +127,7 @@ export function AnalysisToolbar({ view, size = 'default' }: AnalysisToolbarProps
       };
       await place(controller.signal);
     } catch (err) {
-      if (!(err instanceof Error && promiseUtils.isAbortError(err))) {
+      if (!isAbortError(err)) {
         console.error('[AnalysisToolbar] place failed', err);
       }
     } finally {

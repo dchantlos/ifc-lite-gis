@@ -1,6 +1,6 @@
 ## IFClite + ArcGIS
 
-This GIS fork opens georeferenced models with **ArcGIS 3D** in the Location panel. Choose **ArcGIS 2D** for a plan map or **Open IFC in Scene Viewer** for the full scene. The IFC mesh stays in the browser. Map services receive requests for the area being viewed; the host's `privacy.third-party` switch controls access.
+This GIS fork uses [ArcGIS Maps SDK for JavaScript 5.2](https://developers.arcgis.com/javascript/latest/v5-2/) for its 2D maps and 3D scenes. Georeferenced models open with **ArcGIS 3D** in the Location panel. Choose **ArcGIS 2D** for a plan map or **Open IFC in Scene Viewer** for the full scene. The IFC mesh stays in the browser. Map services receive requests for the area being viewed; the host's `privacy.third-party` switch controls access.
 
 The mini scene appears above **File Information** when a georeferenced IFC opens. It highlights the IFC in blue against a label-free Esri Gray Canvas that follows your light or dark theme. **Location & context** jumps to the coordinate settings below the model details. Open the full Scene Viewer for the original model colors, topographic map and place labels. Both views start with camera-relative lighting; use **Daylight** in Scene Viewer to adjust the sun and shadows.
 
