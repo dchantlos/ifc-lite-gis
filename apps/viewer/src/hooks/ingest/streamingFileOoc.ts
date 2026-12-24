@@ -4,8 +4,7 @@
 
 /**
  * Eligibility check and deferred placement-identity bridge for the zero-whole-file-SAB
- * out-of-core streaming path (`>= 200 MiB` uncached plain IFC files, out-of-core ingest armed, and only when the
- * caller opts in with `allowStreaming`: no load does until the sparse stage carries affinity).
+ * out-of-core streaming path (eligible uncached plain IFC files of at least 200 MiB, with explicit opt-in).
  */
 
 import {
@@ -39,14 +38,9 @@ export interface StreamingFileOocCheck {
   primary?: boolean;
   /** The server is tried before local geometry: it, not this check, decides whether the file is read. */
   serverFirst?: boolean;
-  retry?: boolean;
   readFeatureFlag?: (key: string) => unknown;
   workerCountOverride?: number;
-  /**
-   * Opt in to File streaming. The sparse pre-pass omits the affinity key used
-   * for per-batch instancing, so viewer loads use the shared-buffer path until
-   * the sparse pre-pass can supply that key.
-   */
+  /** The caller must support a blocked source rather than a contiguous buffer. */
   allowStreaming?: boolean;
 }
 
@@ -80,11 +74,8 @@ export function canStreamFileOutOfCore(input: StreamingFileOocCheck): boolean {
     maxMeshOnlySize: CACHE_MESH_ONLY_MAX_SIZE,
   }));
   if (cache.shouldCache) return false;
-  // PostHog ramps last, so a load these local checks rule out (a cache reopen, a small pool) reads none, as on main.
-  // Only a primary load out-of-core ingest is armed for (global, `?perf.ooc`, or the `perf-ooc` ramp on a first
-  // attempt) streams; everything else reads the whole file as before.
-  const armed = resolveOutOfCoreSetting({ primary: true, retry: input.retry ?? false }, input.readFeatureFlag);
-  return armed === true && !isGlobalInstancingEnabled(input.readFeatureFlag);
+  // Consult the global-instancing rollout only after the local streaming checks pass.
+  return resolveOutOfCoreSetting() === true && !isGlobalInstancingEnabled(input.readFeatureFlag);
 }
 
 function createDeferredPlacementIdentity(signal?: AbortSignal) {

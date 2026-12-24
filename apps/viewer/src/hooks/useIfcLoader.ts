@@ -555,7 +555,7 @@ export function useIfcLoader() {
       const pointCloudFormat = detectPointCloudFormat(file.name, headBuf), landXmlCandidate = format === 'landxml';
       const mergeLayersAtLoad = useViewerStore.getState().mergeLayers;
       oocSession = createStreamingFileOocSession(!landXmlCandidate && canStreamFileOutOfCore({
-        fileSize: file.size, headBuf, pointCloudFormat, mergeLayers: mergeLayersAtLoad, kernel: geometryKernel, primary: target.kind === 'primary', serverFirst: !serverAttempted && serverUploadsEnabled() && geometryKernel.serverEnabled, retry: isResourceRetryLoad || options?.tierOverride !== undefined, allowStreaming: true,
+        fileSize: file.size, headBuf, pointCloudFormat, mergeLayers: mergeLayersAtLoad, kernel: geometryKernel, primary: target.kind === 'primary', serverFirst: !serverAttempted && serverUploadsEnabled() && geometryKernel.serverEnabled, allowStreaming: true,
       }), metadataAbort.signal);
       const streamingFileOoc = oocSession.active;
       let fileReadStart = performance.now();
@@ -752,7 +752,7 @@ export function useIfcLoader() {
       // Armed BEFORE init() so an engine-init failure still frees whatever the
       // partially-initialised bridge allocated (dispose() is a no-op when it
       // allocated nothing).
-      geometryHandle = createGeometryProcessorDisposer(() => geometryProcessor.dispose()); configureOutOfCore(geometryProcessor, { primary: target.kind === 'primary', retry: isResourceRetryLoad || options?.tierOverride !== undefined, isCurrent }); // out-of-core incl. its PostHog ramp, for this load's pool only
+      geometryHandle = createGeometryProcessorDisposer(() => geometryProcessor.dispose()); configureOutOfCore(geometryProcessor, { primary: target.kind === 'primary', isCurrent });
       if (streamingFileOoc) { geometryProcessor.outOfCore = true; geometryProcessor.globalInstancing = false; } // a streamed load read no whole file: keep the arm it streamed under
       loadStage = 'engine-init';
       // Preserve the File-based prewarm threshold. Charge private copies for the unwrapped source.

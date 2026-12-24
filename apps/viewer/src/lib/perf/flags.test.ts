@@ -150,12 +150,16 @@ describe('ramps', () => {
     assert.equal(resolvePerfFlag(flag), '1');
   });
 
-  it('continues to resolve the out-of-core ramp from PostHog', () => {
-    const flag = getPerfFlagDefinition('outOfCore');
-    assert.equal(flag.kind, 'ramp');
-    assert.equal(flag.bindings.posthogKey, 'perf-ooc');
-    assert.equal(resolvePerfFlag(flag, () => true), true);
-    assert.equal(resolvePerfFlag(flag, () => false), false);
+  it('keeps out-of-core ingest and its budget local to explicit overrides', () => {
+    const local = (id: 'outOfCore' | 'outOfCoreBudgetMb') =>
+      resolvePerfFlag(getPerfFlagDefinition(id), () => assert.fail('out-of-core consulted PostHog'));
+    assert.equal(local('outOfCore'), undefined);
+    assert.equal(local('outOfCoreBudgetMb'), undefined);
+    setSearch('?perf.ooc=1&perf.oocBudgetMb=128');
+    assert.equal(local('outOfCore'), 1);
+    assert.equal(local('outOfCoreBudgetMb'), 128);
+    g.__IFC_LITE_OOC = 0;
+    assert.equal(local('outOfCore'), 0);
   });
 
   it('never consults PostHog for a kill switch', () => {
