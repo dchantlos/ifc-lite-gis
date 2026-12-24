@@ -39,6 +39,7 @@ import { pack27De } from './de/pack-27';
 import { pack28De } from './de/pack-28';
 import { pack29De } from './de/pack-29';
 import { propertiesDe } from './de/properties';
+import { gisReadinessDe } from './de/gis-readiness';
 import { pack30De } from './de/pack-30';
 import { pack31De } from './de/pack-31';
 import { pack32De } from './de/pack-32';
@@ -93,6 +94,7 @@ export default {
   ...pack28De,
   ...pack29De,
   ...propertiesDe,
+  ...gisReadinessDe,
   ...pack30De,
   ...pack31De,
   ...pack32De,

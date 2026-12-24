@@ -65,9 +65,11 @@ export async function runValidation(
       const out = await rule.run(ctx);
       ruleResults.push(...out);
     } catch (err) {
+      console.warn('[IFC quality] Rule failed to evaluate', rule.id, err);
       ruleResults.push({
         ruleId: rule.id,
         severity: 'error',
+        evaluationFailed: true,
         message: `Rule "${rule.id}" threw: ${err instanceof Error ? err.message : String(err)}`,
       });
     }

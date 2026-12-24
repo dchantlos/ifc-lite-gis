@@ -16,9 +16,31 @@ On desktop, choose **GIS** beside **BIM** before or after opening a file. This c
 
 1. **Check location.** Compare **IFC 3D** and **Map** with **Split**. On a narrow screen close **Contents** to make room, or use the map in **Location**. The larger map requires a projected reference and coordinate operation. Both 2D maps show model bounds, not surveyed footprints. The central map and Quick Look are read-only.
 2. **Identify a feature.** Open **Attribute tables → IFC identifiers**. This Lists template includes selectable elements across loaded models, not just building classes. Check the source model, `GlobalId`, IFC class, `Name`, and spatial container. New GIS tables show all matches, including hidden elements. Use the eye button to limit the table to visible objects. Filters also apply to table exports. Select a row, then alternate between **Selection** and **Location** without losing the selection.
-3. **Check and report.** In a federation, the file picker controls the map, location details and **IFC quality** report, not the scope of every list. Selecting another element follows its source model. Use **Data validation** for delivery requirements and **BCF issues** to record a discrepancy with its viewpoint and identifier.
+3. **Check and report.** In a federation, the file picker controls the map, location details, **Publish readiness** and **IFC quality**, not the scope of every list. Selecting another element follows its source model. Use **Data validation** for detailed delivery requirements and **BCF issues** to record a discrepancy with its viewpoint and identifier.
 
 A visual match is not survey verification. Check the horizontal reference and `VerticalDatum` against project control. The general IFC quality report includes building-specific rules; a missing `IfcBuilding` alone does not disqualify infrastructure. No workspace action automatically publishes or transforms a file.
+
+### Decide whether an IFC can proceed to GIS
+
+Open the IFC, choose **GIS → Publish readiness**, select the intended deliverable and choose **Run checks**. This is a local screening of one loaded model, including hidden objects. The profiles are starting points for a handover agreement, not a statement of vendor conformance. In particular, the spatial checks expect a usable projected reference in the model; an external placement file or a transformation configured in the destination is not tested.
+
+| Target | What the profile looks for |
+| --- | --- |
+| ArcGIS Building Scene Layer | Building and storey organization, spatial parents, component representations and height range |
+| ArcGIS 3D Object Scene Layer | Physical objects with representations and a measurable extent, without requiring a building hierarchy |
+| ArcGIS Indoors | A facility with storeys, slabs for Facilities and Levels, spaces for Units, and traceable doors for Details |
+| Enterprise geodatabase | Physical features, missing names and names that are unsafe as join keys |
+| Asset management | Occurrence identity, type links, names and duplicate door references |
+| Transportation infrastructure | Road, rail, bridge or marine content and route alignment, without a building requirement |
+| Utility infrastructure | Distribution elements, names, ports and connection relationships |
+| Custom requirements (IDS) | The owner's buildingSMART IDS specifications, checked against the selected model |
+
+The [Indoors import mapping](https://doc.esri.com/en/arcgis-pro/latest/tool-reference/indoors/import-ifc-to-indoor-dataset.html) is why a file with no `IfcSpace` blocks a handoff that includes Units. The same file may still be a useful [building scene](https://doc.esri.com/en/arcgis-pro/latest/tool-reference/data-management/create-building-scene-layer-package.html). A shared `Pset_DoorCommon.Reference` may be correct for a door type, but not for identifying individual doors.
+
+- **Check IDS requirements** adds the active IDS to any profile. **Load IDS file** picks a local specification for this review without replacing Data validation's document. Custom requires an IDS. The dashboard reruns the requirements for the whole selected model; it does not reuse a prior pass or filtered validation report.
+- Filter **Blocker**, **Warning**, **Not verified** or **Pass**. Expand a check to see evidence, a suggested follow-up role, a corrective action and whether to revise the source. **Locate** selects the object in the IFC viewer and frames it when possible. Reopen the dashboard to continue; use **Spatial reference** for survey checks. Geometry load warnings describe this viewer, not a proven IFC defect.
+- **Save report (JSON)** includes the target, file identity and revision when available, counts and identified objects with their local express IDs and IFC `GlobalId`. **Export BCF** downloads a separate `.bcf` file with one topic per blocker or warning and up to ten example objects per topic. Neither export changes the current BCF project or posts issues online.
+- Use **Recheck** after a review. Pending edits are flagged, and checks that require the saved STEP source are not treated as passing. Open the corrected delivery and check it again. Confirm survey tolerances and test a real import before acceptance, even when no automatic checks block the handoff.
 
 ### Compare an IFC with its surroundings
 

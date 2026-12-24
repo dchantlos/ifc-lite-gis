@@ -7,6 +7,9 @@ Object.assign(globalThis, { __APP_VERSION__: '0.0.0-test' });
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, it } from 'node:test';
 import { act } from 'react';
+import { parseIDS } from '@ifc-lite/ids';
+import { readBCF } from '@ifc-lite/bcf';
+import '@/test/download-capture.js';
 import { resetFeaturesForTest } from '@/lib/features';
 import { useViewerStore } from '@/store';
 import { resetLayout } from '@/store/layoutReset';
@@ -56,6 +59,131 @@ async function inspect(bar: HTMLElement) {
   await waitFor(() => !!dialog()?.querySelector('[role="tab"]'), 'spatial reference inspector');
   return dialog()!;
 }
+
+async function readiness(bar: HTMLElement) {
+  click(button(bar, 'Publish readiness'));
+  const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+  await waitFor(() => !!dialog()?.textContent?.includes('GIS publishing readiness'), 'GIS readiness dashboard');
+  return dialog()!;
+}
+
+async function checkTarget(dialog: HTMLElement, name: string) {
+  const target = dialog.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`);
+  assert.ok(target);
+  click(target);
+  const run = button(dialog, 'Run checks');
+  assert.equal(run.disabled, false);
+  click(run);
+  await waitFor(() => !!dialog.querySelector('article'), `results for ${name}`);
+}
+
+it('blocks missing Indoors Units but accepts an IFC4X3 transport structure without a building, with explicit outstanding checks', async t => {
+  const store = await parseStep(`ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4X3_ADD2'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0AAAAAAAAAAAAAAAAAAAAA',$,'Route',$,$,$,$,$,$);
+#2=IFCROAD('0AAAAAAAAAAAAAAAAAAAAB',$,'Road',$,$,$,$,$,.ELEMENT.,.NOTDEFINED.);
+#3=IFCALIGNMENT('0AAAAAAAAAAAAAAAAAAAAC',$,'Baseline',$,$,$,$,.NOTDEFINED.);
+ENDSEC;
+END-ISO-10303-21;`);
+  const bar = await enter(renderViewerLayout());
+  act(() => useViewerStore.setState({
+    ...fixtureModels({ ...fixtureModel('civil'), name: 'route.ifc', loadedAt: 1, ifcDataStore: store, sourceContentHash: 'route-v2' }),
+    ifcDataStore: store,
+  }));
+  const dialog = await readiness(bar);
+  await checkTarget(dialog, 'ArcGIS Indoors');
+  assert.match(dialog.textContent ?? '', /IfcSpace: 0/);
+  assert.match(dialog.textContent ?? '', /IfcBuilding: 0/);
+  click(button(dialog, 'Change target'));
+  await checkTarget(dialog, 'Transportation infrastructure');
+  assert.doesNotMatch(dialog.textContent ?? '', /IfcBuilding: 0|IfcSpace: 0/);
+  assert.match(dialog.textContent ?? '', /IfcRoad: 1/);
+  assert.match(dialog.textContent ?? '', /IfcAlignment: 1/);
+  assert.match(dialog.textContent ?? '', /No independent survey verification/);
+  const files: Blob[] = [];
+  t.mock.method(URL, 'createObjectURL', (blob: Blob) => { files.push(blob); return 'blob:gis-readiness'; });
+  click(button(dialog, 'Save report (JSON)'));
+  await waitFor(() => files.length === 1 && !button(dialog, 'Export BCF').disabled, 'report download');
+  const report = JSON.parse(await files[0].text());
+  assert.equal(report.target, 'transport');
+  assert.equal(report.source.contentId, 'route-v2');
+  assert.equal(report.decision, 'blocked', 'lack of georeferencing still matters for GIS');
+  assert.ok(report.counts.unverified >= 2);
+  click(button(dialog, 'Export BCF'));
+  await waitFor(() => files.length === 2, 'BCF handover');
+  const project = await readBCF(new Uint8Array(await files[1].arrayBuffer()));
+  assert.equal(project.topics.size, report.counts.blocker + report.counts.warning);
+  const issue = [...project.topics.values()].find(row => row.title.includes('Coordinate reference system'));
+  assert.match(issue?.description ?? '', /route-v2/);
+  assert.match(issue?.description ?? '', /Survey lead/);
+  assert.equal(useViewerStore.getState().bcfProject, initial.bcfProject);
+});
+
+it('reports both owners of a duplicate door GlobalId and locates the selected model’s occurrence, not its peer', async () => {
+  const [first, second] = await Promise.all([georefCheckFixture('no-georef'), parseStep(`ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0AAAAAAAAAAAAAAAAAAAAA',$,'Office',$,$,$,$,$,$);
+#24=IFCDOOR('0AAAAAAAAAAAAAAAAAAAAB',$,'Door A',$,$,$,$,$,2.,1.,.DOOR.,.NOTDEFINED.,$);
+#25=IFCDOOR('0AAAAAAAAAAAAAAAAAAAAB',$,'Door B',$,$,$,$,$,2.,1.,.DOOR.,.NOTDEFINED.,$);
+ENDSEC;
+END-ISO-10303-21;`)]);
+  const bar = await enter(renderViewerLayout());
+  const { models, activeModelId } = fixtureModels(
+    { ...fixtureModel('first'), name: 'local.ifc', loadedAt: 1, ifcDataStore: first, maxExpressId: 100 },
+    { ...fixtureModel('second', { idOffset: 1_000_000 }), name: 'doors.ifc', loadedAt: 2, ifcDataStore: second, maxExpressId: 100 },
+  );
+  act(() => useViewerStore.setState({ models, activeModelId, ifcDataStore: first,
+    selectedEntity: { modelId: 'second', expressId: 24 }, selectedEntityId: toGlobalIdFromModels(models, 'second', 24) }));
+  const dialog = await readiness(bar);
+  await checkTarget(dialog, 'Asset management');
+  assert.match(dialog.textContent ?? '', /doors\.ifc/);
+  const row = [...dialog.querySelectorAll('article')].find(article => article.textContent?.includes('IfcProduct.GlobalId'));
+  assert.ok(row);
+  assert.match(row.textContent ?? '', /duplicate IDs on 2 objects/);
+  const expand = row.querySelector('button');
+  assert.ok(expand);
+  if (expand.getAttribute('aria-expanded') !== 'true') click(expand);
+  const locate = [...row.querySelectorAll('button')].filter(b => b.textContent === 'Locate');
+  assert.equal(locate.length, 2);
+  click(locate[1]);
+  await settle();
+  const state = useViewerStore.getState();
+  assert.deepEqual(state.selectedEntity, { modelId: 'second', expressId: 25 });
+  assert.equal(state.selectedEntityId, toGlobalIdFromModels(models, 'second', 25));
+  assert.equal(state.activeModelId, 'first');
+  assert.equal(state.georefMutations.size, 0);
+});
+
+it('checks the entire selected file against IDS, rejects stale results, and respects offline export restrictions', async () => {
+  resetFeaturesForTest({ default: 'none', enable: ['check.validation'] });
+  const bar = await enter(renderViewerLayout());
+  const store = await georefCheckFixture('clean-lv95-mm');
+  const idsDocument = parseIDS(`<ids xmlns="http://standards.buildingsmart.org/IDS">
+    <info><title>Owner criteria</title></info><specifications>
+    <specification name="Required spaces" ifcVersion="IFC4">
+    <applicability minOccurs="1" maxOccurs="unbounded"><entity><name><simpleValue>IFCSPACE</simpleValue></name></entity></applicability>
+    <requirements><attribute><name><simpleValue>Name</simpleValue></name></attribute></requirements>
+    </specification></specifications></ids>`);
+  act(() => useViewerStore.setState({ ...fixtureModels({ ...fixtureModel('one'), ifcDataStore: store, loadedAt: 1 }),
+    ifcDataStore: store, idsDocument, idsValidationReport: null }));
+  const dialog = await readiness(bar);
+  assert.equal(dialog.querySelector('input[type=file]'), null);
+  await checkTarget(dialog, 'Custom requirements (IDS)');
+  const ids = [...dialog.querySelectorAll('article')].find(row => row.textContent?.includes('Required spaces'));
+  assert.match(ids?.textContent ?? '', /Blocker/);
+  assert.match(ids?.textContent ?? '', /Expected at least 1, found 0/);
+  assert.doesNotMatch(dialog.textContent ?? '', /Save report|Export BCF/);
+  assert.equal(useViewerStore.getState().idsValidationReport, null);
+  act(() => useViewerStore.setState(s => ({ mutationVersion: s.mutationVersion + 1 })));
+  await waitFor(() => !dialog.querySelector('article'), 'a revision change invalidates the report');
+  assert.match(dialog.textContent ?? '', /Run checks/);
+});
 
 it('inspects the selected IFC, not the active file, and compares survey control without changing the source', async () => {
   const [first, second] = await Promise.all([georefCheckFixture('no-georef'), georefCheckFixture('clean-lv95-mm')]);

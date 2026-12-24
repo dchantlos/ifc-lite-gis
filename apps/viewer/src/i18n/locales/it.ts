@@ -44,6 +44,7 @@ import { pack32It } from './it/pack-32';
 import { pack33It } from './it/pack-33';
 import { pack34It } from './it/pack-34';
 import { propertiesIt } from './it/properties';
+import { gisReadinessIt } from './it/gis-readiness';
 import { pack35It } from './it/pack-35';
 import { pack36It } from './it/pack-36';
 import { pack37It } from './it/pack-37';
@@ -104,6 +105,7 @@ export default {
   ...pack33It,
   ...pack34It,
   ...propertiesIt,
+  ...gisReadinessIt,
   ...pack35It,
   ...pack36It,
   ...pack37It,

@@ -28,7 +28,7 @@ import { ReferenceEvidence, SurveyControl } from './SurveyControl';
 export type InspectionSnapshot = { file: File | null; inspection: SpatialInspection };
 export type InspectionResult = InspectionSnapshot | 'tooLarge' | 'notIfc' | 'unavailable';
 
-async function inspectLoaded(modelId: string | null): Promise<InspectionResult> {
+export async function inspectLoaded(modelId: string | null): Promise<InspectionSnapshot | 'unavailable'> {
   const s = useViewerStore.getState();
   const model = modelId ? s.models.get(modelId) : null;
   const store = modelId ? model?.ifcDataStore : s.ifcDataStore;

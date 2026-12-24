@@ -41,6 +41,7 @@ import { pack29Ru } from './ru/pack-29';
 import { pack30Ru } from './ru/pack-30';
 import { pack31Ru } from './ru/pack-31';
 import { propertiesRu } from './ru/properties';
+import { gisReadinessRu } from './ru/gis-readiness';
 import { pack32Ru } from './ru/pack-32';
 import { pack33Ru } from './ru/pack-33';
 import { pack34Ru } from './ru/pack-34';
@@ -99,6 +100,7 @@ export default {
   ...pack30Ru,
   ...pack31Ru,
   ...propertiesRu,
+  ...gisReadinessRu,
   ...pack32Ru,
   ...pack33Ru,
   ...pack34Ru,

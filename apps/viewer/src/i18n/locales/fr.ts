@@ -37,6 +37,7 @@ import { pack25Fr } from './fr/pack-25';
 import { pack26Fr } from './fr/pack-26';
 import { pack27Fr } from './fr/pack-27';
 import { propertiesFr } from './fr/properties';
+import { gisReadinessFr } from './fr/gis-readiness';
 import { pack28Fr } from './fr/pack-28';
 import { pack29Fr } from './fr/pack-29';
 import { pack30Fr } from './fr/pack-30';
@@ -89,6 +90,7 @@ export default {
   ...pack26Fr,
   ...pack27Fr,
   ...propertiesFr,
+  ...gisReadinessFr,
   ...pack28Fr,
   ...pack29Fr,
   ...pack30Fr,

@@ -4,6 +4,7 @@
 
 import { solarReviewEn } from './catalogues/solar-review.en';
 import { spatialInspectorEn } from './catalogues/spatial-inspector.en';
+import { gisReadinessEn } from './catalogues/gis-readiness.en';
 import type { LazyTranslationKey } from './lazy-catalogues';
 import type { reviewWorkspaceEn } from './catalogues/review-workspace.en';
 import type { TranslationValue } from './types';
@@ -79,6 +80,7 @@ import { unboundedStreamingEn } from './catalogues/unbounded-streaming.en';
 export const en = {
   ...solarReviewEn,
   ...spatialInspectorEn,
+  ...gisReadinessEn,
   ...productEditorEn,
   ...pack01En,
   ...pack02En,

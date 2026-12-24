@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { Suspense, useRef } from 'react';
-import { ClipboardCheck, Globe, Layers, MapPin, MessagesSquare, MousePointer2, Table2 } from 'lucide-react';
+import { Suspense, useRef, useState } from 'react';
+import { ClipboardCheck, ClipboardList, Globe, Layers, MapPin, MessagesSquare, MousePointer2, Table2 } from 'lucide-react';
 import { ChunkErrorBoundary } from '@/components/ChunkErrorBoundary';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -22,6 +22,7 @@ import type { GisReview, GisView } from './GisWorkspace';
 import type { InspectionResult, InspectionSnapshot } from './SpatialInspector';
 
 const SpatialInspector = lazyChunk(() => import('./SpatialInspector'));
+const PublishingReadiness = lazyChunk(() => import('./PublishingReadiness'));
 
 interface Props {
   review: GisReview;
@@ -52,6 +53,9 @@ export default function GisReviewBar({ review, hasSelection, canMap, canSplit, o
     return readInspection(modelId, file, run);
   });
   const legacy = useViewerStore(s => !!s.ifcDataStore && s.models.size === 0);
+  const [readiness, setReadiness] = useState<'idle' | 'open' | 'closed'>('idle');
+  const ifc = legacy || (current && modelSource(current).kind === 'ifc');
+  const canReview = ifc && isPanelOffered('validation');
   const loading = useViewerStore(s => s.loading);
   const expanded = useViewerStore(s => s.sidebarMode === 'expanded');
   const { openInHome, panelLocation, toggle } = usePanelControls();
@@ -93,11 +97,17 @@ export default function GisReviewBar({ review, hasSelection, canMap, canSplit, o
             </SelectContent>
           </Select>
         ) : <span title={name} className="min-w-20 max-w-64 flex-1 truncate text-xs font-medium">{name}</span>}
-        {(legacy || (current && modelSource(current).kind === 'ifc')) && (
+        {ifc && (
           <Button type="button" size="sm" variant="outline" className={action} title={reference}
             disabled={loading || (!legacy && !current?.ifcDataStore)} onClick={() => void startInspection(null)}>
             <Globe />{t('spatial.title')}
             <span className="max-w-36 truncate font-mono text-muted-foreground">{reference}</span>
+          </Button>
+        )}
+        {canReview && (
+          <Button type="button" size="sm" variant="outline" className={action}
+            disabled={loading || (!legacy && !current?.ifcDataStore)} onClick={() => setReadiness('open')}>
+            <ClipboardList />{t('readiness.button')}
           </Button>
         )}
         {isFeatureEnabled('privacy.third-party') && (
@@ -124,7 +134,7 @@ export default function GisReviewBar({ review, hasSelection, canMap, canSplit, o
               <MousePointer2 />{t('commands.category.selection')}
             </Button>
           </div>
-          <div className="flex shrink-0 items-center gap-0.5 border-l border-divider pl-2 empty:hidden">
+          <div className="flex flex-wrap items-center gap-0.5 border-l border-divider pl-2 empty:hidden">
             {reviewPanels.filter(({ id }) => isPanelOffered(id)).map(({ id, Icon, label }) => (
               <Button key={id} type="button" size="sm" variant="ghost" className={action}
                 title={id === 'lists' ? t('gis.tablesHint') : undefined}
@@ -136,6 +146,13 @@ export default function GisReviewBar({ review, hasSelection, canMap, canSplit, o
           </div>
         </div>
       </>}
+      {canReview && readiness !== 'idle' && <ChunkErrorBoundary label="GIS" layout="inline">
+        <Suspense fallback={<output className="text-xs">{t('common.loading')}</output>}>
+          <PublishingReadiness key={modelId} modelId={modelId} name={name} open={readiness === 'open'}
+            onClose={() => setReadiness('closed')} onLocate={() => { onView('model'); inspect(false); }}
+            onSpatial={() => void startInspection(null)} />
+        </Suspense>
+      </ChunkErrorBoundary>}
       {inspection.state.kind !== 'idle' && <ChunkErrorBoundary label="GIS" layout="inline">
         <Suspense fallback={<output className="text-xs">{t('common.loading')}</output>}>
           <SpatialInspector key={modelId} state={inspection.state} onClose={inspection.reset} />

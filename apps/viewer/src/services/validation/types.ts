@@ -23,6 +23,8 @@ export interface RuleContext {
 export interface RuleResult {
   ruleId: string;
   severity: Severity;
+  /** The evaluator failed; this is not evidence of an IFC defect. */
+  evaluationFailed?: boolean;
   message: string;
   entityId?: number;
   entityType?: string;

@@ -1475,6 +1475,50 @@
     "value": "#{id}",
     "reason": "Runtime placeholders with mathematical notation, axis letters, version prefix or unit symbols; no English prose."
   },
+  "gis.modelView": {
+    "value": "IFC 3D",
+    "reason": "The GIS view switch uses the international IFC and 3D abbreviations."
+  },
+  "elevation.ifc": {
+    "value": "IFC",
+    "reason": "The source height column is identified by its standard IFC acronym."
+  },
+  "spatial.delta": {
+    "value": "Δ{axis}",
+    "reason": "A mathematical delta and the supplied axis symbol are language independent."
+  },
+  "spatial.epsg": {
+    "value": "EPSG:{code} · {name}",
+    "reason": "The EPSG authority identifier and the supplied CRS name are kept verbatim."
+  },
+  "spatial.grid": {
+    "value": "E · N ({unit}) · H (m)",
+    "reason": "Survey grid column symbols and the SI metre symbol use international notation."
+  },
+  "spatial.horizontal": {
+    "value": "Horizontal",
+    "reason": "Horizontal is the German adjective for the horizontal residual."
+  },
+  "spatial.level": {
+    "value": "LoGeoRef {level}",
+    "reason": "LoGeoRef is the technical name for the georeferencing level scale."
+  },
+  "spatial.localAxes": {
+    "value": "IFC +Y",
+    "reason": "The IFC coordinate axis and its sign use mathematical notation."
+  },
+  "spatial.site": {
+    "value": "IfcSite",
+    "reason": "IfcSite is the exact IFC EXPRESS entity name in every locale."
+  },
+  "readiness.ids": {
+    "value": "IDS · {title}",
+    "reason": "The buildingSMART identifier IDS and the title supplied by the author do not change with the viewer language."
+  },
+  "readiness.target.indoors": {
+    "value": "ArcGIS Indoors",
+    "reason": "ArcGIS Indoors is the official name of the Esri product."
+  },
   "reviewWorkspace.card.element": {
     "value": "{type} {name} · {globalId} · {model}",
     "reason": "Runtime placeholders with mathematical notation, axis letters, version prefix or unit symbols; no English prose."
