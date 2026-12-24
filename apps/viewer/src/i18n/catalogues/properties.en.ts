@@ -384,7 +384,7 @@ export const propertiesEn = {
   'properties.locationMap.elevationMeters': '{value} m',
   'properties.locationMap.returnToModel': 'Return to initial extent',
   'properties.locationMap.navigationOnly': 'ArcGIS search moves the map only. It does not set an origin. Stored geocoding requires authorization and may use credits.',
-  'properties.locationMap.searchFailed': 'ArcGIS search unavailable. Check connectivity or access, or try MapLibre 2D.',
+  'properties.locationMap.searchFailed': 'ArcGIS search is unavailable. Check your connection and access permissions.',
   'properties.locationMap.mapLayers': 'Basemap and reference layers',
   'properties.locationMap.basemap': 'Basemap',
   'properties.locationMap.grayCanvas': 'Gray Canvas',

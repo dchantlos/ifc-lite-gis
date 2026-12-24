@@ -104,6 +104,7 @@
         "VITE_AUTODESK_HOSTED",
         "VITE_BASE",
         "VITE_CLOUD_HOSTED",
+        "VITE_SHOW_MAPLIBRE",
         "VITE_SERVER_URL",
         "VITE_IFC_SERVER_URL",
         "VITE_USE_SERVER",

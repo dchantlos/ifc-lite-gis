@@ -84,17 +84,17 @@ it('starts both city and CRS drafts in ArcGIS 2D without offering an unplaced 3D
   await waitFor(() => ui.querySelectorAll('fieldset').length === 2, 'both placement maps become available');
   for (const group of ui.querySelectorAll('fieldset')) {
     assert.deepEqual([...group.querySelectorAll('button')].map(b => [b.textContent, b.getAttribute('aria-pressed')]),
-      [['ArcGIS 2D', 'true'], ['MapLibre 2D', 'false']]);
+      [['ArcGIS 2D', 'true']]);
   }
   assert.equal(getMapWebglVerdict(), null);
 });
 
-it('offers both 2D providers alongside the ArcGIS 3D Quick Look without requiring an IFC mesh', async () => {
+it('offers only ArcGIS 3D and 2D by default in Quick Look without requiring an IFC mesh', async () => {
   useViewerStore.setState({ loading: false });
   const ui = render(<GatedLocationMap mapConversion={conversion} projectedCRS={crs}
     previewRing={[[1, 2], [1, 3], [2, 3], [1, 2]]} />);
   await waitFor(() => !!ui.querySelector('fieldset'), 'the envelope preview becomes available');
-  assert.deepEqual([...ui.querySelectorAll('fieldset button')].map(b => b.textContent), ['ArcGIS 3D', 'ArcGIS 2D', 'MapLibre 2D']);
+  assert.deepEqual([...ui.querySelectorAll('fieldset button')].map(b => b.textContent), ['ArcGIS 3D', 'ArcGIS 2D']);
   assert.equal(ui.querySelector('button[aria-pressed=true]')?.textContent, 'ArcGIS 3D');
 });
 

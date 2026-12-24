@@ -14,6 +14,7 @@ This page lists the environment variables that IFClite code reads and that no fe
 | `VITE_LLM_FILE_ATTACHMENT_MODELS` | none | Comma-separated free-model ids that accept file attachments. Without it, every free model accepts them. |
 | `VITE_SOURCE_BIMCOLLAB` | on | `false` removes the BIMcollab Documents source, for a deployment without the `/api/bimcollab` relay. |
 | `VITE_CESIUM_ION_TOKEN` | none | Default Cesium ion token for the 3D Tiles context overlay. A token the user enters in the viewer overrides it. |
+| `VITE_SHOW_MAPLIBRE` | off | `true` adds the optional MapLibre 2D editor (CARTO tiles, Nominatim and Open-Meteo) to the map picker. ArcGIS remains the default. The host's `privacy.third-party` setting still applies. |
 | `VITE_SERVER_URL` | none | Older name for `VITE_IFC_SERVER_URL`. Used only when `VITE_IFC_SERVER_URL` is not set. |
 | `VITE_BCF_APP_<PRESET>_CLIENT_ID` | none | OAuth client id the deployment registered with a BCF server vendor. |
 | `VITE_BCF_APP_<PRESET>_REDIRECT_URI` | `<viewer origin>/oauth/bcf/callback` | Only when the vendor registered a different redirect URI. |

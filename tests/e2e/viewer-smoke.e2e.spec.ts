@@ -389,7 +389,7 @@ async function loadArchitectureSample(page: Page) {
   }, undefined, { timeout: 120_000 });
 }
 
-test('GIS offers both ArcGIS views and keeps the optional editor usable while their chunks load', async ({ page }) => {
+test('GIS offers both ArcGIS views and keeps them switchable while their chunks load', async ({ page }) => {
   const chunk = await holdViewerChunk(page, 'src/components/viewer/properties/ArcgisLocationMap.tsx');
   const plan = await holdViewerChunk(page, 'src/components/viewer/properties/ArcgisPlanMap.tsx');
   try {
@@ -405,10 +405,16 @@ test('GIS offers both ArcGIS views and keeps the optional editor usable while th
     await requestedPlan;
     await expect(arcgis).toHaveAttribute('aria-pressed', 'false');
     await expect(arcgisPlan).toHaveAttribute('aria-pressed', 'true');
-    await mapLibre.click();
+    if (process.env.VITE_SHOW_MAPLIBRE === 'true') {
+      await mapLibre.click();
+      await expect(mapLibre).toHaveAttribute('aria-pressed', 'true');
+      await expect(page.getByRole('button', { name: 'Search for a place' })).toBeVisible();
+    } else {
+      await expect(mapLibre).toHaveCount(0);
+    }
+    await arcgis.click();
     await expect(arcgisPlan).toHaveAttribute('aria-pressed', 'false');
-    await expect(mapLibre).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.getByRole('button', { name: 'Search for a place' })).toBeVisible();
+    await expect(arcgis).toHaveAttribute('aria-pressed', 'true');
   } finally {
     chunk.release();
     plan.release();

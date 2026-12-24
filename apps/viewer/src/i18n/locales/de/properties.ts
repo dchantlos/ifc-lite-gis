@@ -335,7 +335,7 @@ export const propertiesDe = {
   "properties.locationMap.elevationMeters": "{value} m",
   "properties.locationMap.returnToModel": "Zum ursprünglichen Kartenausschnitt",
   "properties.locationMap.navigationOnly": "Die ArcGIS-Suche verschiebt nur die Karte. Der Ursprung bleibt unverändert. Das Speichern von Geokodierungen erfordert eine Berechtigung und kann Credits verbrauchen.",
-  "properties.locationMap.searchFailed": "ArcGIS-Suche nicht verfügbar. Verbindung oder Zugriff prüfen oder MapLibre 2D verwenden.",
+  "properties.locationMap.searchFailed": "ArcGIS-Suche nicht verfügbar. Verbindung und Zugriffsrechte prüfen.",
   "properties.locationMap.mapLayers": "Grundkarte und Referenz-Layer",
   "properties.locationMap.basemap": "Grundkarte",
   "properties.locationMap.grayCanvas": "Graue Grundkarte",

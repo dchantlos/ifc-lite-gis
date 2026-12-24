@@ -22,7 +22,10 @@ import { classifyLoadError } from '@/lib/load-errors';
 let maplibrePromise: Promise<typeof import('maplibre-gl')> | null = null;
 export function loadMaplibre() {
   if (!maplibrePromise) {
-    const pending = import('maplibre-gl').then(ml => {
+    const pending = Promise.all([
+      import('maplibre-gl'),
+      import('maplibre-gl/dist/maplibre-gl.css'),
+    ]).then(([ml]) => {
       // Defence in depth against a namespace that resolves without throwing.
       // Vite's preload helper returns `undefined` from a failed import whenever
       // a `vite:preloadError` listener calls `preventDefault()` (ours no longer

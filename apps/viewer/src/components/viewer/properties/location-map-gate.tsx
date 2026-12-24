@@ -27,7 +27,10 @@ export type { PickedPosition } from './LocationMap';
 
 const ArcgisLocationMap = lazyChunk(() => import('./ArcgisLocationMap'));
 const ArcgisPlanMap = lazyChunk(() => import('./ArcgisPlanMap'));
-const PROVIDERS = ['ArcGIS 3D', 'ArcGIS 2D', 'MapLibre 2D'] as const;
+const ARCGIS_VIEWS = ['ArcGIS 3D', 'ArcGIS 2D'] as const;
+const PROVIDERS = import.meta.env?.VITE_SHOW_MAPLIBRE === 'true'
+  ? [...ARCGIS_VIEWS, 'MapLibre 2D'] as const
+  : ARCGIS_VIEWS;
 
 export function LocationMap(props: LocationMapProps) {
   const { t } = useTranslation();

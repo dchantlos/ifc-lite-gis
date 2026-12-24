@@ -42,7 +42,6 @@ import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import { useViewerStore } from './store';
 import './index.css';
-import 'maplibre-gl/dist/maplibre-gl.css';
 // Discover contributed `i18n/locales/<tag>.ts` catalogues; `startLocales` activates the
 // negotiated one at mount (Settings choice, host locale, browser languages; English default).
 import { startLocales } from './i18n/locales.boot';

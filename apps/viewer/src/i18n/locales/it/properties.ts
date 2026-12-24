@@ -342,7 +342,7 @@ export const propertiesIt = {
   "properties.locationMap.elevationMeters": "{value} m",
   "properties.locationMap.returnToModel": "Torna all’estensione iniziale",
   "properties.locationMap.navigationOnly": "La ricerca ArcGIS sposta solo la mappa, senza impostare l’origine. Memorizzare i risultati della geocodifica richiede un’autorizzazione e può consumare crediti.",
-  "properties.locationMap.searchFailed": "Ricerca ArcGIS non disponibile. Verifica la connessione o l’accesso, oppure prova MapLibre 2D.",
+  "properties.locationMap.searchFailed": "Ricerca ArcGIS non disponibile. Verifica la connessione e le autorizzazioni di accesso.",
   "properties.locationMap.mapLayers": "Mappa di base e layer di riferimento",
   "properties.locationMap.basemap": "Mappa di base",
   "properties.locationMap.grayCanvas": "Scala di grigi",

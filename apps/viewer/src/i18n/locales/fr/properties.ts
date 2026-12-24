@@ -316,7 +316,7 @@ export const propertiesFr = {
   "properties.locationMap.elevationMeters": "{value} m",
   "properties.locationMap.returnToModel": "Revenir à l’étendue initiale",
   "properties.locationMap.navigationOnly": "La recherche ArcGIS déplace uniquement la carte, sans définir l’origine. Le stockage des résultats de géocodage nécessite une autorisation et peut consommer des crédits.",
-  "properties.locationMap.searchFailed": "Recherche ArcGIS indisponible. Vérifiez la connexion ou les accès, ou essayez MapLibre 2D.",
+  "properties.locationMap.searchFailed": "Recherche ArcGIS indisponible. Vérifiez votre connexion et vos droits d’accès.",
   "properties.locationMap.mapLayers": "Fond de carte et couches de référence",
   "properties.locationMap.basemap": "Fond de carte",
   "properties.locationMap.grayCanvas": "Nuances de gris",

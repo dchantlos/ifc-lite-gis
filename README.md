@@ -1,6 +1,6 @@
 ## IFClite + ArcGIS
 
-This GIS fork opens georeferenced models with **ArcGIS 3D** in the Location panel. Choose **ArcGIS 2D** for a plan map or **Open IFC in Scene Viewer** for the full scene. **MapLibre 2D** remains an alternative. The IFC mesh stays in the browser. Map services receive requests for the area being viewed; the host's `privacy.third-party` switch controls access.
+This GIS fork opens georeferenced models with **ArcGIS 3D** in the Location panel. Choose **ArcGIS 2D** for a plan map or **Open IFC in Scene Viewer** for the full scene. The IFC mesh stays in the browser. Map services receive requests for the area being viewed; the host's `privacy.third-party` switch controls access.
 
 The mini scene appears above **File Information** when a georeferenced IFC opens. It highlights the IFC in blue against a label-free Esri Gray Canvas that follows your light or dark theme. **Location & context** jumps to the coordinate settings below the model details. Open the full Scene Viewer for the original model colors, topographic map and place labels. Both views start with camera-relative lighting; use **Daylight** in Scene Viewer to adjust the sun and shadows.
 
@@ -14,7 +14,7 @@ On [GitHub Pages](https://dchantlos.github.io/ifc-lite-gis/), allow pop-ups and 
 
 On desktop, choose **GIS** beside **BIM** before or after opening a file. This changes the inspection layout, not the IFC, editing mode, or selection. **BIM** returns to the previous layout, including a customized Coordinator or IDS preset. The original tools remain available through the ribbon and Panels.
 
-1. **Check location.** Compare **IFC 3D** and **Map** with **Split**. On a narrow screen close **Contents** to make room, or use the map in **Location**. The larger map requires a projected reference and coordinate operation. Both 2D maps show model bounds, not surveyed footprints. The central map and Quick Look are read-only.
+1. **Check location.** Compare **IFC 3D** and **Map** with **Split**. On a narrow screen close **Contents** to make room, or use the map in **Location**. The larger map requires a projected reference and coordinate operation. The 2D map shows model bounds, not surveyed footprints. The central map and Quick Look are read-only.
 2. **Identify a feature.** Open **Attribute tables → IFC identifiers**. This Lists template includes selectable elements across loaded models, not just building classes. Check the source model, `GlobalId`, IFC class, `Name`, and spatial container. New GIS tables show all matches, including hidden elements. Use the eye button to limit the table to visible objects. Filters also apply to table exports. Select a row, then alternate between **Selection** and **Location** without losing the selection.
 3. **Check and report.** In a federation, the file picker controls the map, location details, **Publish readiness** and **IFC quality**, not the scope of every list. Selecting another element follows its source model. Use **Data validation** for detailed delivery requirements and **BCF issues** to record a discrepancy with its viewpoint and identifier.
 
@@ -46,9 +46,9 @@ The [Indoors import mapping](https://doc.esri.com/en/arcgis-pro/latest/tool-refe
 
 - In **ArcGIS 2D**, select **Model envelope**, **IFC origin** or **IfcSite** below the map to zoom to each available reference. The origin, site coordinates and model centre need not coincide. **Return to initial extent** restores local context.
 - Use **Basemap and reference layers** to choose Gray Canvas, Streets or aerial imagery. Add a public ArcGIS service URL over HTTPS (for example, a `FeatureServer/0` endpoint) or a 32-character ArcGIS Online layer item ID. Do not include tokens. The basemap, compatible layers and visibility follow switches between ArcGIS 2D and 3D in the same panel. Each view frames the model independently. These choices are temporary, not IFC edits or additions to the separate Scene Viewer.
-- **Search for a place** sends the submitted text to Esri for navigation only. It never creates an editable pin or requests stored geocoding. [Stored geocodes require authorization and may incur charges or credits](https://developers.arcgis.com/rest/geocode/). No API key is bundled. If search is unavailable, pan the map or explicitly choose MapLibre.
+- **Search for a place** sends the submitted text to Esri for navigation only. It never creates an editable pin or requests stored geocoding. [Stored geocodes require authorization and may incur charges or credits](https://developers.arcgis.com/rest/geocode/). No API key is bundled. If search is unavailable, pan the map manually.
 - To place a model, switch to **IFC 3D** and use the compact **Location** editor. **Add Georeferencing** starts in ArcGIS 2D after choosing a city or projected CRS. Click the map, drag the square pin to refine it, then review the projected coordinates and Esri World Elevation estimate before applying. No vertical datum transformation is performed. Use **Enter exact origin coordinates** for survey values. The separate **Place on 3D globe** tool is optional and targets the model centre.
-- Changing maps or removing a draft pin does not apply a correction. Both 2D editors retain **Google Earth** (KMZ) for eligible loaded models. MapLibre uses CARTO tiles, Nominatim and Open-Meteo. If WebGL is unavailable, coordinate details, eligible exports and the non-graphical placement controls remain available.
+- Changing maps or removing a draft pin does not apply a correction. **ArcGIS 2D** offers **Google Earth** (KMZ) for eligible loaded models. If WebGL is unavailable, coordinate details, eligible exports and the non-graphical placement controls remain available.
 
 ### Inspect elevation in the ArcGIS Scene Viewer
 

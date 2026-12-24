@@ -341,7 +341,7 @@ export const propertiesRu = {
   "properties.locationMap.elevationMeters": "{value} м",
   "properties.locationMap.returnToModel": "Вернуться к начальному экстенту",
   "properties.locationMap.navigationOnly": "Поиск ArcGIS только перемещает карту и не задаёт начало координат. Для сохранения результатов геокодирования нужны права, могут расходоваться кредиты.",
-  "properties.locationMap.searchFailed": "Поиск ArcGIS недоступен. Проверьте соединение и права доступа или попробуйте MapLibre 2D.",
+  "properties.locationMap.searchFailed": "Поиск ArcGIS недоступен. Проверьте соединение и права доступа.",
   "properties.locationMap.mapLayers": "Базовая карта и опорные слои",
   "properties.locationMap.basemap": "Базовая карта",
   "properties.locationMap.grayCanvas": "Оттенки серого",
