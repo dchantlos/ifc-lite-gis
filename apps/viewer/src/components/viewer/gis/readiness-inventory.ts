@@ -6,6 +6,7 @@ import { EntityFlags, RelationshipType, sourceEntityClasses, yieldForPaint } fro
 import { isValidIfcGuid } from '@ifc-lite/encoding';
 import { getInheritanceChainAcrossSchemas, type IfcDataStore } from '@ifc-lite/parser';
 import { iterateEffectiveEntityIds, type MutablePropertyView } from '@ifc-lite/mutations';
+import { findPropertyInSets } from '@ifc-lite/query';
 import { iterateEffectiveChartRows } from '@/lib/charts/datasets/effective-elements';
 import { isProductClass } from '@/lib/compare/compareScope';
 import { createListDataProvider } from '@/lib/lists/adapter';
@@ -63,7 +64,7 @@ export async function inventory(store: IfcDataStore, overlay: MutablePropertyVie
   const transport = new Map<string, number>();
   let components = 0, slabs = 0, doorRefs = 0, alignments = 0, ports = 0;
   const reference = (sets: ReturnType<typeof provider.getPropertySets>) =>
-    sets.find(set => set.name === 'Pset_DoorCommon')?.properties.find(prop => prop.name === 'Reference');
+    findPropertyInSets(sets, 'Pset_DoorCommon', 'Reference');
   const groups = new Map<string, ReturnType<typeof group>>();
   let start = performance.now(), rows = 0;
   for (const { expressId, type, flags } of iterateEffectiveChartRows(store, view)) {
