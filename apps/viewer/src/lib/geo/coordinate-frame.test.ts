@@ -4,6 +4,8 @@
 
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { ifcToViewerAxes, totalYupOffset, viewerToIfcAxes } from './coordinate-frame.js';
 
 /**
@@ -19,6 +21,22 @@ import { ifcToViewerAxes, totalYupOffset, viewerToIfcAxes } from './coordinate-f
  * has the same intentional -0 to +0 rule, pinned in map-absolute.test.ts.
  */
 describe('coordinate frame', () => {
+  it('resolves the same world-frame module for standalone and embedded GIS reports', () => {
+    const consumer = fileURLToPath(new URL('./coordinate-frame.ts', import.meta.url));
+    function resolveFrame(app: string) {
+      const config = fileURLToPath(new URL(`../../../../${app}/tsconfig.json`, import.meta.url));
+      const project = ts.getParsedCommandLineOfConfigFile(config, {}, {
+        ...ts.sys,
+        onUnRecoverableConfigFileDiagnostic: d => assert.fail(ts.flattenDiagnosticMessageText(d.messageText, '\n')),
+      });
+      assert.ok(project);
+      const { resolvedModule } = ts.resolveModuleName('@ifc-lite/geometry/world-frame', consumer, project.options, ts.sys);
+      assert.ok(resolvedModule, `world-frame must resolve in ${app}`);
+      return resolvedModule.resolvedFileName;
+    }
+    assert.equal(resolveFrame('viewer-embed'), resolveFrame('viewer'));
+  });
+
   it('maps IFC Z-up and viewer Y-up in both directions', () => {
     assert.deepEqual(ifcToViewerAxes({ x: 2, y: 3, z: 5 }), { x: 2, y: 5, z: -3 });
     assert.deepEqual(viewerToIfcAxes({ x: 2, y: 5, z: -3 }), { x: 2, y: 3, z: 5 });
