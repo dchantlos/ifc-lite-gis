@@ -4454,6 +4454,12 @@ jobs:
           lfs: false
           persist-credentials: false
 
+      # Only the upstream repository publishes crates (release.yml). A viewer
+      # fork consumes a pinned release, which may be older than crates.io latest.
+      - name: Verify pinned Rust releases on non-publishing forks
+        if: github.repository != 'LTplus-AG/ifc-lite'
+        run: node scripts/verify-crates-publish.js --budget 300000
+
       # The gate calls cargo-semver-checks only for a crate whose workspace
       # version is ahead of crates.io. This step decides everything else from
       # registry lookups with the gate's own logic, and writes
@@ -4463,6 +4469,7 @@ jobs:
       # rust-semver-canary.yml proves the install and the tool probe weekly.
       - name: Check crate semver against crates.io (registry only)
         id: registry
+        if: github.repository == 'LTplus-AG/ifc-lite'
         run: |
           set +e
           node scripts/check-rust-semver-registry.mjs
@@ -4472,11 +4479,11 @@ jobs:
           exit "$status"
 
       - name: Install stable Rust and cargo-semver-checks
-        if: steps.registry.outputs.needs_cargo != 'false'
+        if: steps.registry.outcome == 'success' && steps.registry.outputs.needs_cargo != 'false'
         uses: ./.github/actions/setup-rust-semver
 
       - name: Cargo cache
-        if: steps.registry.outputs.needs_cargo != 'false'
+        if: steps.registry.outcome == 'success' && steps.registry.outputs.needs_cargo != 'false'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: ci-rust-semver
@@ -4489,7 +4496,7 @@ jobs:
       # crates.io can no longer resolve (#7737) is rebuilt from its release
       # tag, which the script fetches itself: this shallow checkout has none.
       - name: Check crate semver against crates.io
-        if: steps.registry.outputs.needs_cargo != 'false'
+        if: steps.registry.outcome == 'success' && steps.registry.outputs.needs_cargo != 'false'
         run: node scripts/check-rust-semver.mjs
 
   # AGENTS.md grew 10,123 -> 48,066 bytes in 55 days across 26 commits, strictly
